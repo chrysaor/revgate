@@ -11,7 +11,7 @@ A Rust CLI for agents. It compares the HTTP 5xx rate of two revisions of a Kuber
 
 - A comment must not soften or excuse the code beside it. No `TODO`, no "for now", no "workaround", no "should be fine", no note about what someone could add later. When code needs an excuse, change the code.
 - Running code says what the code does: names, types, tests, and error messages.
-- The only comments are `///` and `//!` documentation in `src/` that inform the reader of a fact: what a type is, what a flag means. The `///` lines in `src/cli.rs` are the text of `revgate --help`.
+- The only comments are `///` and `//!` documentation in `src/` and `examples/checkout/src/` that inform the reader of a fact: what a type is, what a flag means. The `///` lines in `src/cli.rs` are the text of `revgate --help`.
 - Plain `//` comments, and comments in tests, scripts, and configuration, are not allowed.
 - Reasons go in `docs/design.md`, `docs/architecture.md`, or the commit message.
 - `scripts/check-no-comments.sh` enforces this, including a list of excuse phrases. It runs in `scripts/check.sh` and in CI.
