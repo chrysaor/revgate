@@ -30,21 +30,22 @@ A Rust CLI for agents. It compares the HTTP 5xx rate of two revisions of a Kuber
 
 ## IMBH facts are not guesses
 
-- `docs/design.md` lists the IMBH assumptions that no one has checked against a real `imbhd`. Do not add a branch for behavior you have not observed.
-- IMBH has no `json_get_num`. Read numeric attributes from the `attributes` JSON text in Rust.
-- When you confirm or refute an assumption against a real server, update that list in the same change.
+- `docs/design.md` lists the IMBH facts that `scripts/verify-imbh.sh` confirms against a real `imbhd`. Do not add a branch for behavior you have not observed.
+- The IMBH documentation is not the source of truth. It does not list `json_get_num`, and `imbhd` 0.9.0 has it. Ask the server.
+- A change to the SQL or to row parsing is proven by `scripts/verify-imbh.sh`, not by the fake `imbhd`.
 
 ## Verification
 
 - Run `scripts/check.sh` before you claim that a change works.
 - A change to a verdict rule starts as a unit test in `src/verdict.rs`.
 - A change to the CLI contract starts as a test in `tests/` that runs the built binary against the fake `imbhd`.
-- The fake `imbhd` proves the contract of the CLI. It does not prove that the SQL runs on IMBH. Say which of the two you checked.
+- The fake `imbhd` proves the contract of the CLI. `scripts/verify-imbh.sh` proves that the SQL runs on IMBH. It needs Docker. Say which of the two you checked.
 
 ## Commands
 
 ```sh
 scripts/check.sh
+scripts/verify-imbh.sh
 cargo run -- schema compare
 cargo run -- compare --help
 ```

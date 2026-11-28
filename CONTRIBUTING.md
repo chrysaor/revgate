@@ -6,7 +6,7 @@ This guide covers the rules every change follows and the commands that check the
 
 If something is unclear, open an issue and ask. A question is welcome before any code. So is a report that `compare` returned a wrong verdict, even without a fix.
 
-The most useful contribution right now is a run against a real `imbhd`. The design lists the assumptions that no one has checked yet.
+The most useful contribution right now is the reproduction test on kind that the design describes.
 
 ## Check a change
 
@@ -17,6 +17,12 @@ scripts/check.sh
 ```
 
 The script runs `cargo fmt --check`, the comment check, `cargo clippy`, and `cargo test`. CI runs the same script on Linux and macOS, and checks that the crate builds with Rust 1.85.
+
+For a change to the SQL or to row parsing, also run the check against a real `imbhd`. It needs Docker and Python 3:
+
+```sh
+scripts/verify-imbh.sh
+```
 
 ## Rules
 

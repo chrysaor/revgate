@@ -10,7 +10,7 @@ A test sends the same requests to both revisions. The sample app records an Open
 
 | Command | Purpose | State |
 | --- | --- | --- |
-| `compare` | Compare two revisions for one test run and one HTTP route. | Implemented against a fake `imbhd`. |
+| `compare` | Compare two revisions for one test run and one HTTP route. | Implemented. Checked against `imbhd` 0.9.0. |
 | `schema compare` | Print the JSON Schema of the `compare` output. | Implemented. |
 | `revisions` | List the revisions of a Deployment and the number of requests observed for each. | Planned. |
 
@@ -81,20 +81,21 @@ The CLI sends SQL to `POST /api/query` and reads SERVER spans for one run and on
 
 ### Difference from design 0.1
 
-Design 0.1 counted 5xx responses in SQL with `json_get_num(attributes, 'http.response.status_code')`. The IMBH documentation lists `json_get_str` as the only JSON accessor, and `json_get_str` returns a value only for string attributes. `http.response.status_code` is an integer.
+Design 0.1 counted 5xx responses in SQL with `json_get_num(attributes, 'http.response.status_code')`. The CLI filters on string attributes in SQL, selects the `attributes` JSON text, and reads the status code in Rust.
 
-The CLI therefore filters on string attributes in SQL, selects the `attributes` JSON text, and reads the status code in Rust. This choice works whether or not `json_get_num` exists.
+`json_get_num` exists in `imbhd` 0.9.0, although the IMBH documentation does not list it. Counting in SQL is therefore possible. The CLI keeps the row-level query because it needs each `(trace_id, span_id)` pair to count a resent span once, and `imbhd` stores a resent span as a second row.
 
-### Assumptions not yet checked against a real `imbhd`
+### What `scripts/verify-imbh.sh` confirms against a real `imbhd`
 
-These come from the IMBH documentation on its main branch. No one has run them against `imbhd` 0.9.0 yet.
+The script starts `ghcr.io/moriyoshi/imbh:0.9.0`, sends spans over OTLP/HTTP, and runs the built CLI. It confirmed these facts on 2026-11-29:
 
 - `/api/query` answers with a JSON array of row objects.
 - `kind` holds the text `SERVER`.
-- `json_get_str` treats a key with dots, such as `k8s.namespace.name`, as one key.
-- `hex(trace_id)` returns 32 hexadecimal digits with no prefix. The CLI lowercases them.
-- `attributes` is a flat JSON object with `http.response.status_code` as a top-level key.
-- The error response format is unknown. On a status other than 2xx, the CLI reports the status and the first 200 characters of the body.
+- `json_get_str` treats a key with dots, such as `k8s.namespace.name`, as one key. It returns null for a number.
+- `hex(trace_id)` returns 32 lowercase hexadecimal digits with no prefix.
+- `attributes` is a flat JSON object, and an integer attribute stays a JSON number.
+- `imbhd` stores a resent span again. The CLI counts it once.
+- A query error answers with status 400 and `{"error": "..."}`.
 
 ## Reproduction test
 
@@ -107,7 +108,7 @@ The test runs on kind. It confirms each rollout with `kubectl rollout status`, t
 | Only 80 candidate traces arrive before the timeout | `inconclusive`, expected 100 and observed 80, exit code 3 |
 | Both revisions serve requests at once and a span is sent twice | Counts are per serving revision. The repeated span counts once. |
 
-`tests/` runs these four rows today against a fake `imbhd`. The kind test is the next milestone.
+`tests/` runs these four rows against a fake `imbhd`, and `scripts/verify-imbh.sh` runs the first three against a real `imbhd` with spans that a script sends. The kind test, with a real Deployment and a real app, is the next milestone.
 
 On 2026-11-28 the Kubernetes project maintained versions 1.35 to 1.37. The kind test targets the kind v0.33.0 node images for 1.37.0 and 1.35.8.
 

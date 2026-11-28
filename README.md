@@ -6,7 +6,7 @@
 
 You send the same test requests to both revisions. `rollout-check` reads the OpenTelemetry traces of those requests from [IMBH](https://github.com/moriyoshi/imbh), compares the 5xx rates, and prints one JSON object with a verdict and the trace IDs of failed requests.
 
-The project is at an early stage. `compare` passes its tests against a fake `imbhd`. A test against a real cluster and a real `imbhd` is the next milestone. See [the design](docs/design.md) for the assumptions that the test must confirm.
+The project is at an early stage. `compare` passes its tests against a fake `imbhd` and against a real `imbhd` 0.9.0 with spans that a script sends. A test with a real cluster and a real app is the next milestone. See [the design](docs/design.md).
 
 ## Install
 
