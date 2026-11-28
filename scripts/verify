@@ -159,6 +159,7 @@ journeys() {
 		--run-id journey-short --route 'GET /checkout'
 	journey spans-other-run 3 '"observed":0' --run-id journey-none --route 'GET /checkout'
 	journey spans-quoted-route 3 '"observed":0' --run-id journey-pass --route "GET /o'brien"
+	journey spans-backslash-route 3 '"observed":0' --run-id journey-pass --route 'GET /o\'
 
 	count=$((count + 1))
 	dir="$root/reject-injected-run-id"
