@@ -212,10 +212,9 @@ compare) compare "$@" ;;
 journeys) journeys ;;
 all)
 	launch
-	code=0
-	journeys || code=$?
+	journeys && journeys_result=0 || journeys_result=$?
 	cleanup
-	exit "$code"
+	exit "$journeys_result"
 	;;
 cleanup) cleanup ;;
 *)
