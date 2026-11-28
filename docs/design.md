@@ -113,6 +113,7 @@ The script starts `ghcr.io/moriyoshi/imbh:0.9.0`, sends spans over OTLP/HTTP, an
 - `attributes` is a flat JSON object, and an integer attribute stays a JSON number.
 - `imbhd` stores a resent span again. The CLI counts it once.
 - A query error answers with status 400 and `{"error": "..."}`.
+- A doubled single quote is the only escape in a string literal. A backslash is a plain character, so `'GET /o\'` is one literal.
 
 ## Reproduction test
 
