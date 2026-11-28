@@ -8,6 +8,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   create:
     if: github.ref_type == 'tag'
@@ -50,14 +54,20 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - run: rustup toolchain install stable --profile minimal --target ${{ matrix.target }}
-      - run: cargo build --release --locked --target ${{ matrix.target }}
+      - run: rustup toolchain install stable --profile minimal --target "$TARGET"
+        env:
+          TARGET: ${{ matrix.target }}
+      - run: cargo build --release --locked --target "$TARGET"
+        env:
+          TARGET: ${{ matrix.target }}
       - name: Pack the binary
+        env:
+          TARGET: ${{ matrix.target }}
         run: |
           version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
-          name="revgate-$version-${{ matrix.target }}"
+          name="revgate-$version-$TARGET"
           mkdir "$name"
-          cp "target/${{ matrix.target }}/release/revgate" README.md CHANGELOG.md LICENSE-MIT LICENSE-APACHE "$name/"
+          cp "target/$TARGET/release/revgate" README.md CHANGELOG.md LICENSE-MIT LICENSE-APACHE "$name/"
           "$name/revgate" --version
           tar -czf "$name.tar.gz" "$name"
           shasum -a 256 "$name.tar.gz" >"$name.tar.gz.sha256"

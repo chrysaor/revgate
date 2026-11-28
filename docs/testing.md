@@ -25,6 +25,8 @@ They prove that the code has no excuse comments, that the core imports no shell 
 
 `cargo deny check` reads the advisory database and the license of every crate in `Cargo.lock`, including the dev-dependencies. It fails on a license outside the list in `deny.toml`, a crate with an advisory, a yanked crate, and a crate from an unknown registry or git source. It needs the network, so CI runs it and `scripts/check.sh` does not.
 
+CI also runs `cargo deny check advisories` on `examples/checkout`, `actionlint`, which rejects a workflow that GitHub would refuse to start, and `zizmor --offline .github`, which looks for unsafe patterns in the workflows: unpinned actions, template injection, and broad permissions. The `security` workflow repeats the advisory checks every Monday, because an advisory can appear without a change in this repository.
+
 ### Unit tests
 
 A unit test states one example of a rule: an increase equal to the allowance passes, a row without a status code is an error. It proves the rule for that example. It does not prove the rule for other values.
@@ -71,6 +73,14 @@ CI runs every mutant on every pull request and on `main`. A run takes about seve
 ### Reproduction on kind
 
 `scripts/verify-kind all` deploys the sample app and `imbhd` on a kind cluster and runs the CLI during real rollouts. It proves that the spans of a real Deployment carry the revision and that the tallies match what a client sent. [The design](design.md#reproduction-test) describes the journeys.
+
+## What CI runs
+
+`scripts/ci-changes.sh` reads the files that a pull request changes. A pull request that changes only documentation skips the real `imbhd`, kind, and mutation jobs. The mutation job also needs a change to the crate, its tests, or its configuration. A push to `main` runs every job.
+
+While the repository is private, the macOS check runs only on a push to `main`, because a private repository pays ten times the Linux rate for a macOS minute. A public repository runs it on every pull request. `check (macos-latest)` is a required check only while the repository is public.
+
+`scripts/ci-install.sh` downloads actionlint, cargo-deny, cargo-mutants, and zizmor as release archives and checks the SHA-256 of each. To change a version, change its URL and its hash there.
 
 ## Where a new test goes
 

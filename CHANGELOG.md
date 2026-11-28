@@ -15,6 +15,8 @@ This file lists the notable changes in each release. The format follows [Keep a 
 - `scripts/mutants.sh` runs mutation tests with cargo-mutants 27.1.0 and fails on a missed mutant. `docs/testing.md` describes every test layer.
 - `cargo deny check` checks the licenses, the advisories, and the sources of the dependencies. `deny.toml` allows MIT, Apache-2.0, and Unicode-3.0.
 - The `release` workflow builds archives for Linux and macOS on a version tag and attaches them to a GitHub release. CI checks the crates.io package with `cargo publish --dry-run`.
+- CI checks the workflows with actionlint 1.7.12 and zizmor 1.33.1 and the advisories of the sample app, and a weekly `security` workflow checks the advisories again. Dependabot also updates the sample app and its base images.
+- The README explains why the tool exists, how a run works, how the verdict is computed, and what the tool does not do.
 
 ### Changed
 
