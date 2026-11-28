@@ -14,6 +14,7 @@ This file lists the notable changes in each release. The format follows [Keep a 
 - Property tests for the domain types, the verdict, the report, and the SQL and row parsing, and a check of every `compare` output against `schema/compare.v1.json`.
 - `scripts/mutants.sh` runs mutation tests with cargo-mutants 27.1.0 and fails on a missed mutant. `docs/testing.md` describes every test layer.
 - `cargo deny check` checks the licenses, the advisories, and the sources of the dependencies. `deny.toml` allows MIT, Apache-2.0, and Unicode-3.0.
+- The `release` workflow builds archives for Linux and macOS on a version tag and attaches them to a GitHub release. CI checks the crates.io package with `cargo publish --dry-run`.
 
 ### Changed
 
