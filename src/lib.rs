@@ -1,0 +1,8 @@
+//! Compares the HTTP 5xx rate of two Kubernetes Deployment revisions from
+//! OpenTelemetry SERVER spans stored in IMBH.
+
+pub mod cli;
+pub mod domain;
+pub mod imbh;
+pub mod report;
+pub mod verdict;

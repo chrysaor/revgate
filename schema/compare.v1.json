@@ -1,0 +1,125 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/chrysaor/rollout-check/blob/main/schema/compare.v1.json",
+  "title": "rollout-check compare output",
+  "description": "The single JSON object that `rollout-check compare` writes to stdout. Exit codes: 0 pass, 1 regression, 3 inconclusive, 4 query_failed.",
+  "type": "object",
+  "required": ["schema_version", "status"],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "status": { "enum": ["pass", "regression", "inconclusive", "query_failed"] }
+  },
+  "oneOf": [
+    {
+      "description": "Both revisions reached the expected span count and were compared.",
+      "type": "object",
+      "required": [
+        "schema_version",
+        "status",
+        "expected_per_revision",
+        "baseline",
+        "candidate",
+        "delta_pp",
+        "max_delta_pp",
+        "evidence"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "schema_version": { "const": 1 },
+        "status": { "enum": ["pass", "regression"] },
+        "expected_per_revision": { "$ref": "#/$defs/expected_per_revision" },
+        "baseline": { "$ref": "#/$defs/tally" },
+        "candidate": { "$ref": "#/$defs/tally" },
+        "delta_pp": {
+          "description": "Candidate 5xx rate minus baseline 5xx rate, in percentage points of observed spans.",
+          "type": "number"
+        },
+        "max_delta_pp": { "$ref": "#/$defs/max_delta_pp" },
+        "evidence": { "$ref": "#/$defs/evidence" }
+      }
+    },
+    {
+      "description": "At least one revision reported fewer spans than expected before the timeout.",
+      "type": "object",
+      "required": [
+        "schema_version",
+        "status",
+        "reason",
+        "expected_per_revision",
+        "baseline",
+        "candidate",
+        "max_delta_pp",
+        "evidence"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "schema_version": { "const": 1 },
+        "status": { "const": "inconclusive" },
+        "reason": { "enum": ["insufficient_spans"] },
+        "expected_per_revision": { "$ref": "#/$defs/expected_per_revision" },
+        "baseline": { "$ref": "#/$defs/tally" },
+        "candidate": { "$ref": "#/$defs/tally" },
+        "max_delta_pp": { "$ref": "#/$defs/max_delta_pp" },
+        "evidence": { "$ref": "#/$defs/evidence" }
+      }
+    },
+    {
+      "description": "The IMBH request failed, answered with a non-2xx status, or returned rows that could not be parsed.",
+      "type": "object",
+      "required": ["schema_version", "status", "error"],
+      "additionalProperties": false,
+      "properties": {
+        "schema_version": { "const": 1 },
+        "status": { "const": "query_failed" },
+        "error": { "type": "string" }
+      }
+    }
+  ],
+  "$defs": {
+    "expected_per_revision": {
+      "description": "Spans each revision had to report for a conclusive comparison.",
+      "type": "integer",
+      "minimum": 1
+    },
+    "max_delta_pp": {
+      "description": "Largest allowed increase of the 5xx rate, in percentage points.",
+      "type": "number",
+      "minimum": 0
+    },
+    "tally": {
+      "type": "object",
+      "required": ["revision", "observed", "http_5xx"],
+      "additionalProperties": false,
+      "properties": {
+        "revision": {
+          "description": "The pod-template-hash label of the revision.",
+          "type": "string"
+        },
+        "observed": {
+          "description": "Distinct SERVER spans, counted once per (trace_id, span_id).",
+          "type": "integer",
+          "minimum": 0
+        },
+        "http_5xx": {
+          "description": "Observed spans whose http.response.status_code is 500 to 599.",
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "evidence": {
+      "description": "Candidate spans with a 5xx status, ordered by trace_id. Filled only for regression.",
+      "type": "array",
+      "maxItems": 3,
+      "items": {
+        "type": "object",
+        "required": ["trace_id", "http_status"],
+        "additionalProperties": false,
+        "properties": {
+          "trace_id": { "type": "string", "pattern": "^[0-9a-f]{32}$" },
+          "http_status": { "type": "integer", "minimum": 500, "maximum": 599 }
+        }
+      }
+    }
+  }
+}
