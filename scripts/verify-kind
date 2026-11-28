@@ -324,7 +324,18 @@ journeys() {
 		fi
 		sleep 0.5
 	done
-	describe_state "paused mid-rollout: $baseline and $candidate both serve the checkout Service"
+	tries=0
+	seen=""
+	until echo "$seen" | grep -qx "$baseline" && echo "$seen" | grep -qx "$candidate"; do
+		tries=$((tries + 1))
+		if [ "$tries" -gt 240 ]; then
+			echo "kube-proxy did not route /healthz to both $baseline and $candidate"
+			exit 1
+		fi
+		seen="$(printf '%s\n%s' "$seen" "$(app_answers || true)")"
+		sleep 0.25
+	done
+	describe_state "paused mid-rollout: $baseline and $candidate both answered /healthz through the checkout Service"
 	send_requests "$root/$id" "$run" 200 requests
 	if $traffic wait "$imbh_url" "$run" 200 >"$root/$id/stored.txt" &&
 		$traffic resend "$imbh_url" "$run" 20 >>"$root/$id/stored.txt" &&
