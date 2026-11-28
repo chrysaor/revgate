@@ -9,6 +9,7 @@
 - `spans-other-route` ignores spans with another span name.
 - `spans-client` ignores CLIENT spans.
 - `spans-quoted-route` keeps a single quote in `--route` inside the SQL text.
+- `spans-backslash-route` keeps a backslash at the end of `--route` inside the SQL text.
 
 ## How to get to it (user POV)
 
@@ -24,6 +25,7 @@ Preconditions:
 - **What the server holds.** Run `curl -s http://127.0.0.1:14319/api/query --data "SELECT kind, name, count(*) AS n FROM spans GROUP BY kind, name"`. The answer shows more than 100 rows per revision, which proves that the CLI and not `imbhd` removed the repeats.
 - **Other run.** Run `scripts/verify journeys`. The line `PASS  spans-other-run` appears.
 - **Quote in the route.** Run `scripts/verify journeys`. The line `PASS  spans-quoted-route` appears. The exit code of that journey is 3 with `"observed":0`. Exit code 4 would mean that the quote broke the SQL.
+- **Backslash in the route.** Run `scripts/verify journeys`. The line `PASS  spans-backslash-route` appears with exit code 3 and `"observed":0`. Exit code 4 would mean that `imbhd` read the backslash as an escape and the literal did not end.
 
 ## Gotchas
 
