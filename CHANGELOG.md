@@ -18,6 +18,7 @@ This file lists the notable changes in each release. The format follows [Keep a 
 ### Changed
 
 - A duration such as `--timeout 30s` is a whole number and one unit: `ms`, `s`, `m`, or `h`. The CLI parses it without the `humantime` crate, which has the unmaintained advisory RUSTSEC-2026-0542.
+- `--expected-per-revision` is documented as a minimum. A revision that reports more spans is judged on all of them.
 
 ### Fixed
 

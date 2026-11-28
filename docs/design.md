@@ -63,6 +63,8 @@ The 5xx rate of a revision is `http_5xx / observed * 100`. `delta_pp` is the can
 
 The CLI polls until both revisions reach `--expected-per-revision` spans or the timeout expires. It never judges a revision on a partial sample, because a missing span could be a missing failure.
 
+`--expected-per-revision` is a minimum. A revision that reports more spans is judged on every span it reports, and the rate uses the observed count. During a rollout the Service splits requests between the revisions unevenly, so the caller knows the least each revision will serve and not the exact number. In the paused rollout of the reproduction test, 200 requests split 137 to 63 on one run and 138 to 62 on another. The cost is that two test runs that share one run ID are judged as one. The caller must give each run its own run ID.
+
 Polling stops a closing reserve before the timeout. The reserve is a tenth of `--timeout`, at most 250 ms, and leaves time to start the process, write the report, and exit. A query that would run past that point is cut off there. Without the reserve, an inconclusive run on kind with `--timeout 15s` took 15003 ms of wall time. With it, the same run took 14380 ms.
 
 ## Kubernetes

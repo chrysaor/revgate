@@ -54,7 +54,7 @@ The command writes the JSON object to stdout and progress logs to stderr. It nev
 | 0 | `pass` | The 5xx rate rose by no more than `--max-delta-pp` percentage points. |
 | 1 | `regression` | The 5xx rate rose by more than `--max-delta-pp` percentage points. |
 | 2 | none | A required argument is missing or malformed. |
-| 3 | `inconclusive` | A revision has fewer spans than `--expected-per-revision`. |
+| 3 | `inconclusive` | A revision has fewer spans than `--expected-per-revision`. More spans than that are all counted. |
 | 4 | `query_failed` | The IMBH request failed or the response could not be read. |
 | 5 | none | revgate could not encode or write its report. |
 

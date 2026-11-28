@@ -8,6 +8,7 @@
 - `compare-tolerated-failures` exits 0 with candidate failures inside the allowance and still fills `evidence`.
 - `compare-regression` exits 1 when the rise is larger than `--max-delta-pp`.
 - `compare-inconclusive` exits 3 when a revision has fewer spans than `--expected-per-revision`.
+- `compare-more-than-expected` judges a revision that reports more spans than `--expected-per-revision` on every span it reports.
 - `compare-boundary` passes a rise that equals `--max-delta-pp` exactly.
 
 ## How to get to it (user POV)

@@ -104,7 +104,7 @@ pub struct CompareArgs {
     /// `pod-template-hash` of the candidate revision.
     #[arg(long)]
     pub candidate: Revision,
-    /// Spans each revision must report before the comparison is conclusive.
+    /// Fewest spans each revision must report before the comparison is conclusive.
     #[arg(long)]
     pub expected_per_revision: NonZeroU64,
     /// Largest allowed increase of the 5xx rate, in percentage points.
