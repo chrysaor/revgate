@@ -1,4 +1,5 @@
 /target
+/examples/checkout/target
 /.claude/settings.local.json
 /.claude/worktrees
 /.verify
