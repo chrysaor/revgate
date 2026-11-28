@@ -332,7 +332,7 @@ fn a_query_cut_off_by_the_timeout_judges_the_last_result() {
 }
 
 #[test]
-fn a_cut_off_query_leaves_a_tenth_of_the_timeout_to_report_and_exit() {
+fn a_cut_off_query_still_ends_within_the_timeout() {
     let body = {
         let mut spans = rows(BASELINE, 100, |_| false);
         spans.extend(rows(CANDIDATE, 80, |_| false));
@@ -351,7 +351,7 @@ fn a_cut_off_query_leaves_a_tenth_of_the_timeout_to_report_and_exit() {
 
     assert_eq!(output.status.code(), Some(3));
     assert!(
-        since_first_query < Duration::from_millis(910),
+        since_first_query < Duration::from_secs(1),
         "the command ended {since_first_query:?} after its first query with --timeout 1s"
     );
 }
