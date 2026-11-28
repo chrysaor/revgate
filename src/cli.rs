@@ -124,3 +124,14 @@ impl Cli {
         cli
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_timeout_of_exactly_24_hours_is_the_longest_accepted() {
+        assert_eq!(parse_timeout("24h"), Ok(Duration::from_secs(24 * 60 * 60)));
+        assert!(parse_timeout("86401s").is_err());
+    }
+}

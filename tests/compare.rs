@@ -467,6 +467,7 @@ fn argument_errors_exit_2_with_empty_stdout() {
             "18446744073709551615s",
         ),
         with(base_args(Some("http://127.0.0.1:9")), "--timeout", "0s"),
+        with(base_args(Some("http://127.0.0.1:9")), "--timeout", "86401s"),
         with(
             base_args(Some("http://127.0.0.1:9")),
             "--max-delta-pp",
