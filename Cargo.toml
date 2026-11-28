@@ -26,4 +26,5 @@ unimplemented = "deny"
 indexing_slicing = "deny"
 
 [dev-dependencies]
+jsonschema = { version = "0.63.2", default-features = false }
 proptest = { version = "1.11.0", default-features = false, features = ["std"] }

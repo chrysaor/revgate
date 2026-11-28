@@ -153,3 +153,167 @@ pub fn query_failed(error: &str) -> Report {
         }),
     }
 }
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+mod properties {
+    use proptest::prelude::*;
+    use proptest::test_runner::Config;
+    use serde_json::Value;
+
+    use super::*;
+    use crate::domain::ServerSpan;
+    use crate::verdict::evidence;
+
+    const STATUS_TABLE: [(&str, u8); 4] = [
+        ("pass", 0),
+        ("regression", 1),
+        ("inconclusive", 3),
+        ("query_failed", 4),
+    ];
+
+    fn config() -> Config {
+        Config {
+            failure_persistence: None,
+            ..Config::default()
+        }
+    }
+
+    fn validator() -> jsonschema::Validator {
+        jsonschema::validator_for(&serde_json::from_str(COMPARE_SCHEMA).unwrap()).unwrap()
+    }
+
+    fn table_exit_code(status: &str) -> Option<u8> {
+        STATUS_TABLE
+            .iter()
+            .find(|(name, _)| *name == status)
+            .map(|(_, code)| *code)
+    }
+
+    fn check(report: &Report, want_status: &str) -> Result<(), TestCaseError> {
+        let output = serde_json::to_value(&report.output).unwrap();
+        let errors: Vec<String> = validator()
+            .iter_errors(&output)
+            .map(|e| e.to_string())
+            .collect();
+        prop_assert!(errors.is_empty(), "{output}: {errors:?}");
+        prop_assert_eq!(&output["status"], want_status);
+        prop_assert_eq!(
+            serde_json::to_value(report.status).unwrap(),
+            Value::from(want_status)
+        );
+        prop_assert_eq!(
+            Some(report.status.exit_code()),
+            table_exit_code(want_status)
+        );
+        Ok(())
+    }
+
+    fn tally() -> impl Strategy<Value = RevisionTally> {
+        ("[A-Za-z0-9._-]{1,63}", any::<u64>(), any::<u64>()).prop_map(
+            |(revision, observed, http_5xx)| RevisionTally {
+                revision: revision.parse().unwrap(),
+                observed,
+                http_5xx,
+            },
+        )
+    }
+
+    fn verdict() -> impl Strategy<Value = Verdict> {
+        let delta = prop_oneof![
+            any::<f64>().prop_filter("finite", |d| d.is_finite()),
+            -100.0f64..=100.0
+        ];
+        prop_oneof![
+            delta
+                .clone()
+                .prop_map(|delta_pp| Verdict::Pass { delta_pp }),
+            delta.prop_map(|delta_pp| Verdict::Regression { delta_pp }),
+            Just(Verdict::Inconclusive {
+                reason: InconclusiveReason::InsufficientSpans
+            }),
+        ]
+    }
+
+    fn failures() -> impl Strategy<Value = Vec<ServerSpan>> {
+        proptest::collection::vec(("[0-9a-fA-F]{32}", "[0-9a-f]{16}", 500u16..=599), 0..8).prop_map(
+            |spans| {
+                spans
+                    .into_iter()
+                    .map(|(trace_id, span_id, http_status)| ServerSpan {
+                        trace_id: trace_id.parse().unwrap(),
+                        span_id: span_id.parse().unwrap(),
+                        revision: "cand".parse().unwrap(),
+                        http_status,
+                    })
+                    .collect()
+            },
+        )
+    }
+
+    proptest! {
+        #![proptest_config(config())]
+
+        #[test]
+        fn every_verdict_report_matches_the_schema_and_the_exit_code_table(
+            verdict in verdict(),
+            baseline in tally(),
+            candidate in tally(),
+            failures in failures(),
+            expected in 1u64..,
+            max_delta_pp in prop_oneof![0.0f64..=100.0, 0.0f64..=f64::MAX],
+        ) {
+            let want_status = match verdict {
+                Verdict::Pass { .. } => "pass",
+                Verdict::Regression { .. } => "regression",
+                Verdict::Inconclusive { .. } => "inconclusive",
+            };
+            let report = super::verdict(
+                &verdict,
+                &baseline,
+                &candidate,
+                &evidence(failures),
+                NonZeroU64::new(expected).unwrap(),
+                max_delta_pp.to_string().parse().unwrap(),
+            );
+            check(&report, want_status)?;
+            let output = serde_json::to_value(&report.output).unwrap();
+            prop_assert_eq!(&output["expected_per_revision"], &Value::from(expected));
+            prop_assert_eq!(&output["max_delta_pp"], &Value::from(max_delta_pp));
+            prop_assert_eq!(&output["baseline"]["observed"], &Value::from(baseline.observed));
+            prop_assert_eq!(&output["candidate"]["http_5xx"], &Value::from(candidate.http_5xx));
+            match verdict {
+                Verdict::Pass { delta_pp } | Verdict::Regression { delta_pp } => {
+                    prop_assert_eq!(&output["delta_pp"], &Value::from(delta_pp));
+                }
+                Verdict::Inconclusive { .. } => {
+                    prop_assert_eq!(&output["reason"], "insufficient_spans");
+                }
+            }
+        }
+
+        #[test]
+        fn every_query_failure_report_matches_the_schema_and_keeps_the_error(error in any::<String>()) {
+            let report = query_failed(&error);
+            check(&report, "query_failed")?;
+            prop_assert_eq!(&serde_json::to_value(&report.output).unwrap()["error"], &Value::from(error));
+        }
+    }
+
+    #[test]
+    fn every_status_has_one_row_in_the_exit_code_table() {
+        for status in Status::ALL {
+            let name = serde_json::to_value(status).unwrap();
+            assert_eq!(
+                table_exit_code(name.as_str().unwrap()),
+                Some(status.exit_code()),
+                "{name}"
+            );
+        }
+    }
+}
