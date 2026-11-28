@@ -28,6 +28,8 @@ scripts/mutants.sh
 
 The script must report zero missed mutants. CI runs it too.
 
+A new dependency must pass `cargo deny check`, which `cargo install cargo-deny --version 0.20.2 --locked` installs. `deny.toml` lists the allowed licenses.
+
 For a change to the SQL or to row parsing, also run the check against a real `imbhd`. It needs Docker and Python 3:
 
 ```sh

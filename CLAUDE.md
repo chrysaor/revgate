@@ -59,6 +59,7 @@ A Rust CLI for agents. It compares the HTTP 5xx rate of two revisions of a Kuber
 ```sh
 scripts/check.sh
 scripts/mutants.sh
+cargo deny check
 scripts/verify all
 cargo run -- schema compare
 cargo run -- compare --help
