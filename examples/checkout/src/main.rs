@@ -9,6 +9,7 @@ use std::env;
 use std::error::Error;
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
 use opentelemetry::propagation::{Extractor, TextMapPropagator};
@@ -212,8 +213,11 @@ fn run() -> Result<(), BoxError> {
     let server = Arc::new(Server::http(&config.listen)?);
     let mut signals = Signals::new([SIGTERM, SIGINT])?;
     let stopper = Arc::clone(&server);
+    let stop_requested = Arc::new(AtomicBool::new(false));
+    let stop_flag = Arc::clone(&stop_requested);
     thread::spawn(move || {
         if signals.forever().next().is_some() {
+            stop_flag.store(true, Ordering::SeqCst);
             stopper.unblock();
         }
     });
@@ -235,6 +239,9 @@ fn run() -> Result<(), BoxError> {
         app.handle(request);
     }
     provider.shutdown()?;
+    if !stop_requested.load(Ordering::SeqCst) {
+        return Err("the server stopped accepting requests without a stop signal".into());
+    }
     eprintln!("checkout: stopped after flushing every span");
     Ok(())
 }
