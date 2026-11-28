@@ -466,6 +466,19 @@ fn argument_errors_exit_2_with_empty_stdout() {
             "--timeout",
             "18446744073709551615s",
         ),
+        with(base_args(Some("http://127.0.0.1:9")), "--timeout", "0s"),
+        with(
+            base_args(Some("http://127.0.0.1:9")),
+            "--max-delta-pp",
+            "-1",
+        ),
+        with(
+            base_args(Some("http://127.0.0.1:9")),
+            "--max-delta-pp",
+            "NaN",
+        ),
+        base_args(Some("http://")),
+        base_args(Some("https://127.0.0.1:9")),
     ];
     for args in cases {
         let output = run(&args);
@@ -567,4 +580,102 @@ fn the_schema_check_rejects_an_output_that_breaks_the_contract() {
     let mut extra = pass.clone();
     extra["reason"] = json!("insufficient_spans");
     assert!(!validator.is_valid(&extra), "{extra}");
+}
+
+#[test]
+fn a_response_of_several_megabytes_is_read_in_full() {
+    let padding = "x".repeat(10_000);
+    let mut spans = rows(BASELINE, 100, |_| false);
+    spans.extend(rows(CANDIDATE, 100, |_| false));
+    for span in &mut spans {
+        let mut attributes: Value =
+            serde_json::from_str(span["attributes"].as_str().unwrap()).unwrap();
+        attributes["padding"] = json!(padding);
+        span["attributes"] = json!(attributes.to_string());
+    }
+    let imbh = FakeImbh::serving(spans);
+
+    let output = run(&base_args(Some(&imbh.url)));
+
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(json_stdout(&output)["candidate"], tally(CANDIDATE, 100, 0));
+}
+
+#[test]
+fn a_later_query_that_fails_is_a_query_failure_with_exit_4() {
+    let short = {
+        let mut spans = rows(BASELINE, 100, |_| false);
+        spans.extend(rows(CANDIDATE, 50, |_| false));
+        Value::Array(spans).to_string()
+    };
+    let imbh = FakeImbh::start(move |index| {
+        if index == 0 {
+            (200, short.clone())
+        } else {
+            (400, r#"{"error":"table spans is gone"}"#.to_owned())
+        }
+    });
+
+    let output = run(&base_args(Some(&imbh.url)));
+
+    assert_eq!(output.status.code(), Some(4));
+    let report = json_stdout(&output);
+    assert_eq!(report["status"], "query_failed");
+    assert!(
+        report["error"].as_str().unwrap().contains("400"),
+        "{report}"
+    );
+    assert_eq!(imbh.request_count(), 2);
+}
+
+#[test]
+fn stderr_reports_each_query_once_in_order() {
+    let mut spans = rows(BASELINE, 100, |_| false);
+    spans.extend(rows(CANDIDATE, 80, |_| false));
+    let imbh = FakeImbh::serving(spans);
+    let args = with(base_args(Some(&imbh.url)), "--timeout", "1s");
+
+    let output = run(&args);
+
+    assert_eq!(output.status.code(), Some(3));
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    let numbers: Vec<usize> = stderr
+        .lines()
+        .filter_map(|line| line.strip_prefix("revgate: query "))
+        .map(|rest| rest.split(':').next().unwrap().parse().unwrap())
+        .collect();
+    assert!(numbers.len() > 1, "the command did not poll: {stderr}");
+    assert_eq!(numbers, (1..=numbers.len()).collect::<Vec<_>>(), "{stderr}");
+    assert!(
+        stderr.contains(&format!("candidate {CANDIDATE} observed 80/100")),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn polling_does_not_sleep_past_the_timeout() {
+    let mut spans = rows(BASELINE, 100, |_| false);
+    spans.extend(rows(CANDIDATE, 80, |_| false));
+    let imbh = FakeImbh::serving(spans);
+    let args = with(
+        with(base_args(Some(&imbh.url)), "--timeout", "4s"),
+        "--poll-interval",
+        "3s",
+    );
+
+    let started = Instant::now();
+    let output = run(&args);
+    let elapsed = started.elapsed();
+
+    assert_eq!(output.status.code(), Some(3));
+    assert_eq!(imbh.request_count(), 2);
+    assert!(
+        elapsed < Duration::from_secs(4),
+        "--timeout 4s with --poll-interval 3s took {elapsed:?}"
+    );
 }
