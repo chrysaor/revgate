@@ -7,11 +7,14 @@ A Rust CLI for agents. It compares the HTTP 5xx rate of two revisions of a Kuber
 - Everything committed to this repository is English: code, comments, docs, commit messages, PR text.
 - Conversation with the maintainer follows the maintainer's global settings.
 
-## No comments
+## Comments inform, they never excuse
 
-- Code, scripts, and configuration carry no comments. Names and structure say what the code does, and the reasons go in `docs/design.md` or the commit message.
-- The one exception is `///` and `//!` documentation in `src/`.
-- `scripts/check-no-comments.sh` enforces this. It runs in `scripts/check.sh` and in CI.
+- A comment must not soften or excuse the code beside it. No `TODO`, no "for now", no "workaround", no "should be fine", no note about what someone could add later. When code needs an excuse, change the code.
+- Running code says what the code does: names, types, tests, and error messages.
+- The only comments are `///` and `//!` documentation in `src/` that inform the reader of a fact: what a type is, what a flag means. The `///` lines in `src/cli.rs` are the text of `revgate --help`.
+- Plain `//` comments, and comments in tests, scripts, and configuration, are not allowed.
+- Reasons go in `docs/design.md`, `docs/architecture.md`, or the commit message.
+- `scripts/check-no-comments.sh` enforces this, including a list of excuse phrases. It runs in `scripts/check.sh` and in CI.
 
 ## Architecture
 

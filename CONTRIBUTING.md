@@ -27,7 +27,7 @@ scripts/verify all
 ## Rules
 
 - Everything in the repository is English: code, docs, commit messages, and pull request text.
-- Code, scripts, and configuration carry no comments. Names and structure say what the code does. Reasons go in `docs/design.md` or in the commit message. The one exception is `///` and `//!` documentation in `src/`.
+- A comment informs and never excuses. Write no `TODO`, no "for now", no "workaround", and no note about what someone could add later. When code needs an excuse, change the code. The only comments are `///` and `//!` documentation in `src/` that state a fact, such as the help text of a flag. Reasons go in `docs/` or in the commit message.
 - The code has a functional core and an imperative shell. `src/domain.rs`, `src/verdict.rs`, and `src/report.rs` do no I/O and import no shell module. `scripts/check-architecture.sh` enforces this.
 - Arguments are parsed and validated once, in `src/cli.rs`. Code past that point trusts its types.
 - Every verdict rule is a pure function with a unit test.

@@ -15,6 +15,8 @@ report() {
 
 report "comments in src/ (only /// and //! documentation is allowed):" \
 	"$(grep -rnE '^[[:space:]]*//([^/!]|$)|/\*' src || true)"
+report "a documentation comment in src/ that excuses the code (fix the code, or state the fact):" \
+	"$(grep -rniE '^[[:space:]]*//[/!].*(todo|fixme|xxx|hack|workaround|work around|for now|temporar|should be (fine|ok|okay|safe|enough)|probably|hopefully|ideally|in the future|eventually|not ideal|good enough|quick fix|just in case|for simplicity|best effort)' src || true)"
 report "comments in tests/:" \
 	"$(grep -rnE '^[[:space:]]*//|/\*' tests --include='*.rs' || true)"
 report "comments in scripts and configuration:" \
