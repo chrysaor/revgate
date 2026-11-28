@@ -16,6 +16,7 @@ use crate::domain::{
 const STATUS_CODE_ATTRIBUTE: &str = "http.response.status_code";
 const BODY_LIMIT: u64 = 256 * 1024 * 1024;
 const ERROR_BODY_PREVIEW: usize = 200;
+const MAX_CLOSING_RESERVE: Duration = Duration::from_millis(250);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueryError {
@@ -211,9 +212,16 @@ fn observe(
     Ok(observation)
 }
 
-/// Queries until both revisions reach `expected` spans or `timeout` runs out,
-/// and returns the last observation. Once one query has succeeded, a later
-/// query cut off by the timeout ends polling instead of failing it.
+/// The part of `--timeout` that polling leaves for the process to start, write
+/// its report, and exit: a tenth of the timeout, at most 250 ms.
+fn closing_reserve(timeout: Duration) -> Duration {
+    (timeout / 10).min(MAX_CLOSING_RESERVE)
+}
+
+/// Queries until both revisions reach `expected` spans or the polling time runs
+/// out, and returns the last observation. Polling time is `timeout` minus the
+/// closing reserve. Once one query has succeeded, a later query cut off by the
+/// polling time ends polling instead of failing it.
 pub fn poll(
     client: &Client,
     query: &SpanQuery,
@@ -221,7 +229,7 @@ pub fn poll(
     timeout: Duration,
     interval: Duration,
 ) -> Result<Observation, QueryError> {
-    let deadline = Instant::now() + timeout;
+    let deadline = Instant::now() + timeout - closing_reserve(timeout);
     let mut attempt = 1;
     let mut observation = observe(client, query, expected, deadline, attempt)?;
     while !observation.is_sufficient(expected) && Instant::now() + interval < deadline {
@@ -278,6 +286,18 @@ mod tests {
                 ("a".repeat(32).as_str(), 503),
                 ("b".repeat(32).as_str(), 200)
             ]
+        );
+    }
+
+    #[test]
+    fn the_closing_reserve_is_a_tenth_of_the_timeout_and_at_most_250_ms() {
+        assert_eq!(
+            closing_reserve(Duration::from_secs(1)),
+            Duration::from_millis(100)
+        );
+        assert_eq!(
+            closing_reserve(Duration::from_secs(30)),
+            Duration::from_millis(250)
         );
     }
 
