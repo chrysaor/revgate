@@ -45,6 +45,7 @@ revgate compare \
 - The command writes one JSON object to stdout and progress logs to stderr.
 - `schema/compare.v1.json` is the versioned JSON Schema of that object. `schema_version` changes when a field or a status value changes meaning.
 - The command never prompts. It ends within `--timeout`, which is at most 24 hours. A longer value is an argument error.
+- A duration is a whole number and one unit: `ms`, `s`, `m`, or `h`, such as `500ms` or `2m`. The CLI parses it itself. The `humantime` crate that did this before has an unmaintained advisory, RUSTSEC-2026-0542.
 - `evidence` holds at most three traces, all from failed candidate requests. It is filled for every status, so a `pass` with a few failures still names them.
 
 | Exit code | Status | Meaning |
