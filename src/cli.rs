@@ -46,12 +46,38 @@ fn parse_imbh_url(value: &str) -> Result<String, String> {
 
 const MAX_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
 
+const DURATION_UNITS: [(&str, u64); 4] = [("ms", 1), ("s", 1_000), ("m", 60_000), ("h", 3_600_000)];
+
+/// Parses a whole number followed by one of `ms`, `s`, `m`, or `h`, such as
+/// `500ms` or `2m`.
+fn parse_duration(value: &str) -> Result<Duration, String> {
+    let malformed = || "expected a whole number and a unit: ms, s, m, or h, such as 30s".to_owned();
+    let digits_end = value
+        .find(|c: char| !c.is_ascii_digit())
+        .ok_or_else(malformed)?;
+    let (digits, unit) = value.split_at(digits_end);
+    let millis_per_unit = DURATION_UNITS
+        .iter()
+        .find(|(name, _)| *name == unit)
+        .map(|(_, millis)| *millis)
+        .ok_or_else(malformed)?;
+    if digits.is_empty() {
+        return Err(malformed());
+    }
+    digits
+        .parse::<u64>()
+        .ok()
+        .and_then(|count| count.checked_mul(millis_per_unit))
+        .map(Duration::from_millis)
+        .ok_or_else(|| "duration is too large".to_owned())
+}
+
 fn parse_timeout(value: &str) -> Result<Duration, String> {
-    match humantime::parse_duration(value) {
+    match parse_duration(value) {
         Ok(d) if d.is_zero() => Err("duration must be greater than zero".to_owned()),
         Ok(d) if d > MAX_TIMEOUT => Err("duration must be at most 24h".to_owned()),
         Ok(d) => Ok(d),
-        Err(e) => Err(e.to_string()),
+        Err(e) => Err(e),
     }
 }
 
@@ -133,5 +159,75 @@ mod tests {
     fn a_timeout_of_exactly_24_hours_is_the_longest_accepted() {
         assert_eq!(parse_timeout("24h"), Ok(Duration::from_secs(24 * 60 * 60)));
         assert!(parse_timeout("86401s").is_err());
+    }
+
+    #[test]
+    fn a_duration_is_a_whole_number_and_one_unit() {
+        assert_eq!(parse_duration("500ms"), Ok(Duration::from_millis(500)));
+        assert_eq!(parse_duration("30s"), Ok(Duration::from_secs(30)));
+        assert_eq!(parse_duration("2m"), Ok(Duration::from_secs(120)));
+        assert_eq!(parse_duration("24h"), Ok(Duration::from_secs(86400)));
+        assert_eq!(parse_duration("0s"), Ok(Duration::ZERO));
+    }
+
+    #[test]
+    fn other_spellings_of_a_duration_are_errors() {
+        for value in [
+            "", "30", "s", "ms", "soon", "1.5s", "1h 30m", "1h30m", "-1s", "+5s", "30 s", " 30s",
+            "30s ", "30S", "30sec", "3d", "٣s",
+        ] {
+            assert!(parse_duration(value).is_err(), "{value:?} was accepted");
+        }
+    }
+
+    #[test]
+    fn a_duration_too_large_to_hold_is_an_error() {
+        assert!(parse_duration("18446744073709551616s").is_err());
+        assert!(parse_duration("18446744073709551615h").is_err());
+        assert!(parse_duration("18446744073709551615m").is_err());
+    }
+}
+
+#[cfg(test)]
+mod properties {
+    use proptest::prelude::*;
+    use proptest::test_runner::Config;
+
+    use super::*;
+
+    fn config() -> Config {
+        Config {
+            failure_persistence: None,
+            ..Config::default()
+        }
+    }
+
+    proptest! {
+        #![proptest_config(config())]
+
+        #[test]
+        fn a_number_and_a_unit_parse_to_that_many_units(
+            n in 0u64..=4_000_000,
+            (suffix, millis) in prop::sample::select(vec![("ms", 1u64), ("s", 1000), ("m", 60_000), ("h", 3_600_000)]),
+        ) {
+            prop_assert_eq!(
+                parse_duration(&format!("{n}{suffix}")),
+                Ok(Duration::from_millis(n * millis))
+            );
+        }
+
+        #[test]
+        fn any_text_parses_or_fails_without_a_panic(value in ".{0,24}") {
+            let _ = parse_duration(&value);
+        }
+
+        #[test]
+        fn an_accepted_duration_is_digits_then_a_unit(value in "[0-9a-z +.-]{0,8}") {
+            if parse_duration(&value).is_ok() {
+                let digits = value.trim_end_matches(|c: char| c.is_ascii_lowercase());
+                prop_assert!(!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()));
+                prop_assert!(["ms", "s", "m", "h"].contains(&value.trim_start_matches(|c: char| c.is_ascii_digit())));
+            }
+        }
     }
 }
