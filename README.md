@@ -8,6 +8,40 @@ You send the same test requests to both revisions. `revgate` reads the OpenTelem
 
 The project is at an early stage. `compare` passes its tests against a fake `imbhd`, against a real `imbhd` 0.9.0 with spans that a script sends, and on kind clusters with Kubernetes 1.37.0 and 1.35.8, where a sample app on a real Deployment records the spans during rolling updates. See [the design](docs/design.md), [the architecture](docs/architecture.md), and [the tests](docs/testing.md).
 
+## Why
+
+A rollout that finishes is not a rollout that works. `kubectl rollout status` reports that the new Pods are ready. It does not report that they answer requests correctly. An agent that deploys a change needs a yes or a no that it can act on without reading dashboards or Pod logs.
+
+`revgate` gives that answer from traces. It does not read Pod logs and it does not call the Kubernetes API. Each Pod records one span per request with the revision it belongs to, and `revgate` counts the spans of the two revisions that carry the ID of your test run.
+
+## How it works
+
+```text
+ test sender ──requests with x-revgate-run-id──▶ Service ──▶ Pods of the baseline revision
+                                                        └──▶ Pods of the candidate revision
+                                                                    │ one SERVER span per request
+                                                                    ▼
+ revgate compare ──one SQL query, repeated until both sides are complete──▶ imbhd
+        │
+        ▼
+ one JSON object on stdout and an exit code
+```
+
+1. Pause the rollout while both revisions serve, or keep the old revision next to the new one.
+2. Send test requests with a run ID that no other run uses. The app copies the ID to the span attribute `revgate.run_id`.
+3. Run `revgate compare` with the two revisions and the fewest spans you expect from each.
+4. Act on the exit code. Continue the rollout on 0, roll back on 1, and treat every other code as no answer.
+
+`revgate` polls IMBH until both revisions report at least `--expected-per-revision` spans or `--timeout` is near. It then compares the 5xx rates:
+
+```text
+rate     = http_5xx / observed * 100
+delta_pp = candidate rate - baseline rate
+pass       when delta_pp <= --max-delta-pp
+```
+
+A baseline of 100 spans with 2 failures and a candidate of 100 spans with 6 failures give a `delta_pp` of 4. That passes with `--max-delta-pp 5` and is a regression with `--max-delta-pp 3`. Failures that the baseline already has do not count against the candidate.
+
 ## Install
 
 ```sh
@@ -58,6 +92,17 @@ The command writes the JSON object to stdout and progress logs to stderr. It nev
 | 4 | `query_failed` | The IMBH request failed or the response could not be read. |
 | 5 | none | revgate could not encode or write its report. |
 
+A script acts on the exit code alone:
+
+```sh
+revgate compare ... >verdict.json
+case $? in
+	0) kubectl rollout resume deployment/checkout ;;
+	1) kubectl rollout undo deployment/checkout ;;
+	*) echo "no verdict, see verdict.json" >&2; exit 1 ;;
+esac
+```
+
 Print the JSON Schema of the output with `revgate schema compare`. The same schema is in [`schema/compare.v1.json`](schema/compare.v1.json).
 
 ## What your app must record
@@ -85,6 +130,15 @@ env:
 ```
 
 [`examples/checkout`](examples/checkout) is a small Rust app that records all of these with the OpenTelemetry SDK, and [`deploy/kind/demo.yaml`](deploy/kind/demo.yaml) deploys it. An old Pod must keep serving for a few seconds after it is told to stop, because `kubectl rollout status` finishes before kube-proxy stops sending it requests. The sample Deployment uses a `preStop` sleep of 5 seconds.
+
+## Limits
+
+- It compares HTTP 5xx responses only. Latency, 4xx responses, and gRPC status codes are not part of the verdict.
+- One command judges one route. Run it once per route.
+- It reads traces from IMBH only, over `http://`.
+- It counts every span that it finds, so the app must keep every trace of a test run.
+- It does not send traffic and it does not change the rollout. Your script does both.
+- It is not a statistical test. With 100 requests per revision, one failed request moves the rate by one percentage point. Choose `--expected-per-revision` and `--max-delta-pp` with that in mind.
 
 ## Contribute
 
