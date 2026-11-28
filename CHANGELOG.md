@@ -13,6 +13,11 @@ This file lists the notable changes in each release. The format follows [Keep a 
 - `scripts/verify-kind all` runs the reproduction test on kind with Kubernetes 1.37.0 or 1.35.8: pass, regression, inconclusive, and a paused rollout with a resent span.
 - Property tests for the domain types, the verdict, the report, and the SQL and row parsing, and a check of every `compare` output against `schema/compare.v1.json`.
 - `scripts/mutants.sh` runs mutation tests with cargo-mutants 27.1.0 and fails on a missed mutant. `docs/testing.md` describes every test layer.
+- `cargo deny check` checks the licenses, the advisories, and the sources of the dependencies. `deny.toml` allows MIT, Apache-2.0, and Unicode-3.0.
+
+### Changed
+
+- A duration such as `--timeout 30s` is a whole number and one unit: `ms`, `s`, `m`, or `h`. The CLI parses it without the `humantime` crate, which has the unmaintained advisory RUSTSEC-2026-0542.
 
 ### Fixed
 

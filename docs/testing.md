@@ -7,6 +7,7 @@ This document explains how `revgate` is tested: what each layer proves, what it 
 | Layer | Where | Command | Needs |
 | --- | --- | --- | --- |
 | Static checks | `scripts/check-no-comments.sh`, `scripts/check-architecture.sh`, `cargo fmt`, `cargo clippy` | `scripts/check.sh` | Rust |
+| Dependency checks | `deny.toml` | `cargo deny check` | cargo-deny 0.20.2, network |
 | Unit tests | `mod tests` in `src/*.rs` | `cargo test --lib` | Rust |
 | Property tests | `mod properties` in `src/*.rs` | `cargo test --lib` | Rust |
 | Contract tests | `tests/compare.rs` | `cargo test --test compare` | Rust |
@@ -14,11 +15,15 @@ This document explains how `revgate` is tested: what each layer proves, what it 
 | Real `imbhd` | `scripts/verify` | `scripts/verify all` | Docker, Python 3 |
 | Reproduction on kind | `scripts/verify-kind` | `scripts/verify-kind all` | Docker, Python 3, kind v0.33.0 |
 
-`scripts/check.sh` runs the first four layers. CI runs every layer.
+`scripts/check.sh` runs the static checks and the unit, property, and contract tests. CI runs every layer.
 
 ### Static checks
 
 They prove that the code has no excuse comments, that the core imports no shell module and does no I/O, and that the code is formatted and passes `clippy` with denied warnings. They prove nothing about behavior.
+
+### Dependency checks
+
+`cargo deny check` reads the advisory database and the license of every crate in `Cargo.lock`, including the dev-dependencies. It fails on a license outside the list in `deny.toml`, a crate with an advisory, a yanked crate, and a crate from an unknown registry or git source. It needs the network, so CI runs it and `scripts/check.sh` does not.
 
 ### Unit tests
 
