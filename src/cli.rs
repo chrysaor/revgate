@@ -44,10 +44,13 @@ fn parse_imbh_url(value: &str) -> Result<String, String> {
     }
 }
 
+const MAX_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
+
 fn parse_timeout(value: &str) -> Result<Duration, String> {
     match humantime::parse_duration(value) {
-        Ok(d) if !d.is_zero() => Ok(d),
-        Ok(_) => Err("duration must be greater than zero".to_owned()),
+        Ok(d) if d.is_zero() => Err("duration must be greater than zero".to_owned()),
+        Ok(d) if d > MAX_TIMEOUT => Err("duration must be at most 24h".to_owned()),
+        Ok(d) => Ok(d),
         Err(e) => Err(e.to_string()),
     }
 }
@@ -81,7 +84,7 @@ pub struct CompareArgs {
     /// Largest allowed increase of the 5xx rate, in percentage points.
     #[arg(long, default_value = "5")]
     pub max_delta_pp: MaxDeltaPp,
-    /// Time limit for the whole command, such as `30s` or `2m`.
+    /// Time limit for the whole command, such as `30s` or `2m`, at most `24h`.
     #[arg(long, default_value = "30s", value_parser = parse_timeout)]
     pub timeout: Duration,
     #[arg(long, default_value = "500ms", value_parser = parse_timeout, hide = true)]
