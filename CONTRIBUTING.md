@@ -18,6 +18,16 @@ scripts/check.sh
 
 The script runs `cargo fmt --check`, the comment check, the architecture check, `cargo clippy`, and `cargo test`, for the crate and for the sample app in `examples/checkout`. CI runs the same script on Linux and macOS, and checks that the crate builds with Rust 1.85.
 
+Start a change with a test that fails, and see it fail before you change the code. [docs/testing.md](docs/testing.md) says where the test goes.
+
+Then check that the tests notice a change in the code. It needs cargo-mutants 27.1.0, which `cargo install cargo-mutants --version 27.1.0 --locked` installs:
+
+```sh
+scripts/mutants.sh
+```
+
+The script must report zero missed mutants. CI runs it too.
+
 For a change to the SQL or to row parsing, also run the check against a real `imbhd`. It needs Docker and Python 3:
 
 ```sh
