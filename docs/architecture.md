@@ -1,0 +1,88 @@
+# Architecture
+
+This document explains how the code of `revgate` is organized and why. [The design](design.md) covers what the CLI does.
+
+## The choice
+
+`revgate` uses a functional core and an imperative shell. The core decides. The shell talks to the outside world. Three smaller rules complete the structure:
+
+- The shell turns outside data into typed values once, at the place where the data enters.
+- `main` is thin, and the logic lives in the library crate.
+- The command line follows the Command Line Interface Guidelines.
+
+## The candidates
+
+| Candidate | What it asks for | Verdict |
+| --- | --- | --- |
+| Clean architecture and onion architecture | Four layers, a use-case object per action, and an interface for every dependency that points outward. | Rejected. One command and one data source do not fill four layers. Each layer would hold one type that forwards to the next. |
+| Hexagonal architecture, also named ports and adapters | A trait for every outside system, and a struct that implements the trait for each technology. | Deferred. A trait with one implementation adds a name and removes nothing. See [When a port arrives](#when-a-port-arrives). |
+| Functional core, imperative shell | Pure functions take data and return data. A thin shell does the I/O and calls them. | Adopted. The verdict is a function of counts, so the split is natural. |
+| Thin `main` and a library crate | `main` parses, calls the library, and exits. Tests reach the logic through the library. | Adopted. The Rust book recommends this for every binary. |
+| Parse, don't validate | A boundary turns raw input into a type that cannot hold a bad value. Code past the boundary does not check again. | Adopted. Argument values reach SQL, so the types are also the injection defense. |
+| Command Line Interface Guidelines | Data on stdout, logs on stderr, documented exit codes, no prompt. | Adopted for the outside contract. |
+
+Hexagonal architecture and a functional core share one instinct, which is to keep the domain apart from I/O. The functional core gets there with plain functions and data. Hexagonal architecture adds traits so that an adapter can be swapped. `revgate` has nothing to swap yet.
+
+## The map
+
+```text
+              shell                                core
+  ┌───────────────────────────┐        ┌──────────────────────────┐
+  │ cli.rs    arguments  ─────┼──────▶ │ domain.rs   typed values │
+  │ imbh.rs   HTTP, SQL, time ┼──────▶ │ verdict.rs  the decision │
+  │ main.rs   stdout, exit    ┼──────▶ │ report.rs   JSON, codes  │
+  └───────────────────────────┘        └──────────────────────────┘
+```
+
+| Module | Side | Owns |
+| --- | --- | --- |
+| `src/domain.rs` | Core | The types: `Revision`, `RunId`, `Route`, `ServerSpan`, `RevisionTally`, `Observation`. Their constructors reject bad values. |
+| `src/verdict.rs` | Core | `judge`, which turns two tallies into a `Verdict`, and `evidence`. |
+| `src/report.rs` | Core | The JSON object for each status and the one mapping from status to exit code. |
+| `src/cli.rs` | Shell | The clap definitions. It parses every argument into a domain type. |
+| `src/imbh.rs` | Shell | The SQL text, the HTTP call, the row parser, the polling loop, and the clock. |
+| `src/main.rs` | Shell | The wiring: parse, poll, judge, report, write, exit. |
+
+One run moves data in one direction:
+
+```text
+arguments ─▶ CompareArgs ─▶ SpanQuery ─▶ rows ─▶ Vec<ServerSpan> ─▶ Observation ─▶ Verdict ─▶ Report ─▶ stdout, exit code
+  cli.rs       cli.rs        imbh.rs    imbhd      imbh.rs          domain.rs     verdict.rs  report.rs    main.rs
+```
+
+## The rules
+
+`scripts/check-architecture.sh` enforces the first four rules. It runs in `scripts/check.sh` and in CI.
+
+1. The core does not import the shell. `domain`, `verdict`, and `report` never name `crate::cli` or `crate::imbh`.
+2. The core does no I/O. It uses no `clap`, no `ureq`, no clock, no thread, no file, no environment variable, and no print macro.
+3. `domain` imports no other module of the crate.
+4. `verdict` imports only `domain`.
+5. Raw data becomes a typed value at one place per boundary. Arguments become types in `cli.rs`. Rows become `ServerSpan` in `imbh::parse_spans`. Code past those two places trusts its types.
+6. A rule about the verdict is a pure function with a unit test. A fact about `imbhd` lives in `imbh.rs` and is proven by `scripts/verify all`.
+7. Every decision has one home. The mapping from status to exit code is in `report.rs` only. The SQL text is in `imbh.rs` only.
+
+The polling loop is in the shell, but its question, "are there enough spans?", is `Observation::is_sufficient` in the core. The loop only asks the question, waits, and watches the clock.
+
+## How to add things
+
+- **A new verdict rule.** Add a unit test in `src/verdict.rs`, then change `judge`. Touch no shell module.
+- **A new field in the output.** Change `report.rs`, `schema/compare.v1.json`, and `docs/design.md` together.
+- **A new argument.** Add the type to `domain.rs` if the value has rules, and the flag to `cli.rs`.
+- **A new command.** Add the subcommand to `cli.rs`, a pure function for its decision, and a branch in `main.rs`. The `revisions` command will also need a Kubernetes client, which is a new shell module beside `imbh.rs`.
+
+## When a port arrives
+
+The design notes that a production collector often drops successful traces. The 5xx rate must then come from HTTP request metrics, with traces as evidence only. That is a second source for the same `Observation`.
+
+On the day that second source exists, introduce one trait that returns an `Observation`, and make the IMBH span reader and the metrics reader its two implementations. `Observation` is already the data that crosses that line, so `judge` and `report` do not change. Until then, `main.rs` calls `imbh::poll` directly.
+
+## Sources
+
+- Gary Bernhardt introduced the functional core and imperative shell in his Destroy All Software talks. [Functional Core, Imperative Shell](https://kyle.au/notes/technology/development/functional-core-imperative-shell-pattern) summarizes the pattern.
+- [Hexagonal architecture in Rust](https://tuttlem.github.io/2025/08/31/hexagonal-architecture-in-rust.html) shows traits as ports and structs as adapters.
+- [A todo CLI in Rust with hexagonal architecture](https://blog-8aw.pages.dev/posts/todo-cli-rust-1-hexagonal-architecture/) states the cost and the payoff for a small CLI. The payoff came when the author replaced the CLI with a TUI.
+- The Rust book explains the thin `main` in [Refactoring to Improve Modularity and Error Handling](https://doc.rust-lang.org/book/ch12-03-improving-error-handling-and-modularity.html).
+- [Command Line Applications in Rust](https://rust-cli.github.io/book/tutorial/testing.html) covers tests that run the built binary.
+- Alexis King named the boundary rule in [Parse, don't validate](https://lexi-lambda.github.io/blog/2019/11/05/parse-don-t-validate/).
+- The [Command Line Interface Guidelines](https://clig.dev/) define the stdout, stderr, and exit code conventions.

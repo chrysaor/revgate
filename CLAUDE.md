@@ -13,12 +13,16 @@ A Rust CLI for agents. It compares the HTTP 5xx rate of two revisions of a Kuber
 - The one exception is `///` and `//!` documentation in `src/`.
 - `scripts/check-no-comments.sh` enforces this. It runs in `scripts/check.sh` and in CI.
 
-## Shape
+## Architecture
 
+`docs/architecture.md` explains the structure: a functional core and an imperative shell. `scripts/check-architecture.sh` enforces it.
+
+- The core is `src/domain.rs`, `src/verdict.rs`, and `src/report.rs`. It imports no shell module and does no I/O: no `clap`, no `ureq`, no clock, no print macro.
+- The shell is `src/cli.rs`, `src/imbh.rs`, and `src/main.rs`.
 - `src/cli.rs` is the argument boundary. It parses and validates once and builds the types in `src/domain.rs`. Code past it does not validate again.
-- `src/verdict.rs` is pure. It takes tallies and returns a `Verdict`. It does no I/O.
 - `src/imbh.rs` is the IMBH boundary. It builds the SQL, calls `POST /api/query`, parses rows, and counts each `(trace_id, span_id)` once.
 - `src/report.rs` owns the JSON output and the one mapping from status to exit code.
+- Do not add a trait for a dependency that has one implementation. `docs/architecture.md` says when the first port arrives.
 - `schema/compare.v1.json` is the public contract of the output. Change it with the code, and raise `schema_version` when a field or a status changes meaning.
 
 ## The output contract

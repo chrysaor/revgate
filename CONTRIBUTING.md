@@ -1,6 +1,6 @@
 # Contributing to revgate
 
-This guide covers the rules every change follows and the commands that check them. The design and the reasons behind it are in [docs/design.md](docs/design.md).
+This guide covers the rules every change follows and the commands that check them. [docs/design.md](docs/design.md) covers what the CLI does, and [docs/architecture.md](docs/architecture.md) covers how the code is organized.
 
 ## Before you start
 
@@ -16,7 +16,7 @@ Run one command before you send a pull request:
 scripts/check.sh
 ```
 
-The script runs `cargo fmt --check`, the comment check, `cargo clippy`, and `cargo test`. CI runs the same script on Linux and macOS, and checks that the crate builds with Rust 1.85.
+The script runs `cargo fmt --check`, the comment check, the architecture check, `cargo clippy`, and `cargo test`. CI runs the same script on Linux and macOS, and checks that the crate builds with Rust 1.85.
 
 For a change to the SQL or to row parsing, also run the check against a real `imbhd`. It needs Docker and Python 3:
 
@@ -28,8 +28,9 @@ scripts/verify all
 
 - Everything in the repository is English: code, docs, commit messages, and pull request text.
 - Code, scripts, and configuration carry no comments. Names and structure say what the code does. Reasons go in `docs/design.md` or in the commit message. The one exception is `///` and `//!` documentation in `src/`.
+- The code has a functional core and an imperative shell. `src/domain.rs`, `src/verdict.rs`, and `src/report.rs` do no I/O and import no shell module. `scripts/check-architecture.sh` enforces this.
 - Arguments are parsed and validated once, in `src/cli.rs`. Code past that point trusts its types.
-- `src/verdict.rs` stays pure. It does no I/O, so every verdict rule has a unit test.
+- Every verdict rule is a pure function with a unit test.
 - A test asserts what a user of the CLI can observe: the JSON object, the exit code, and the request that `imbhd` receives.
 - A change to the output of `compare` updates `schema/compare.v1.json` and `docs/design.md` in the same pull request. A change to the meaning of a field or a status raises `schema_version`.
 - A new dependency needs a reason in the pull request. The CLI is synchronous and does not use an async runtime.

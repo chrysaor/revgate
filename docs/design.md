@@ -2,6 +2,8 @@
 
 Design 0.1, 2026-11-28.
 
+This document covers what the CLI does. [The architecture](architecture.md) covers how the code is organized.
+
 `revgate` answers one question for an agent or a CI job. Did the candidate revision of a Deployment return more HTTP 5xx responses than the baseline revision for the same test requests?
 
 A test sends the same requests to both revisions. The sample app records an OpenTelemetry trace for every request and sends it to one `imbhd` instance, the reference server of [IMBH](https://github.com/moriyoshi/imbh). The CLI reads those traces, compares the HTTP 5xx rates, and prints a verdict with the trace IDs of failed requests. The agent reads the verdict and the trace IDs to explain the result.

@@ -34,7 +34,7 @@ fn compare(args: &CompareArgs) -> Report {
         }
         Err(error) => {
             eprintln!("revgate: {error}");
-            report::query_failed(&error)
+            report::query_failed(&error.to_string())
         }
     }
 }

@@ -5,7 +5,6 @@ use std::num::NonZeroU64;
 use serde::Serialize;
 
 use crate::domain::{MaxDeltaPp, RevisionTally};
-use crate::imbh::QueryError;
 use crate::verdict::{Evidence, InconclusiveReason, Verdict};
 
 pub const SCHEMA_VERSION: u32 = 1;
@@ -143,14 +142,14 @@ pub fn verdict(
     }
 }
 
-pub fn query_failed(error: &QueryError) -> Report {
+pub fn query_failed(error: &str) -> Report {
     let status = Status::QueryFailed;
     Report {
         status,
         output: Output::Failure(FailureOutput {
             schema_version: SCHEMA_VERSION,
             status,
-            error: error.to_string(),
+            error: error.to_owned(),
         }),
     }
 }
