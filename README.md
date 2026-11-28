@@ -1,0 +1,84 @@
+# rollout-check
+
+[![ci](https://github.com/chrysaor/rollout-check/actions/workflows/ci.yml/badge.svg)](https://github.com/chrysaor/rollout-check/actions/workflows/ci.yml)
+
+`rollout-check` tells an agent or a CI job whether a new revision of a Kubernetes Deployment returns more HTTP 5xx responses than the revision before it.
+
+You send the same test requests to both revisions. `rollout-check` reads the OpenTelemetry traces of those requests from [IMBH](https://github.com/moriyoshi/imbh), compares the 5xx rates, and prints one JSON object with a verdict and the trace IDs of failed requests.
+
+The project is at an early stage. `compare` passes its tests against a fake `imbhd`. A test against a real cluster and a real `imbhd` is the next milestone. See [the design](docs/design.md) for the assumptions that the test must confirm.
+
+## Install
+
+```sh
+cargo install --git https://github.com/chrysaor/rollout-check
+```
+
+The build needs Rust 1.85 or later.
+
+## Compare two revisions
+
+A revision is the `pod-template-hash` of its ReplicaSet. Read the two hashes with `kubectl get replicasets`.
+
+```sh
+rollout-check compare \
+	--imbh-url http://127.0.0.1:4318 \
+	--namespace demo --deployment checkout \
+	--run-id smoke-42 --route 'GET /checkout' \
+	--baseline 64b8d95f77 --candidate 75bc9649b6 \
+	--expected-per-revision 100 --max-delta-pp 5 \
+	--timeout 30s
+```
+
+```json
+{
+	"schema_version": 1,
+	"status": "regression",
+	"expected_per_revision": 100,
+	"baseline": {"revision": "64b8d95f77", "observed": 100, "http_5xx": 0},
+	"candidate": {"revision": "75bc9649b6", "observed": 100, "http_5xx": 10},
+	"delta_pp": 10,
+	"max_delta_pp": 5,
+	"evidence": [
+		{"trace_id": "4bf92f3577b34da6a3ce929d0e0e4736", "http_status": 500}
+	]
+}
+```
+
+The command writes the JSON object to stdout and progress logs to stderr. It never prompts, and it ends within `--timeout`.
+
+`--imbh-url` accepts only `http://` addresses in this version. You can set it with the `ROLLOUT_CHECK_IMBH_URL` environment variable instead.
+
+| Exit code | Status | Meaning |
+| --- | --- | --- |
+| 0 | `pass` | The 5xx rate rose by no more than `--max-delta-pp` percentage points. |
+| 1 | `regression` | The 5xx rate rose by more than `--max-delta-pp` percentage points. |
+| 2 | none | A required argument is missing or malformed. |
+| 3 | `inconclusive` | A revision has fewer spans than `--expected-per-revision`. |
+| 4 | `query_failed` | The IMBH request failed or the response could not be read. |
+
+Print the JSON Schema of the output with `rollout-check schema compare`. The same schema is in [`schema/compare.v1.json`](schema/compare.v1.json).
+
+## What your app must record
+
+`rollout-check` finds requests by these attributes. Set them in the app under test.
+
+| Attribute | Kind | Value |
+| --- | --- | --- |
+| `k8s.namespace.name` | Resource | The namespace of the Pod. |
+| `k8s.deployment.name` | Resource | The name of the Deployment. |
+| `k8s.pod.label.pod-template-hash` | Resource | The `pod-template-hash` label of the Pod, read through the Downward API. |
+| `rollout_check.run_id` | Span | The ID of the test run that sent the request. |
+| `http.response.status_code` | Span | The HTTP status code, as the HTTP span conventions define it. |
+
+The SERVER span name must be `{method} {route}`, such as `GET /checkout`. The app must keep every trace of a test run. A sampler that drops successful traces makes the counts wrong.
+
+## Contribute
+
+Read [CONTRIBUTING.md](CONTRIBUTING.md). Report a vulnerability as [SECURITY.md](SECURITY.md) describes.
+
+## License
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT) at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in this project by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.

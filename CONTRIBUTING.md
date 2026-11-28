@@ -1,0 +1,49 @@
+# Contributing to rollout-check
+
+This guide covers the rules every change follows and the commands that check them. The design and the reasons behind it are in [docs/design.md](docs/design.md).
+
+## Before you start
+
+If something is unclear, open an issue and ask. A question is welcome before any code. So is a report that `compare` returned a wrong verdict, even without a fix.
+
+The most useful contribution right now is a run against a real `imbhd`. The design lists the assumptions that no one has checked yet.
+
+## Check a change
+
+Run one command before you send a pull request:
+
+```sh
+scripts/check.sh
+```
+
+The script runs `cargo fmt --check`, the comment check, `cargo clippy`, and `cargo test`. CI runs the same script on Linux and macOS, and checks that the crate builds with Rust 1.85.
+
+## Rules
+
+- Everything in the repository is English: code, docs, commit messages, and pull request text.
+- Code, scripts, and configuration carry no comments. Names and structure say what the code does. Reasons go in `docs/design.md` or in the commit message. The one exception is `///` and `//!` documentation in `src/`.
+- Arguments are parsed and validated once, in `src/cli.rs`. Code past that point trusts its types.
+- `src/verdict.rs` stays pure. It does no I/O, so every verdict rule has a unit test.
+- A test asserts what a user of the CLI can observe: the JSON object, the exit code, and the request that `imbhd` receives.
+- A change to the output of `compare` updates `schema/compare.v1.json` and `docs/design.md` in the same pull request. A change to the meaning of a field or a status raises `schema_version`.
+- A new dependency needs a reason in the pull request. The CLI is synchronous and does not use an async runtime.
+
+## Commits and pull requests
+
+- Write the title as `type(scope): subject`, such as `fix(verdict): count a repeated span once`.
+- Keep a pull request to one purpose. Fill in the pull request template.
+- Add a line to `CHANGELOG.md` when a user can see the change.
+
+## Work with an AI agent
+
+The maintainer builds this project with [pstack](https://github.com/cursor/plugins/tree/main/pstack), a set of engineering skills for Cursor and Claude Code. You do not need pstack to contribute.
+
+- `CLAUDE.md` holds the project rules that an agent loads.
+- `.claude/settings.json` registers the pstack plugin for Claude Code. Claude Code asks before it installs the plugin.
+- With pstack installed, start a task with `/pstack:poteto-mode`.
+
+You are responsible for a change that an agent wrote. Read the diff and run `scripts/check.sh` before you send it.
+
+## License of contributions
+
+The project is licensed `MIT OR Apache-2.0`. A contribution that you submit is licensed the same way, as the README states.
