@@ -25,7 +25,8 @@ A Rust CLI for agents. It compares the HTTP 5xx rate of two revisions of a Kuber
 
 - stdout carries one JSON object. Progress goes to stderr.
 - The command never prompts and ends within `--timeout`.
-- Exit codes: 0 `pass`, 1 `regression`, 2 argument error, 3 `inconclusive`, 4 `query_failed`.
+- Exit codes: 0 `pass`, 1 `regression`, 2 argument error, 3 `inconclusive`, 4 `query_failed`, 5 report not written.
+- Compare rates from the integer counts. Two rounded percentages subtracted in `f64` misjudge an increase that equals the allowance.
 - Values from arguments reach SQL. The domain types restrict their characters. Do not build SQL from a raw string.
 
 ## IMBH facts are not guesses

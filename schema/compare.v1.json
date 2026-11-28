@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/chrysaor/revgate/blob/main/schema/compare.v1.json",
   "title": "revgate compare output",
-  "description": "The single JSON object that `revgate compare` writes to stdout. Exit codes: 0 pass, 1 regression, 3 inconclusive, 4 query_failed.",
+  "description": "The single JSON object that `revgate compare` writes to stdout. Exit codes: 0 pass, 1 regression, 3 inconclusive, 4 query_failed. Exit code 5 means that revgate could not write this object.",
   "type": "object",
   "required": ["schema_version", "status"],
   "properties": {
@@ -108,7 +108,7 @@
       }
     },
     "evidence": {
-      "description": "Candidate spans with a 5xx status, ordered by trace_id. Filled only for regression.",
+      "description": "The first candidate spans with a 5xx status, ordered by trace_id, whatever the status is.",
       "type": "array",
       "maxItems": 3,
       "items": {

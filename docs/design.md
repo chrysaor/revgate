@@ -43,7 +43,7 @@ revgate compare \
 - The command writes one JSON object to stdout and progress logs to stderr.
 - `schema/compare.v1.json` is the versioned JSON Schema of that object. `schema_version` changes when a field or a status value changes meaning.
 - The command never prompts. It ends within `--timeout`.
-- `evidence` holds at most three traces, all from failed candidate requests.
+- `evidence` holds at most three traces, all from failed candidate requests. It is filled for every status, so a `pass` with a few failures still names them.
 
 | Exit code | Status | Meaning |
 | --- | --- | --- |
@@ -52,10 +52,11 @@ revgate compare \
 | 2 | none | A required argument is missing or malformed. stdout is empty. |
 | 3 | `inconclusive` | A revision has fewer spans than `--expected-per-revision`. `reason` is `insufficient_spans`, and the object reports expected and observed counts. |
 | 4 | `query_failed` | The IMBH request failed or the response could not be read. |
+| 5 | none | revgate could not encode or write its report. |
 
 ## The verdict
 
-The 5xx rate of a revision is `http_5xx / observed * 100`. `delta_pp` is the candidate rate minus the baseline rate. A `delta_pp` equal to `--max-delta-pp` passes.
+The 5xx rate of a revision is `http_5xx / observed * 100`. `delta_pp` is the candidate rate minus the baseline rate. A `delta_pp` equal to `--max-delta-pp` passes. The CLI computes `delta_pp` from the integer counts with one division, so an increase of exactly 10 points is `10.0` and not `10.000000000000004`.
 
 The CLI polls until both revisions reach `--expected-per-revision` spans or the timeout expires. It never judges a revision on a partial sample, because a missing span could be a missing failure.
 

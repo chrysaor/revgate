@@ -56,6 +56,7 @@ The command writes the JSON object to stdout and progress logs to stderr. It nev
 | 2 | none | A required argument is missing or malformed. |
 | 3 | `inconclusive` | A revision has fewer spans than `--expected-per-revision`. |
 | 4 | `query_failed` | The IMBH request failed or the response could not be read. |
+| 5 | none | revgate could not encode or write its report. |
 
 Print the JSON Schema of the output with `revgate schema compare`. The same schema is in [`schema/compare.v1.json`](schema/compare.v1.json).
 

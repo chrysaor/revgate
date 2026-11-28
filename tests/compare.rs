@@ -240,6 +240,24 @@ fn no_failures_on_either_side_passes_with_exit_0() {
 }
 
 #[test]
+fn candidate_failures_within_the_allowance_pass_and_still_give_evidence() {
+    let mut spans = rows(BASELINE, 100, |_| false);
+    spans.extend(rows(CANDIDATE, 100, |i| i == 42));
+    let imbh = FakeImbh::serving(spans);
+
+    let output = run(&base_args(Some(&imbh.url)));
+
+    assert_eq!(output.status.code(), Some(0));
+    let report = json_stdout(&output);
+    assert_eq!(report["status"], "pass");
+    assert_eq!(report["delta_pp"].as_f64(), Some(1.0));
+    assert_eq!(
+        report["evidence"],
+        json!([{ "trace_id": trace_id(CANDIDATE, 42), "http_status": 500 }])
+    );
+}
+
+#[test]
 fn ten_new_candidate_failures_are_a_regression_with_exit_1() {
     let failing = |i: usize| i % 10 == 7;
     let mut spans = rows(BASELINE, 100, |_| false);

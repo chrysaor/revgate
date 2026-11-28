@@ -9,6 +9,8 @@ use crate::imbh::QueryError;
 use crate::verdict::{Evidence, InconclusiveReason, Verdict};
 
 pub const SCHEMA_VERSION: u32 = 1;
+/// The exit code when revgate cannot encode or write its report.
+pub const EXIT_INTERNAL: u8 = 5;
 pub const COMPARE_SCHEMA: &str = include_str!("../schema/compare.v1.json");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -114,25 +116,16 @@ pub fn verdict(
     verdict: &Verdict,
     baseline: &RevisionTally,
     candidate: &RevisionTally,
+    evidence: &[Evidence],
     expected_per_revision: NonZeroU64,
     max_delta_pp: MaxDeltaPp,
 ) -> Report {
-    let (status, reason, delta_pp, evidence) = match verdict {
-        Verdict::Pass { delta_pp } => (Status::Pass, None, Some(*delta_pp), vec![]),
-        Verdict::Regression { delta_pp, evidence } => (
-            Status::Regression,
-            None,
-            Some(*delta_pp),
-            evidence_output(evidence),
-        ),
+    let (status, reason, delta_pp) = match verdict {
+        Verdict::Pass { delta_pp } => (Status::Pass, None, Some(*delta_pp)),
+        Verdict::Regression { delta_pp } => (Status::Regression, None, Some(*delta_pp)),
         Verdict::Inconclusive {
             reason: InconclusiveReason::InsufficientSpans,
-        } => (
-            Status::Inconclusive,
-            Some(Reason::InsufficientSpans),
-            None,
-            vec![],
-        ),
+        } => (Status::Inconclusive, Some(Reason::InsufficientSpans), None),
     };
     Report {
         status,
@@ -145,7 +138,7 @@ pub fn verdict(
             candidate: tally_output(candidate),
             delta_pp,
             max_delta_pp: max_delta_pp.get(),
-            evidence,
+            evidence: evidence_output(evidence),
         }),
     }
 }
