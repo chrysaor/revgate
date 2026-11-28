@@ -7,12 +7,13 @@ This directory is the maintained source for verifying what a user of `revgate` c
 - `scripts/verify launch` printed `launch: imbhd (...) answers at http://127.0.0.1:14319`.
 - `scripts/verify doctor` exits 0.
 - Never drive a container that `launch` did not start.
+- For the kind journeys, `scripts/verify-kind doctor` exits 0 instead. Never drive a cluster that `scripts/verify-kind launch` did not create.
 
 ## Driving conventions
 
 - Run every `compare` through `scripts/verify compare --`. The helper adds `--imbh-url` and keeps the evidence.
 - Use a new run ID for each ad hoc case, so spans of an earlier case do not count.
-- The baseline revision is `aaaaaaaaaa` and the candidate revision is `bbbbbbbbbb` in every recipe.
+- The baseline revision is `aaaaaaaaaa` and the candidate revision is `bbbbbbbbbb` in every `scripts/verify` recipe. On kind, the revisions are the hashes that the cluster assigns, and `rollouts.txt` lists them.
 - Treat every command as literal. Keep quoted values and flags unchanged.
 
 ## Proof and skip reporting
@@ -24,7 +25,7 @@ This directory is the maintained source for verifying what a user of `revgate` c
 
 ## Feature entry contract
 
-Each feature file starts with an H1 title and one paragraph that describes the behavior a user sees. It then has four H2 sections in this order: `Sub-features`, `How to get to it (user POV)`, `Driving it with scripts/verify`, and `Gotchas`.
+Each feature file starts with an H1 title and one paragraph that describes the behavior a user sees. It then has four H2 sections in this order: `Sub-features`, `How to get to it (user POV)`, `Driving it with scripts/verify`, and `Gotchas`. The third section names `scripts/verify-kind` when the feature runs on kind.
 
 ## Features
 
@@ -33,3 +34,4 @@ Each feature file starts with an H1 title and one paragraph that describes the b
 - [Reject bad arguments](./reject-bad-arguments.md) covers exit code 2 and values that must not reach SQL.
 - [Output schema](./output-schema.md) covers `schema compare` and the shape of each status.
 - [Query failures](./query-failures.md) covers exit code 4.
+- [Judge a rollout on a real cluster](./judge-a-rollout.md) covers the kind journeys: a real app, the Downward API, rolling updates, and a paused rollout.

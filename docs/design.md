@@ -1,6 +1,6 @@
 # Design
 
-Design 0.1, 2026-11-28.
+Design 0.1, 2026-11-28. Updated 2026-11-29 with the results of the kind test.
 
 This document covers what the CLI does. [The architecture](architecture.md) covers how the code is organized.
 
@@ -62,13 +62,27 @@ The 5xx rate of a revision is `http_5xx / observed * 100`. `delta_pp` is the can
 
 The CLI polls until both revisions reach `--expected-per-revision` spans or the timeout expires. It never judges a revision on a partial sample, because a missing span could be a missing failure.
 
+Polling stops a closing reserve before the timeout. The reserve is a tenth of `--timeout`, at most 250 ms, and leaves time to start the process, write the report, and exit. A query that would run past that point is cut off there. Without the reserve, an inconclusive run on kind with `--timeout 15s` took 15003 ms of wall time. With it, the same run took 14380 ms.
+
 ## Kubernetes
 
 The CLI works with a standard `apps/v1` Deployment. During a RollingUpdate, Pods of both revisions can receive requests at the same time, so a span must say which revision served it.
 
-The sample app reads its `pod-template-hash` label through the Downward API and records the value in the OpenTelemetry resource attribute `k8s.pod.label.pod-template-hash`. The hash changes when only a Pod environment variable changes, so it separates two rollouts of one app version. `service.version` is the app version shown in reports.
+The sample app in `examples/checkout` reads its `pod-template-hash` label through the Downward API and records the value in the OpenTelemetry resource attribute `k8s.pod.label.pod-template-hash`. The hash changes when only a Pod environment variable changes, so it separates two rollouts of one app version. `service.version` is the app version shown in reports.
 
-The sample app also records the namespace, the Deployment name, and the test run ID. It sends traces over OTLP to one `imbhd` instance.
+```yaml
+env:
+  - name: POD_TEMPLATE_HASH
+    valueFrom:
+      fieldRef:
+        fieldPath: metadata.labels['pod-template-hash']
+```
+
+The sample app also records the namespace, the Deployment name, and the test run ID. It sends traces over OTLP/HTTP protobuf to one `imbhd` instance. `deploy/kind/demo.yaml` is the complete Deployment.
+
+### What a rollout needs from the app
+
+`kubectl rollout status` reports a rollout as complete before kube-proxy stops sending new connections to the old Pods. An app that exits as soon as it receives SIGTERM leaves those connections without an answer. On kind, the first request after `rollout status` hung for 10 seconds until the client gave up. The sample app therefore has a `preStop` sleep of 5 seconds, so an old Pod keeps serving while kube-proxy removes it, and it flushes its spans on SIGTERM. A test that sends requests to one revision also waits until the Pods of every other revision are deleted.
 
 ## The query
 
@@ -102,18 +116,34 @@ The script starts `ghcr.io/moriyoshi/imbh:0.9.0`, sends spans over OTLP/HTTP, an
 
 ## Reproduction test
 
-The test runs on kind. It confirms each rollout with `kubectl rollout status`, then sends the same 100 requests to each revision. The sample app samples every trace. The sender records the real HTTP status of each request, and the test compares those counts with the counts from the CLI.
+`scripts/verify-kind all` runs the test on kind. It creates a cluster from a pinned kind v0.33.0 node image, deploys `imbhd` 0.9.0 and the sample app from `deploy/kind/demo.yaml`, and runs the built CLI on the host against `imbhd` through a NodePort. The checkout Deployment has two replicas and a RollingUpdate with `maxSurge: 1` and `maxUnavailable: 0`.
 
-| Situation | Expected result |
-| --- | --- |
-| 100 requests each, zero 5xx on both | `pass`, exit code 0 |
-| 100 requests each, 5xx rises from 0 to 10 | `regression`, +10 percentage points, candidate failure trace IDs, exit code 1 |
-| Only 80 candidate traces arrive before the timeout | `inconclusive`, expected 100 and observed 80, exit code 3 |
-| Both revisions serve requests at once and a span is sent twice | Counts are per serving revision. The repeated span counts once. |
+Every revision differs from the one before only in an environment variable, `FAIL_PERCENT` or `ROLLOUT`, which `kubectl set env` changes. The image and `service.version` stay the same. The test confirms each rollout with `kubectl rollout status`, waits until the Pods of every other revision are deleted, and reads the revision from the `pod-template-hash` label of the ReplicaSet. The sender sends `GET /checkout?i=<n>` with the run ID and a `traceparent`, and records the real status, the `x-revgate-revision` response header, and the trace ID of every request. The test fails when a tally, the status, the exit code, `delta_pp`, or an `evidence` trace ID differs from what the sender recorded.
 
-`tests/` runs these four rows against a fake `imbhd`, and `scripts/verify all` runs the first three against a real `imbhd` with spans that a script sends. The kind test, with a real Deployment and a real app, is the next milestone.
+| Situation | Expected result | How the test makes it |
+| --- | --- | --- |
+| 100 requests each, zero 5xx on both | `pass`, exit code 0 | Two rollouts with `FAIL_PERCENT=0` and different `ROLLOUT` values. |
+| 100 requests each, 5xx rises from 0 to 10 | `regression`, +10 percentage points, candidate failure trace IDs, exit code 1 | The candidate rollout sets `FAIL_PERCENT=10`, so indexes 0 to 9 of 100 answer 500. |
+| Only 80 candidate traces arrive before the timeout | `inconclusive`, expected 100 and observed 80, exit code 3 | The sender sends 80 requests to the candidate, and `--timeout 15s` must hold for the wall time of the command. |
+| Both revisions serve requests at once and a span is sent twice | Counts are per serving revision. The repeated span counts once. | See below. |
 
-On 2026-11-28 the Kubernetes project maintained versions 1.35 to 1.37. The kind test targets the kind v0.33.0 node images for 1.37.0 and 1.35.8.
+The fourth row needs two revisions behind one Service at a known moment. The test sets `minReadySeconds: 3600` and `progressDeadlineSeconds: 3700`, then changes the template. With `maxSurge: 1` and `maxUnavailable: 0`, the controller starts one new Pod and keeps both old Pods until the new Pod has been ready for an hour. The test waits until the new Pod is ready, pauses the rollout with `kubectl rollout pause`, and probes `/healthz` through the Service until both revisions have answered. It then sends 200 requests, and kube-proxy splits them between the revisions. The OpenTelemetry SDK does not resend a span on request, so `scripts/kind-traffic.py resend` reads 20 stored spans of the run from `imbhd` and posts them again with the same trace ID, span ID, resource, and attributes. The test checks that `imbhd` holds 220 rows and that `compare` counts the 200 requests of the sender. A fifth journey checks the attributes of every span that the app stored for the first row.
+
+`tests/` runs these four rows against a fake `imbhd`, and `scripts/verify all` runs the first three against a real `imbhd` with spans that a script sends.
+
+### What `scripts/verify-kind all` confirmed
+
+On 2026-11-29 the test passed on Kubernetes 1.37.0 (`kindest/node:v1.37.0@sha256:a1ed56cf...`) and 1.35.8 (`kindest/node:v1.35.8@sha256:07b2536e...`), with one cluster of each version running at the same time. The Kubernetes project maintained versions 1.35 to 1.37 on 2026-11-28.
+
+- The Downward API value `metadata.labels['pod-template-hash']` equals the label of the ReplicaSet, and every span of a Pod carries it.
+- A change of one environment variable gives a new `pod-template-hash`. A change back to an earlier template scales up the earlier ReplicaSet, and the hash returns.
+- The hash of one template differs between the two versions, and is the same in two clusters of one version. With `FAIL_PERCENT=0` and `ROLLOUT=1` it was `85c9496494` on 1.37.0 and `86c4789f4b` on 1.35.8. A hash is not portable between clusters of different versions, so read it from the cluster under test.
+- The OpenTelemetry Rust SDK 0.33 with the OTLP/HTTP protobuf exporter, the always-on sampler, and a batch processor delivered one SERVER span per request. `imbhd` stored the integer `http.response.status_code` as a JSON number and the trace ID of the incoming `traceparent`.
+- In the spans that the test read back, `start_time` had microsecond precision. The resent spans carry that value.
+- `kubectl rollout status` on both versions also waits while old Pods terminate. It still finishes before kube-proxy stops routing to them. Without the `preStop` sleep, a request sent right after it hung for 10 seconds.
+- On 1.35.8, 200 requests sent right after the EndpointSlice listed the new Pod as ready all reached the old Pods. kube-proxy routes to a new endpoint some time after the EndpointSlice lists it.
+- A Deployment rejects `minReadySeconds` that is not smaller than `progressDeadlineSeconds`.
+- During the paused rollout the sender saw splits such as 138 and 62 requests, and `compare` reported the same tallies with the resent spans counted once.
 
 ## Production sampling
 
