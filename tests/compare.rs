@@ -22,6 +22,7 @@ const CANDIDATE: &str = "75bc9649b6";
 struct Recorded {
     request_line: String,
     body: String,
+    arrived: Instant,
 }
 
 struct FakeImbh {
@@ -64,12 +65,17 @@ impl FakeImbh {
     fn request_count(&self) -> usize {
         self.requests.lock().unwrap().len()
     }
+
+    fn first_request_at(&self) -> Instant {
+        self.requests.lock().unwrap()[0].arrived
+    }
 }
 
 fn read_request(stream: &mut TcpStream) -> Recorded {
     let mut reader = BufReader::new(stream);
     let mut request_line = String::new();
     reader.read_line(&mut request_line).unwrap();
+    let arrived = Instant::now();
     let mut content_length = 0;
     loop {
         let mut line = String::new();
@@ -89,6 +95,7 @@ fn read_request(stream: &mut TcpStream) -> Recorded {
     Recorded {
         request_line: request_line.trim_end().to_owned(),
         body: String::from_utf8(body).unwrap(),
+        arrived,
     }
 }
 
@@ -322,6 +329,31 @@ fn a_query_cut_off_by_the_timeout_judges_the_last_result() {
     assert_eq!(output.status.code(), Some(3));
     assert!(elapsed < Duration::from_millis(1800), "took {elapsed:?}");
     assert_eq!(json_stdout(&output)["candidate"], tally(CANDIDATE, 80, 0));
+}
+
+#[test]
+fn a_cut_off_query_leaves_a_tenth_of_the_timeout_to_report_and_exit() {
+    let body = {
+        let mut spans = rows(BASELINE, 100, |_| false);
+        spans.extend(rows(CANDIDATE, 80, |_| false));
+        Value::Array(spans).to_string()
+    };
+    let imbh = FakeImbh::start(move |index| {
+        if index > 0 {
+            thread::sleep(Duration::from_secs(3));
+        }
+        (200, body.clone())
+    });
+    let args = with(base_args(Some(&imbh.url)), "--timeout", "1s");
+
+    let output = run(&args);
+    let since_first_query = imbh.first_request_at().elapsed();
+
+    assert_eq!(output.status.code(), Some(3));
+    assert!(
+        since_first_query < Duration::from_millis(910),
+        "the command ended {since_first_query:?} after its first query with --timeout 1s"
+    );
 }
 
 #[test]
