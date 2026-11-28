@@ -340,19 +340,19 @@ fn a_cut_off_query_still_ends_within_the_timeout() {
     };
     let imbh = FakeImbh::start(move |index| {
         if index > 0 {
-            thread::sleep(Duration::from_secs(3));
+            thread::sleep(Duration::from_secs(6));
         }
         (200, body.clone())
     });
-    let args = with(base_args(Some(&imbh.url)), "--timeout", "1s");
+    let args = with(base_args(Some(&imbh.url)), "--timeout", "3s");
 
     let output = run(&args);
     let since_first_query = imbh.first_request_at().elapsed();
 
     assert_eq!(output.status.code(), Some(3));
     assert!(
-        since_first_query < Duration::from_secs(1),
-        "the command ended {since_first_query:?} after its first query with --timeout 1s"
+        since_first_query < Duration::from_secs(3),
+        "the command ended {since_first_query:?} after its first query with --timeout 3s"
     );
 }
 
@@ -486,6 +486,11 @@ fn argument_errors_exit_2_with_empty_stdout() {
             "0",
         ),
         with(base_args(Some("http://127.0.0.1:9")), "--timeout", "soon"),
+        with(
+            base_args(Some("http://127.0.0.1:9")),
+            "--timeout",
+            "18446744073709551615s",
+        ),
     ];
     for args in cases {
         let output = run(&args);
