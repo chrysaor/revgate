@@ -1,7 +1,8 @@
 #!/bin/sh
 set -eu
 
-cd "$(dirname -- "$0")/.."
+self="$(cd "$(dirname -- "$0")" && pwd)/$(basename -- "$0")"
+cd "$(dirname -- "$self")/.."
 
 name="${REVGATE_KIND_NAME:-revgate-kind}"
 k8s="${REVGATE_KIND_K8S:-1.37.0}"
@@ -51,6 +52,25 @@ cluster_exists() {
 
 ours() {
 	[ "$(node_kubectl get node "$node" -o jsonpath='{.metadata.labels.revgate\.verify}' 2>/dev/null)" = kind ]
+}
+
+node_answers() {
+	node_kubectl get node "$node" >/dev/null 2>&1
+}
+
+require_ours() {
+	if ! cluster_exists; then
+		echo "no kind cluster named $name; run scripts/verify-kind launch"
+		exit 1
+	fi
+	if ! node_answers; then
+		echo "the node of kind cluster $name does not answer, so its launch label cannot be read"
+		exit 1
+	fi
+	if ! ours; then
+		echo "kind cluster $name was not created by launch, left alone"
+		exit 1
+	fi
 }
 
 server_version() {
@@ -236,7 +256,16 @@ verdict() {
 	record "$id" "$verdict_status" "$root/$id"
 }
 
+restore_rollout() {
+	node_kubectl --namespace demo rollout resume deployment/checkout >/dev/null 2>&1 || true
+	node_kubectl --namespace demo patch deployment checkout --type merge \
+		--patch '{"spec":{"minReadySeconds":0,"progressDeadlineSeconds":600}}' >/dev/null 2>&1 || true
+}
+
 journeys() {
+	require_ours
+	trap restore_rollout EXIT
+	trap 'exit 1' INT TERM
 	root="$(evidence_dir kind-journeys)"
 	summary="$root/summary.txt"
 	rollouts="$root/rollouts.txt"
@@ -352,9 +381,7 @@ journeys() {
 		} >"$root/$id/check.txt"
 		record "$id" 1 "$root/$id"
 	fi
-	node_kubectl --namespace demo rollout resume deployment/checkout >/dev/null
-	node_kubectl --namespace demo patch deployment checkout --type merge \
-		--patch '{"spec":{"minReadySeconds":0,"progressDeadlineSeconds":600}}' >/dev/null
+	restore_rollout
 	node_kubectl --namespace demo rollout status deployment/checkout --timeout=180s >>"$rollouts"
 	retire_others "$candidate"
 	describe_state "resumed: $candidate finished its rollout"
@@ -368,6 +395,10 @@ cleanup() {
 	if ! cluster_exists; then
 		echo "cleanup: no kind cluster named $name"
 		return 0
+	fi
+	if ! node_answers; then
+		echo "cleanup: the node of kind cluster $name does not answer, so its launch label cannot be read; left alone"
+		return 1
 	fi
 	if ! ours; then
 		echo "cleanup: kind cluster $name was not created by launch, left alone"
@@ -386,11 +417,11 @@ launch) launch ;;
 doctor) doctor ;;
 journeys) journeys ;;
 all)
-	"$0" launch && all_status=0 || all_status=$?
+	"$self" launch && all_status=0 || all_status=$?
 	if [ "$all_status" -eq 0 ]; then
-		"$0" journeys && all_status=0 || all_status=$?
+		"$self" journeys && all_status=0 || all_status=$?
 	fi
-	"$0" cleanup && cleanup_status=0 || cleanup_status=$?
+	"$self" cleanup && cleanup_status=0 || cleanup_status=$?
 	if [ "$all_status" -eq 0 ]; then
 		all_status="$cleanup_status"
 	fi

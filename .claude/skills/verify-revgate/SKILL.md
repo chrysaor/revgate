@@ -146,7 +146,7 @@ Cleanup removes the container that `launch` started. It refuses to remove a cont
 
 ## Helpers
 
-- `scripts/verify` is the only entry point. `scripts/verify` with no argument prints its usage.
+- `scripts/verify` is the entry point of the container path. With no argument it prints its usage.
 - `scripts/send-spans.py <url> <run-id> <rev:count:5xx>...` encodes the OTLP protobuf request by hand and posts it to `/v1/traces`. `scripts/verify send` calls it.
 - `scripts/verify-kind` is the entry point of the kind path. With no argument it prints its usage.
 - `scripts/kind-traffic.py` sends requests to the sample app (`send`), waits for spans in `imbhd` (`wait`), posts stored spans again with their IDs (`resend`, which reuses the encoder of `send-spans.py`), times a command (`timed`), and compares a report or the stored spans with the sender log (`check`, `attributes`).
