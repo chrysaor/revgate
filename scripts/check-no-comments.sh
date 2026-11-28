@@ -21,7 +21,7 @@ report "comments in tests/:" \
 	"$(grep -rnE '^[[:space:]]*//|/\*' tests --include='*.rs' || true)"
 report "comments in scripts and configuration:" \
 	"$(grep -nE '^[[:space:]]*#([^!]|$)|[[:space:]]#[[:space:]]' \
-		scripts/*.sh scripts/*.py scripts/verify scripts/verify-kind Cargo.toml \
+		scripts/*.sh scripts/*.py scripts/verify scripts/verify-kind Cargo.toml .cargo/mutants.toml \
 		examples/checkout/Cargo.toml examples/checkout/Dockerfile examples/checkout/.dockerignore deploy/kind/*.yaml \
 		.github/workflows/*.yml .github/dependabot.yml .github/ISSUE_TEMPLATE/*.yml || true)"
 
