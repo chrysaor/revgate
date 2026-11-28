@@ -190,37 +190,12 @@ fn schema() -> Value {
 }
 
 fn assert_conforms_to_schema(output: &Value) {
-    let schema = schema();
-    let status = output["status"].as_str().unwrap();
-    let branch = schema["oneOf"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|branch| {
-            let allowed = &branch["properties"]["status"];
-            allowed["const"] == status
-                || allowed["enum"]
-                    .as_array()
-                    .is_some_and(|e| e.iter().any(|v| v == status))
-        })
-        .unwrap_or_else(|| panic!("no schema branch for status {status}"));
-    let keys: BTreeSet<&str> = output
-        .as_object()
-        .unwrap()
-        .keys()
-        .map(String::as_str)
+    let validator = jsonschema::validator_for(&schema()).unwrap();
+    let errors: Vec<String> = validator
+        .iter_errors(output)
+        .map(|e| format!("{} at {}", e, e.instance_path()))
         .collect();
-    let required: BTreeSet<&str> = branch["required"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|v| v.as_str().unwrap())
-        .collect();
-    assert_eq!(
-        keys, required,
-        "output keys differ from the schema for {status}"
-    );
-    assert_eq!(output["schema_version"], json!(1));
+    assert!(errors.is_empty(), "{output} breaks the schema: {errors:?}");
 }
 
 fn tally(revision: &str, observed: u64, http_5xx: u64) -> Value {
@@ -552,4 +527,44 @@ fn schema_compare_prints_the_schema_with_every_status() {
         })
         .collect();
     assert_eq!(in_schema, in_rust);
+}
+
+#[test]
+fn the_schema_is_a_valid_draft_2020_12_schema() {
+    jsonschema::meta::validate(&schema()).unwrap();
+}
+
+#[test]
+fn the_schema_check_rejects_an_output_that_breaks_the_contract() {
+    let pass = json!({
+        "schema_version": 1,
+        "status": "pass",
+        "expected_per_revision": 100,
+        "baseline": tally(BASELINE, 100, 0),
+        "candidate": tally(CANDIDATE, 100, 1),
+        "delta_pp": 1.0,
+        "max_delta_pp": 5.0,
+        "evidence": [{ "trace_id": trace_id(CANDIDATE, 1), "http_status": 500 }],
+    });
+    let validator = jsonschema::validator_for(&schema()).unwrap();
+    assert!(validator.is_valid(&pass));
+    let broken: [(&str, Value); 6] = [
+        (
+            "/evidence/0/trace_id",
+            json!(trace_id(CANDIDATE, 1).to_uppercase()),
+        ),
+        ("/evidence/0/http_status", json!(200)),
+        ("/delta_pp", json!(null)),
+        ("/status", json!("inconclusive")),
+        ("/schema_version", json!(2)),
+        ("/baseline/observed", json!(-1)),
+    ];
+    for (pointer, value) in broken {
+        let mut output = pass.clone();
+        *output.pointer_mut(pointer).unwrap() = value;
+        assert!(!validator.is_valid(&output), "{pointer} accepted: {output}");
+    }
+    let mut extra = pass.clone();
+    extra["reason"] = json!("insufficient_spans");
+    assert!(!validator.is_valid(&extra), "{extra}");
 }
