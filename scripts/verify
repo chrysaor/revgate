@@ -1,0 +1,225 @@
+#!/bin/sh
+set -eu
+
+cd "$(dirname -- "$0")/.."
+
+image="${IMBH_IMAGE:-ghcr.io/moriyoshi/imbh:0.9.0}"
+port="${REVGATE_VERIFY_PORT:-14319}"
+name="${REVGATE_VERIFY_NAME:-revgate-verify}"
+url="http://127.0.0.1:$port"
+bin=target/debug/revgate
+
+usage() {
+	cat <<EOF
+usage: scripts/verify <command>
+
+  launch                          build revgate and start imbhd at $url
+  doctor                          check that the instance is ours and answers
+  send <run-id> <rev:count:5xx>   send SERVER spans for one run, one item per revision
+  compare -- <compare flags>      run revgate compare against the instance and keep evidence
+  journeys                        run every scripted journey and print PASS or FAIL per journey
+  all                             launch, journeys, cleanup
+  cleanup                         remove the imbhd container that launch started
+
+environment: IMBH_IMAGE, REVGATE_VERIFY_PORT, REVGATE_VERIFY_NAME
+EOF
+}
+
+ours() {
+	[ "$(docker inspect --format '{{ index .Config.Labels "revgate.verify" }}' "$name" 2>/dev/null)" = "1" ]
+}
+
+healthy() {
+	curl --silent --fail --max-time 2 "$url/health" >/dev/null 2>&1
+}
+
+evidence_dir() {
+	dir=".verify/$(date -u +%Y%m%dT%H%M%SZ)-$1"
+	if [ -e "$dir" ]; then
+		dir="$dir-$$"
+	fi
+	mkdir -p "$dir"
+	echo "$dir"
+}
+
+launch() {
+	cargo build --quiet --locked
+	if docker inspect "$name" >/dev/null 2>&1; then
+		if ! ours; then
+			echo "a container named $name exists and launch did not start it"
+			exit 1
+		fi
+	else
+		docker run --detach --rm --name "$name" --label revgate.verify=1 \
+			--publish "127.0.0.1:$port:4318" "$image" >/dev/null
+	fi
+	tries=0
+	until healthy && curl --silent --fail "$url/api/query" --data "SELECT count(*) AS n FROM spans" >/dev/null 2>&1; do
+		tries=$((tries + 1))
+		if [ "$tries" -gt 60 ]; then
+			echo "imbhd did not answer a query at $url"
+			exit 1
+		fi
+		sleep 0.5
+	done
+	echo "launch: imbhd ($image) answers at $url"
+}
+
+doctor() {
+	fail=0
+	line() {
+		if [ "$2" -eq 0 ]; then
+			echo "ok    $1"
+		else
+			echo "FAIL  $1"
+			fail=1
+		fi
+	}
+	docker version >/dev/null 2>&1 && code=0 || code=$?
+	line "docker answers" "$code"
+	ours && code=0 || code=$?
+	line "container $name was started by launch" "$code"
+	healthy && code=0 || code=$?
+	line "imbhd is healthy at $url" "$code"
+	spans="$(curl --silent --fail --max-time 5 "$url/api/query" --data "SELECT count(*) AS n FROM spans" 2>/dev/null)" && code=0 || code=$?
+	line "imbhd answers a query: ${spans:-no answer}" "$code"
+	[ -x "$bin" ] && version="$("$bin" --version 2>/dev/null)" && code=0 || code=$?
+	line "revgate is built: ${version:-run scripts/verify launch}" "$code"
+	return "$fail"
+}
+
+send() {
+	python3 -I scripts/send-spans.py "$url" "$@"
+}
+
+run_compare() {
+	dir="$1"
+	shift
+	printf 'revgate compare --imbh-url %s' "$url" >"$dir/command.txt"
+	for arg in "$@"; do
+		printf " '%s'" "$arg" >>"$dir/command.txt"
+	done
+	echo >>"$dir/command.txt"
+	set +e
+	"$bin" compare --imbh-url "$url" "$@" >"$dir/stdout.json" 2>"$dir/stderr.txt"
+	code=$?
+	set -e
+	echo "$code" >"$dir/exit-code.txt"
+	return 0
+}
+
+compare() {
+	if [ "${1:-}" = "--" ]; then
+		shift
+	fi
+	dir="$(evidence_dir compare)"
+	run_compare "$dir" "$@"
+	cat "$dir/stdout.json"
+	echo "exit code $(cat "$dir/exit-code.txt"), evidence in $dir" >&2
+	exit "$(cat "$dir/exit-code.txt")"
+}
+
+journeys() {
+	root="$(evidence_dir journeys)"
+	summary="$root/summary.txt"
+	: >"$summary"
+	failed=0
+	count=0
+
+	send journey-pass aaaaaaaaaa:100:0 bbbbbbbbbb:100:0 >/dev/null
+	send journey-tolerated aaaaaaaaaa:100:0 bbbbbbbbbb:100:3 >/dev/null
+	send journey-regression aaaaaaaaaa:100:0 bbbbbbbbbb:100:10 >/dev/null
+	send journey-short aaaaaaaaaa:100:0 bbbbbbbbbb:80:0 >/dev/null
+
+	journey() {
+		id="$1"
+		want_code="$2"
+		want_text="$3"
+		shift 3
+		count=$((count + 1))
+		dir="$root/$id"
+		mkdir -p "$dir"
+		run_compare "$dir" --namespace demo --deployment checkout \
+			--baseline aaaaaaaaaa --candidate bbbbbbbbbb \
+			--expected-per-revision 100 --max-delta-pp 5 --timeout 3s "$@"
+		code="$(cat "$dir/exit-code.txt")"
+		if [ "$code" -eq "$want_code" ] && grep --quiet --fixed-strings -- "$want_text" "$dir/stdout.json"; then
+			echo "PASS  $id" | tee -a "$summary"
+		else
+			echo "FAIL  $id (exit $code, want exit $want_code and $want_text)" | tee -a "$summary"
+			failed=$((failed + 1))
+		fi
+	}
+
+	journey compare-pass 0 '"status":"pass"' --run-id journey-pass --route 'GET /checkout'
+	journey compare-tolerated-failures 0 '"http_5xx":3},"delta_pp":3.0' --run-id journey-tolerated --route 'GET /checkout'
+	journey compare-regression 1 '"candidate":{"revision":"bbbbbbbbbb","observed":100,"http_5xx":10},"delta_pp":10.0' \
+		--run-id journey-regression --route 'GET /checkout'
+	journey compare-inconclusive 3 '"candidate":{"revision":"bbbbbbbbbb","observed":80,"http_5xx":0}' \
+		--run-id journey-short --route 'GET /checkout'
+	journey spans-other-run 3 '"observed":0' --run-id journey-none --route 'GET /checkout'
+	journey spans-quoted-route 3 '"observed":0' --run-id journey-pass --route "GET /o'brien"
+
+	count=$((count + 1))
+	dir="$root/reject-injected-run-id"
+	mkdir -p "$dir"
+	run_compare "$dir" --namespace demo --deployment checkout --baseline aaaaaaaaaa --candidate bbbbbbbbbb \
+		--expected-per-revision 100 --route 'GET /checkout' --run-id "x' OR '1'='1"
+	if [ "$(cat "$dir/exit-code.txt")" -eq 2 ] && [ ! -s "$dir/stdout.json" ]; then
+		echo "PASS  reject-injected-run-id" | tee -a "$summary"
+	else
+		echo "FAIL  reject-injected-run-id (want exit 2 and empty stdout)" | tee -a "$summary"
+		failed=$((failed + 1))
+	fi
+
+	count=$((count + 1))
+	dir="$root/schema-compare"
+	mkdir -p "$dir"
+	"$bin" schema compare >"$dir/stdout.json"
+	if python3 -I -c 'import json, sys; json.load(open(sys.argv[1]))' "$dir/stdout.json" && cmp -s "$dir/stdout.json" schema/compare.v1.json; then
+		echo "PASS  schema-compare" | tee -a "$summary"
+	else
+		echo "FAIL  schema-compare (want the bytes of schema/compare.v1.json)" | tee -a "$summary"
+		failed=$((failed + 1))
+	fi
+
+	echo "journeys: $count, failed: $failed, image: $image" | tee -a "$summary"
+	echo "evidence in $root"
+	[ "$failed" -eq 0 ]
+}
+
+cleanup() {
+	if docker inspect "$name" >/dev/null 2>&1; then
+		if ours; then
+			docker rm --force "$name" >/dev/null
+			echo "cleanup: removed $name"
+		else
+			echo "cleanup: $name was not started by launch, left alone"
+		fi
+	else
+		echo "cleanup: nothing to remove"
+	fi
+}
+
+command="${1:-}"
+[ "$#" -gt 0 ] && shift
+
+case "$command" in
+launch) launch ;;
+doctor) doctor ;;
+send) send "$@" ;;
+compare) compare "$@" ;;
+journeys) journeys ;;
+all)
+	launch
+	code=0
+	journeys || code=$?
+	cleanup
+	exit "$code"
+	;;
+cleanup) cleanup ;;
+*)
+	usage
+	exit 2
+	;;
+esac

@@ -21,7 +21,7 @@ The script runs `cargo fmt --check`, the comment check, `cargo clippy`, and `car
 For a change to the SQL or to row parsing, also run the check against a real `imbhd`. It needs Docker and Python 3:
 
 ```sh
-scripts/verify-imbh.sh
+scripts/verify all
 ```
 
 ## Rules
@@ -45,6 +45,7 @@ scripts/verify-imbh.sh
 The maintainer builds this project with [pstack](https://github.com/cursor/plugins/tree/main/pstack), a set of engineering skills for Cursor and Claude Code. You do not need pstack to contribute.
 
 - `CLAUDE.md` holds the project rules that an agent loads.
+- `.claude/skills/verify-revgate/` tells an agent how to drive the CLI against a real `imbhd` and what counts as proof.
 - `.claude/settings.json` registers the pstack plugin for Claude Code. Claude Code asks before it installs the plugin.
 - With pstack installed, start a task with `/pstack:poteto-mode`.
 

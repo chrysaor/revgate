@@ -1,0 +1,33 @@
+# Compare verdicts
+
+`revgate compare` reads the SERVER spans of two revisions for one test run and prints `pass`, `regression`, or `inconclusive` with the tallies of both revisions and the trace IDs of failed candidate requests.
+
+## Sub-features
+
+- `compare-pass` exits 0 when the 5xx rate rises by no more than `--max-delta-pp`.
+- `compare-tolerated-failures` exits 0 with candidate failures inside the allowance and still fills `evidence`.
+- `compare-regression` exits 1 when the rise is larger than `--max-delta-pp`.
+- `compare-inconclusive` exits 3 when a revision has fewer spans than `--expected-per-revision`.
+- `compare-boundary` passes a rise that equals `--max-delta-pp` exactly.
+
+## How to get to it (user POV)
+
+- Run `revgate compare` with `--imbh-url` or with `REVGATE_IMBH_URL` set.
+
+## Driving it with scripts/verify
+
+Preconditions:
+
+- The baseline preconditions in the README hold.
+
+- **All scripted verdicts.** Run `scripts/verify journeys`. The lines `PASS  compare-pass`, `PASS  compare-tolerated-failures`, `PASS  compare-regression`, and `PASS  compare-inconclusive` appear.
+- **Regression by hand.** Run `scripts/verify send case-1 aaaaaaaaaa:100:0 bbbbbbbbbb:100:10`, then `scripts/verify compare -- --namespace demo --deployment checkout --run-id case-1 --route 'GET /checkout' --baseline aaaaaaaaaa --candidate bbbbbbbbbb --expected-per-revision 100 --max-delta-pp 5 --timeout 3s`. The exit code is 1. `stdout.json` has `"status":"regression"`, `"http_5xx":10`, `"delta_pp":10.0`, and three `evidence` items with status 500.
+- **Boundary.** Run `scripts/verify send case-2 aaaaaaaaaa:30:7 bbbbbbbbbb:30:10`, then the same `compare` with `--run-id case-2 --expected-per-revision 30 --max-delta-pp 10`. The exit code is 0 and `delta_pp` is `10.0`.
+- **Inconclusive ends in time.** Run `scripts/verify send case-3 aaaaaaaaaa:100:0 bbbbbbbbbb:80:0`, then the same `compare` with `--run-id case-3`. The command ends within the 3 seconds of `--timeout`. The exit code is 3, `reason` is `insufficient_spans`, the candidate tally has `"observed":80`, and the object has no `delta_pp`.
+
+## Gotchas
+
+- `evidence` lists candidate failures for every status. An empty `evidence` means that the candidate had no 5xx span.
+- `send` gives the first spans of a revision the status 500. The failed trace IDs that `send` prints are the ones that `evidence` must show.
+- With `--timeout 3s` an inconclusive run takes the full 3 seconds, because `compare` polls until the timeout.
+- A run ID that you used before still has its spans. A new span count for an old run ID adds to it.

@@ -86,7 +86,7 @@ Design 0.1 counted 5xx responses in SQL with `json_get_num(attributes, 'http.res
 
 `json_get_num` exists in `imbhd` 0.9.0, although the IMBH documentation does not list it. Counting in SQL is therefore possible. The CLI keeps the row-level query because it needs each `(trace_id, span_id)` pair to count a resent span once, and `imbhd` stores a resent span as a second row.
 
-### What `scripts/verify-imbh.sh` confirms against a real `imbhd`
+### What `scripts/verify all` confirms against a real `imbhd`
 
 The script starts `ghcr.io/moriyoshi/imbh:0.9.0`, sends spans over OTLP/HTTP, and runs the built CLI. It confirmed these facts on 2026-11-29:
 
@@ -109,7 +109,7 @@ The test runs on kind. It confirms each rollout with `kubectl rollout status`, t
 | Only 80 candidate traces arrive before the timeout | `inconclusive`, expected 100 and observed 80, exit code 3 |
 | Both revisions serve requests at once and a span is sent twice | Counts are per serving revision. The repeated span counts once. |
 
-`tests/` runs these four rows against a fake `imbhd`, and `scripts/verify-imbh.sh` runs the first three against a real `imbhd` with spans that a script sends. The kind test, with a real Deployment and a real app, is the next milestone.
+`tests/` runs these four rows against a fake `imbhd`, and `scripts/verify all` runs the first three against a real `imbhd` with spans that a script sends. The kind test, with a real Deployment and a real app, is the next milestone.
 
 On 2026-11-28 the Kubernetes project maintained versions 1.35 to 1.37. The kind test targets the kind v0.33.0 node images for 1.37.0 and 1.35.8.
 

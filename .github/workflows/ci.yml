@@ -45,4 +45,4 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install stable --profile minimal
-      - run: scripts/verify-imbh.sh
+      - run: scripts/verify all

@@ -19,7 +19,7 @@ report "comments in tests/:" \
 	"$(grep -rnE '^[[:space:]]*//|/\*' tests --include='*.rs' || true)"
 report "comments in scripts and configuration:" \
 	"$(grep -nE '^[[:space:]]*#([^!]|$)|[[:space:]]#[[:space:]]' \
-		scripts/*.sh scripts/*.py Cargo.toml .github/workflows/*.yml .github/dependabot.yml .github/ISSUE_TEMPLATE/*.yml || true)"
+		scripts/*.sh scripts/*.py scripts/verify Cargo.toml .github/workflows/*.yml .github/dependabot.yml .github/ISSUE_TEMPLATE/*.yml || true)"
 
 [ "$fail" -eq 0 ] && echo "no comments: PASS"
 exit "$fail"
