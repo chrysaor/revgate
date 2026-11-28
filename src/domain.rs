@@ -199,3 +199,203 @@ impl Observation {
         self.baseline.is_sufficient(expected) && self.candidate.is_sufficient(expected)
     }
 }
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+mod properties {
+    use proptest::prelude::*;
+    use proptest::test_runner::Config;
+
+    use super::*;
+
+    fn config() -> Config {
+        Config {
+            failure_persistence: None,
+            ..Config::default()
+        }
+    }
+
+    fn is_token_char(c: char) -> bool {
+        c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')
+    }
+
+    fn candidates() -> impl Strategy<Value = String> {
+        prop_oneof![
+            any::<String>(),
+            "[A-Za-z0-9._-]{0,260}",
+            "[A-Za-z0-9._' ;=\\\\-]{0,70}",
+            "[0-9a-fA-FgG]{0,40}",
+        ]
+    }
+
+    fn token_rule<T>(value: &str, max_len: usize) -> Result<(), TestCaseError>
+    where
+        T: FromStr<Err = String> + fmt::Display,
+    {
+        let valid = (1..=max_len).contains(&value.len()) && value.chars().all(is_token_char);
+        match value.parse::<T>() {
+            Ok(token) => {
+                prop_assert!(valid, "accepted {value:?}");
+                prop_assert_eq!(token.to_string(), value);
+            }
+            Err(message) => prop_assert!(!valid, "rejected {value:?}: {message}"),
+        }
+        Ok(())
+    }
+
+    fn sql_safe(value: &str) -> bool {
+        !value.contains('\'') && !value.contains('\\')
+    }
+
+    proptest! {
+        #![proptest_config(config())]
+
+        #[test]
+        fn a_token_is_accepted_exactly_when_it_has_allowed_characters_and_length(value in candidates()) {
+            token_rule::<Revision>(&value, 63)?;
+            token_rule::<Namespace>(&value, 63)?;
+            token_rule::<DeploymentName>(&value, 253)?;
+            token_rule::<RunId>(&value, 128)?;
+        }
+
+        #[test]
+        fn an_accepted_token_is_safe_inside_a_sql_literal(value in candidates()) {
+            if let Ok(revision) = value.parse::<Revision>() {
+                prop_assert!(sql_safe(revision.as_str()));
+            }
+            if let Ok(run_id) = value.parse::<RunId>() {
+                prop_assert!(sql_safe(run_id.as_str()));
+            }
+        }
+
+        #[test]
+        fn a_route_is_accepted_exactly_when_it_is_short_and_has_no_control_character(
+            value in prop_oneof![any::<String>(), "[ -~]{500,520}", "\\PC{0,40}[\\x00-\\x1f\\x7f]\\PC{0,4}"],
+        ) {
+            let valid = (1..=512).contains(&value.len()) && !value.chars().any(char::is_control);
+            match value.parse::<Route>() {
+                Ok(route) => {
+                    prop_assert!(valid, "accepted {value:?}");
+                    prop_assert_eq!(route.as_str(), value.as_str());
+                }
+                Err(_) => prop_assert!(!valid, "rejected {value:?}"),
+            }
+        }
+
+        #[test]
+        fn a_trace_id_is_32_hex_digits_stored_in_lowercase(value in candidates()) {
+            let valid = value.len() == 32 && value.chars().all(|c| c.is_ascii_hexdigit());
+            match value.parse::<TraceId>() {
+                Ok(id) => {
+                    prop_assert!(valid, "accepted {value:?}");
+                    prop_assert_eq!(id.as_str(), value.to_ascii_lowercase());
+                    prop_assert_eq!(id.as_str().parse::<TraceId>(), Ok(id.clone()));
+                }
+                Err(_) => prop_assert!(!valid, "rejected {value:?}"),
+            }
+        }
+
+        #[test]
+        fn a_trace_id_in_any_case_is_the_same_id(value in "[0-9a-fA-F]{32}") {
+            prop_assert_eq!(
+                value.parse::<TraceId>(),
+                value.to_ascii_lowercase().parse::<TraceId>()
+            );
+            prop_assert_eq!(
+                value.parse::<TraceId>(),
+                value.to_ascii_uppercase().parse::<TraceId>()
+            );
+        }
+
+        #[test]
+        fn a_span_id_is_16_hex_digits_and_its_case_does_not_matter(
+            value in prop_oneof![candidates(), "[0-9a-fA-F]{16}"],
+        ) {
+            let valid = value.len() == 16 && value.chars().all(|c| c.is_ascii_hexdigit());
+            let parsed = value.parse::<SpanId>();
+            prop_assert_eq!(parsed.is_ok(), valid, "{:?}", value);
+            if let Ok(id) = parsed {
+                prop_assert_eq!(&id, &SpanId(value.to_ascii_lowercase()));
+                prop_assert_eq!(value.to_ascii_uppercase().parse::<SpanId>(), Ok(id));
+            }
+        }
+
+        #[test]
+        fn a_max_delta_is_finite_and_not_negative(value in prop_oneof![
+            any::<String>(),
+            any::<f64>().prop_map(|v| v.to_string()),
+            "-?[0-9]{0,3}(\\.[0-9]{0,3})?(e-?[0-9]{1,3})?",
+            Just("NaN".to_owned()),
+            Just("inf".to_owned()),
+        ]) {
+            if let Ok(max) = value.parse::<MaxDeltaPp>() {
+                prop_assert!(max.get().is_finite() && max.get() >= 0.0, "accepted {value:?}");
+            }
+        }
+
+        #[test]
+        fn every_finite_non_negative_max_delta_round_trips(value in 0.0f64..=f64::MAX) {
+            prop_assert_eq!(value.to_string().parse::<MaxDeltaPp>().map(MaxDeltaPp::get), Ok(value));
+        }
+
+        #[test]
+        fn a_negative_max_delta_is_rejected(value in f64::MIN..-0.0f64) {
+            prop_assume!(value < 0.0);
+            prop_assert!(value.to_string().parse::<MaxDeltaPp>().is_err());
+        }
+
+        #[test]
+        fn a_span_is_5xx_exactly_for_status_500_to_599(http_status in any::<u16>()) {
+            let span = ServerSpan {
+                trace_id: "a".repeat(32).parse().unwrap(),
+                span_id: "b".repeat(16).parse().unwrap(),
+                revision: "rev".parse().unwrap(),
+                http_status,
+            };
+            prop_assert_eq!(span.is_5xx(), (500..600).contains(&http_status));
+        }
+
+        #[test]
+        fn an_observation_counts_the_spans_of_each_revision(
+            spans in proptest::collection::vec((0u8..3, 0u16..700), 0..60),
+            expected in 1u64..40,
+        ) {
+            let revisions = ["base", "cand", "other"].map(|r| r.parse::<Revision>().unwrap());
+            let spans: Vec<ServerSpan> = spans
+                .iter()
+                .enumerate()
+                .map(|(i, &(revision, http_status))| ServerSpan {
+                    trace_id: format!("{i:032x}").parse().unwrap(),
+                    span_id: format!("{i:016x}").parse().unwrap(),
+                    revision: revisions[usize::from(revision)].clone(),
+                    http_status,
+                })
+                .collect();
+            let [baseline, candidate, _] = &revisions;
+            let observation = Observation::from_spans(baseline, candidate, &spans);
+            for (tally, revision) in [(&observation.baseline, baseline), (&observation.candidate, candidate)] {
+                let mine: Vec<&ServerSpan> = spans.iter().filter(|s| &s.revision == revision).collect();
+                prop_assert_eq!(&tally.revision, revision);
+                prop_assert_eq!(tally.observed, mine.len() as u64);
+                prop_assert_eq!(tally.http_5xx, mine.iter().filter(|s| s.is_5xx()).count() as u64);
+            }
+            let failures: Vec<ServerSpan> = spans
+                .iter()
+                .filter(|s| &s.revision == candidate && s.is_5xx())
+                .cloned()
+                .collect();
+            prop_assert_eq!(&observation.candidate_failures, &failures);
+            let expected = NonZeroU64::new(expected).unwrap();
+            prop_assert_eq!(
+                observation.is_sufficient(expected),
+                observation.baseline.observed >= expected.get()
+                    && observation.candidate.observed >= expected.get()
+            );
+        }
+    }
+}
