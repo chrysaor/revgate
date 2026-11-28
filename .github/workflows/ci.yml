@@ -46,3 +46,24 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install stable --profile minimal
       - run: scripts/verify all
+
+  kind:
+    strategy:
+      fail-fast: false
+      matrix:
+        kubernetes: ["1.37.0", "1.35.8"]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal
+      - name: Install kind v0.33.0
+        run: |
+          curl --fail --silent --show-error --location --output kind \
+            https://github.com/kubernetes-sigs/kind/releases/download/v0.33.0/kind-linux-amd64
+          echo "aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d  kind" | sha256sum --check
+          sudo install kind /usr/local/bin/kind
+      - run: scripts/verify-kind all
+        env:
+          REVGATE_KIND_K8S: ${{ matrix.kubernetes }}
