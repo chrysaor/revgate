@@ -1,17 +1,17 @@
-# rollout-check
+# revgate
 
-[![ci](https://github.com/chrysaor/rollout-check/actions/workflows/ci.yml/badge.svg)](https://github.com/chrysaor/rollout-check/actions/workflows/ci.yml)
+[![ci](https://github.com/chrysaor/revgate/actions/workflows/ci.yml/badge.svg)](https://github.com/chrysaor/revgate/actions/workflows/ci.yml)
 
-`rollout-check` tells an agent or a CI job whether a new revision of a Kubernetes Deployment returns more HTTP 5xx responses than the revision before it.
+`revgate` tells an agent or a CI job whether a new revision of a Kubernetes Deployment returns more HTTP 5xx responses than the revision before it.
 
-You send the same test requests to both revisions. `rollout-check` reads the OpenTelemetry traces of those requests from [IMBH](https://github.com/moriyoshi/imbh), compares the 5xx rates, and prints one JSON object with a verdict and the trace IDs of failed requests.
+You send the same test requests to both revisions. `revgate` reads the OpenTelemetry traces of those requests from [IMBH](https://github.com/moriyoshi/imbh), compares the 5xx rates, and prints one JSON object with a verdict and the trace IDs of failed requests.
 
 The project is at an early stage. `compare` passes its tests against a fake `imbhd` and against a real `imbhd` 0.9.0 with spans that a script sends. A test with a real cluster and a real app is the next milestone. See [the design](docs/design.md).
 
 ## Install
 
 ```sh
-cargo install --git https://github.com/chrysaor/rollout-check
+cargo install --git https://github.com/chrysaor/revgate
 ```
 
 The build needs Rust 1.85 or later.
@@ -21,7 +21,7 @@ The build needs Rust 1.85 or later.
 A revision is the `pod-template-hash` of its ReplicaSet. Read the two hashes with `kubectl get replicasets`.
 
 ```sh
-rollout-check compare \
+revgate compare \
 	--imbh-url http://127.0.0.1:4318 \
 	--namespace demo --deployment checkout \
 	--run-id smoke-42 --route 'GET /checkout' \
@@ -47,7 +47,7 @@ rollout-check compare \
 
 The command writes the JSON object to stdout and progress logs to stderr. It never prompts, and it ends within `--timeout`.
 
-`--imbh-url` accepts only `http://` addresses in this version. You can set it with the `ROLLOUT_CHECK_IMBH_URL` environment variable instead.
+`--imbh-url` accepts only `http://` addresses in this version. You can set it with the `REVGATE_IMBH_URL` environment variable instead.
 
 | Exit code | Status | Meaning |
 | --- | --- | --- |
@@ -57,18 +57,18 @@ The command writes the JSON object to stdout and progress logs to stderr. It nev
 | 3 | `inconclusive` | A revision has fewer spans than `--expected-per-revision`. |
 | 4 | `query_failed` | The IMBH request failed or the response could not be read. |
 
-Print the JSON Schema of the output with `rollout-check schema compare`. The same schema is in [`schema/compare.v1.json`](schema/compare.v1.json).
+Print the JSON Schema of the output with `revgate schema compare`. The same schema is in [`schema/compare.v1.json`](schema/compare.v1.json).
 
 ## What your app must record
 
-`rollout-check` finds requests by these attributes. Set them in the app under test.
+`revgate` finds requests by these attributes. Set them in the app under test.
 
 | Attribute | Kind | Value |
 | --- | --- | --- |
 | `k8s.namespace.name` | Resource | The namespace of the Pod. |
 | `k8s.deployment.name` | Resource | The name of the Deployment. |
 | `k8s.pod.label.pod-template-hash` | Resource | The `pod-template-hash` label of the Pod, read through the Downward API. |
-| `rollout_check.run_id` | Span | The ID of the test run that sent the request. |
+| `revgate.run_id` | Span | The ID of the test run that sent the request. |
 | `http.response.status_code` | Span | The HTTP status code, as the HTTP span conventions define it. |
 
 The SERVER span name must be `{method} {route}`, such as `GET /checkout`. The app must keep every trace of a test run. A sampler that drops successful traces makes the counts wrong.

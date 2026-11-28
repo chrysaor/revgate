@@ -2,7 +2,7 @@
 
 Design 0.1, 2026-11-28.
 
-`rollout-check` answers one question for an agent or a CI job. Did the candidate revision of a Deployment return more HTTP 5xx responses than the baseline revision for the same test requests?
+`revgate` answers one question for an agent or a CI job. Did the candidate revision of a Deployment return more HTTP 5xx responses than the baseline revision for the same test requests?
 
 A test sends the same requests to both revisions. The sample app records an OpenTelemetry trace for every request and sends it to one `imbhd` instance, the reference server of [IMBH](https://github.com/moriyoshi/imbh). The CLI reads those traces, compares the HTTP 5xx rates, and prints a verdict with the trace IDs of failed requests. The agent reads the verdict and the trace IDs to explain the result.
 
@@ -15,7 +15,7 @@ A test sends the same requests to both revisions. The sample app records an Open
 | `revisions` | List the revisions of a Deployment and the number of requests observed for each. | Planned. |
 
 ```sh
-rollout-check compare \
+revgate compare \
 	--namespace demo --deployment checkout \
 	--run-id smoke-42 --route 'GET /checkout' \
 	--baseline 64b8d95f77 --candidate 75bc9649b6 \
@@ -77,7 +77,7 @@ The CLI sends SQL to `POST /api/query` and reads SERVER spans for one run and on
 | `--namespace` | Resource attribute `k8s.namespace.name`. |
 | `--deployment` | Resource attribute `k8s.deployment.name`. |
 | `--baseline`, `--candidate` | Resource attribute `k8s.pod.label.pod-template-hash`. |
-| `--run-id` | Span attribute `rollout_check.run_id`. |
+| `--run-id` | Span attribute `revgate.run_id`. |
 
 ### Difference from design 0.1
 

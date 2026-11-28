@@ -1,10 +1,10 @@
 use std::io::{self, Write};
 use std::process::ExitCode;
 
-use rollout_check::cli::{Cli, Command, CompareArgs, SchemaName};
-use rollout_check::imbh::{self, Client};
-use rollout_check::report::{self, COMPARE_SCHEMA, Report};
-use rollout_check::verdict::judge;
+use revgate::cli::{Cli, Command, CompareArgs, SchemaName};
+use revgate::imbh::{self, Client};
+use revgate::report::{self, COMPARE_SCHEMA, Report};
+use revgate::verdict::judge;
 
 fn compare(args: &CompareArgs) -> Report {
     let client = Client::new(&args.imbh_url);
@@ -33,7 +33,7 @@ fn compare(args: &CompareArgs) -> Report {
             )
         }
         Err(error) => {
-            eprintln!("rollout-check: {error}");
+            eprintln!("revgate: {error}");
             report::query_failed(&error)
         }
     }
@@ -55,14 +55,14 @@ fn main() -> ExitCode {
             match serde_json::to_string(&report.output) {
                 Ok(json) => (json, report.status.exit_code()),
                 Err(error) => {
-                    eprintln!("rollout-check: cannot encode the report: {error}");
+                    eprintln!("revgate: cannot encode the report: {error}");
                     return ExitCode::FAILURE;
                 }
             }
         }
     };
     if let Err(error) = write_stdout(&text) {
-        eprintln!("rollout-check: cannot write to stdout: {error}");
+        eprintln!("revgate: cannot write to stdout: {error}");
         return ExitCode::FAILURE;
     }
     ExitCode::from(code)

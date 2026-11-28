@@ -5,11 +5,11 @@ cd "$(dirname -- "$0")/.."
 
 image="${IMBH_IMAGE:-ghcr.io/moriyoshi/imbh:0.9.0}"
 port="${IMBH_PORT:-14319}"
-name="rollout-check-verify-$$"
+name="revgate-verify-$$"
 url="http://127.0.0.1:$port"
 
 cargo build --quiet --locked
-bin=target/debug/rollout-check
+bin=target/debug/revgate
 
 docker run --detach --rm --name "$name" --publish "127.0.0.1:$port:4318" "$image" >/dev/null
 trap 'docker rm --force "$name" >/dev/null 2>&1' EXIT

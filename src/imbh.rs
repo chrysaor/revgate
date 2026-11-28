@@ -72,7 +72,7 @@ impl SpanQuery {
              AND name = {route} \
              AND json_get_str(resource, 'k8s.namespace.name') = {namespace} \
              AND json_get_str(resource, 'k8s.deployment.name') = {deployment} \
-             AND json_get_str(attributes, 'rollout_check.run_id') = {run_id} \
+             AND json_get_str(attributes, 'revgate.run_id') = {run_id} \
              AND {revision} IN ({baseline}, {candidate})",
             route = sql_literal(self.route.as_str()),
             namespace = sql_literal(self.namespace.as_str()),
@@ -202,7 +202,7 @@ fn observe(
     let spans = client.fetch(query, remaining)?;
     let observation = Observation::from_spans(&query.baseline, &query.candidate, &spans);
     eprintln!(
-        "rollout-check: query {attempt}: baseline {} observed {}/{expected}, candidate {} observed {}/{expected}",
+        "revgate: query {attempt}: baseline {} observed {}/{expected}, candidate {} observed {}/{expected}",
         observation.baseline.revision,
         observation.baseline.observed,
         observation.candidate.revision,
@@ -230,7 +230,7 @@ pub fn poll(
         match observe(client, query, expected, deadline, attempt) {
             Ok(next) => observation = next,
             Err(error) if error.timed_out => {
-                eprintln!("rollout-check: query {attempt}: {error}; judging the last result");
+                eprintln!("revgate: query {attempt}: {error}; judging the last result");
                 break;
             }
             Err(error) => return Err(error),

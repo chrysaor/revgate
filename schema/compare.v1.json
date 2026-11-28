@@ -1,8 +1,8 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/chrysaor/rollout-check/blob/main/schema/compare.v1.json",
-  "title": "rollout-check compare output",
-  "description": "The single JSON object that `rollout-check compare` writes to stdout. Exit codes: 0 pass, 1 regression, 3 inconclusive, 4 query_failed.",
+  "$id": "https://github.com/chrysaor/revgate/blob/main/schema/compare.v1.json",
+  "title": "revgate compare output",
+  "description": "The single JSON object that `revgate compare` writes to stdout. Exit codes: 0 pass, 1 regression, 3 inconclusive, 4 query_failed.",
   "type": "object",
   "required": ["schema_version", "status"],
   "properties": {

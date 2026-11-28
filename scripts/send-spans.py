@@ -63,13 +63,13 @@ for revision, (count, failures) in plan.items():
     for i in range(count):
         status = 500 if i < failures else 200
         body, trace_id = span(f"{run_id}/{revision}/{i}", "GET /checkout", SERVER,
-                              {"rollout_check.run_id": run_id, "http.response.status_code": status, "http.request.method": "GET"}, now + i)
+                              {"revgate.run_id": run_id, "http.response.status_code": status, "http.request.method": "GET"}, now + i)
         spans.append(body)
         if status == 500:
             failed.append(trace_id)
     noise = [
-        span(f"{run_id}/{revision}/client", "GET /checkout", CLIENT, {"rollout_check.run_id": run_id, "http.response.status_code": 500}, now)[0],
-        span(f"{run_id}/{revision}/other-route", "GET /health", SERVER, {"rollout_check.run_id": run_id, "http.response.status_code": 500}, now)[0],
-        span(f"{run_id}/{revision}/other-run", "GET /checkout", SERVER, {"rollout_check.run_id": run_id + "-other", "http.response.status_code": 500}, now)[0],
+        span(f"{run_id}/{revision}/client", "GET /checkout", CLIENT, {"revgate.run_id": run_id, "http.response.status_code": 500}, now)[0],
+        span(f"{run_id}/{revision}/other-route", "GET /health", SERVER, {"revgate.run_id": run_id, "http.response.status_code": 500}, now)[0],
+        span(f"{run_id}/{revision}/other-run", "GET /checkout", SERVER, {"revgate.run_id": run_id + "-other", "http.response.status_code": 500}, now)[0],
     ]
     print(revision, "sent", post(url, request(resource, spans + noise)), "resend", post(url, request(resource, spans[:20])), "failed", sorted(failed)[:3])

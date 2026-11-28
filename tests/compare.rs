@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use rollout_check::report::{COMPARE_SCHEMA, Status};
+use revgate::report::{COMPARE_SCHEMA, Status};
 use serde_json::{Value, json};
 
 const BASELINE: &str = "64b8d95f77";
@@ -105,7 +105,7 @@ fn row(revision: &str, index: usize, status: Value) -> Value {
         "attributes": json!({
             "http.request.method": "GET",
             "http.response.status_code": status,
-            "rollout_check.run_id": "smoke-42",
+            "revgate.run_id": "smoke-42",
         }).to_string(),
     })
 }
@@ -162,10 +162,10 @@ fn run(args: &[String]) -> Output {
 }
 
 fn run_with_env(args: &[String], imbh_url_env: Option<&str>) -> Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_rollout-check"));
-    command.args(args).env_remove("ROLLOUT_CHECK_IMBH_URL");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_revgate"));
+    command.args(args).env_remove("REVGATE_IMBH_URL");
     if let Some(url) = imbh_url_env {
-        command.env("ROLLOUT_CHECK_IMBH_URL", url);
+        command.env("REVGATE_IMBH_URL", url);
     }
     command.output().unwrap()
 }

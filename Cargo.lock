@@ -193,7 +193,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "rollout-check"
+name = "revgate"
 version = "0.1.0"
 dependencies = [
  "clap",

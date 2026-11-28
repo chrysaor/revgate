@@ -1,12 +1,12 @@
 name: Wrong verdict
-description: rollout-check compare returned a status or count that does not match what the revisions served.
+description: revgate compare returned a status or count that does not match what the revisions served.
 labels: [bug]
 body:
   - type: textarea
     id: command
     attributes:
       label: Command
-      description: The full rollout-check command line.
+      description: The full revgate command line.
       render: sh
     validations:
       required: true
@@ -29,6 +29,6 @@ body:
     id: versions
     attributes:
       label: Versions
-      description: rollout-check, imbhd, and Kubernetes versions.
+      description: revgate, imbhd, and Kubernetes versions.
     validations:
       required: true

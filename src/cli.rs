@@ -10,7 +10,7 @@ use crate::domain::{DeploymentName, MaxDeltaPp, Namespace, Revision, Route, RunI
 use crate::imbh::SpanQuery;
 
 #[derive(Debug, Parser)]
-#[command(name = "rollout-check", version, about)]
+#[command(name = "revgate", version, about)]
 pub struct Cli {
     #[command(subcommand)]
     pub command: Command,
@@ -55,7 +55,7 @@ fn parse_timeout(value: &str) -> Result<Duration, String> {
 #[derive(Debug, Args)]
 pub struct CompareArgs {
     /// Base URL of imbhd.
-    #[arg(long, env = "ROLLOUT_CHECK_IMBH_URL", default_value = "http://127.0.0.1:4318", value_parser = parse_imbh_url)]
+    #[arg(long, env = "REVGATE_IMBH_URL", default_value = "http://127.0.0.1:4318", value_parser = parse_imbh_url)]
     pub imbh_url: String,
     /// Kubernetes namespace of the Deployment.
     #[arg(long)]
@@ -63,7 +63,7 @@ pub struct CompareArgs {
     /// Name of the Deployment.
     #[arg(long)]
     pub deployment: DeploymentName,
-    /// Test run ID recorded in the `rollout_check.run_id` span attribute.
+    /// Test run ID recorded in the `revgate.run_id` span attribute.
     #[arg(long)]
     pub run_id: RunId,
     /// SERVER span name to compare, `{method} {http.route}`.

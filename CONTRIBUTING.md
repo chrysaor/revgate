@@ -1,4 +1,4 @@
-# Contributing to rollout-check
+# Contributing to revgate
 
 This guide covers the rules every change follows and the commands that check them. The design and the reasons behind it are in [docs/design.md](docs/design.md).
 
