@@ -6,7 +6,7 @@
 
 You send the same test requests to both revisions. `revgate` reads the OpenTelemetry traces of those requests from [IMBH](https://github.com/moriyoshi/imbh), compares the 5xx rates, and prints one JSON object with a verdict and the trace IDs of failed requests.
 
-The project is at an early stage. `compare` passes its tests against a fake `imbhd` and against a real `imbhd` 0.9.0 with spans that a script sends. A test with a real cluster and a real app is the next milestone. See [the design](docs/design.md) and [the architecture](docs/architecture.md).
+The project is at an early stage. `compare` passes its tests against a fake `imbhd`, against a real `imbhd` 0.9.0 with spans that a script sends, and on kind clusters with Kubernetes 1.37.0 and 1.35.8, where a sample app on a real Deployment records the spans during rolling updates. See [the design](docs/design.md) and [the architecture](docs/architecture.md).
 
 ## Install
 
@@ -72,7 +72,19 @@ Print the JSON Schema of the output with `revgate schema compare`. The same sche
 | `revgate.run_id` | Span | The ID of the test run that sent the request. |
 | `http.response.status_code` | Span | The HTTP status code, as the HTTP span conventions define it. |
 
-The SERVER span name must be `{method} {route}`, such as `GET /checkout`. The app must keep every trace of a test run. A sampler that drops successful traces makes the counts wrong.
+The SERVER span name must be `{method} {route}`, such as `GET /checkout`. The app must keep every trace of a test run. A sampler that drops successful traces makes the counts wrong. `imbhd` accepts OTLP/HTTP protobuf and rejects OTLP/JSON.
+
+The Pod reads its `pod-template-hash` label with the Downward API:
+
+```yaml
+env:
+  - name: POD_TEMPLATE_HASH
+    valueFrom:
+      fieldRef:
+        fieldPath: metadata.labels['pod-template-hash']
+```
+
+[`examples/checkout`](examples/checkout) is a small Rust app that records all of these with the OpenTelemetry SDK, and [`deploy/kind/demo.yaml`](deploy/kind/demo.yaml) deploys it. An old Pod must keep serving for a few seconds after it is told to stop, because `kubectl rollout status` finishes before kube-proxy stops sending it requests. The sample Deployment uses a `preStop` sleep of 5 seconds.
 
 ## Contribute
 

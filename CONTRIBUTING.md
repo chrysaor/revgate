@@ -6,7 +6,7 @@ This guide covers the rules every change follows and the commands that check the
 
 If something is unclear, open an issue and ask. A question is welcome before any code. So is a report that `compare` returned a wrong verdict, even without a fix.
 
-The most useful contribution right now is the reproduction test on kind that the design describes.
+The most useful contribution right now is a report of how `compare` judges a real service, especially one with a collector or a sampler between the app and IMBH.
 
 ## Check a change
 
@@ -16,13 +16,22 @@ Run one command before you send a pull request:
 scripts/check.sh
 ```
 
-The script runs `cargo fmt --check`, the comment check, the architecture check, `cargo clippy`, and `cargo test`. CI runs the same script on Linux and macOS, and checks that the crate builds with Rust 1.85.
+The script runs `cargo fmt --check`, the comment check, the architecture check, `cargo clippy`, and `cargo test`, for the crate and for the sample app in `examples/checkout`. CI runs the same script on Linux and macOS, and checks that the crate builds with Rust 1.85.
 
 For a change to the SQL or to row parsing, also run the check against a real `imbhd`. It needs Docker and Python 3:
 
 ```sh
 scripts/verify all
 ```
+
+For a change to the sample app, to `deploy/kind/`, or to anything about revisions and rollouts, run the reproduction test on kind. It needs Docker, Python 3, and kind v0.33.0, and no `kubectl` on the host. It creates a cluster named `revgate-kind`, runs the journeys, and deletes the cluster:
+
+```sh
+REVGATE_KIND_K8S=1.37.0 scripts/verify-kind all
+REVGATE_KIND_K8S=1.35.8 scripts/verify-kind all
+```
+
+CI runs both.
 
 ## Rules
 

@@ -29,5 +29,5 @@ Preconditions:
 
 - `evidence` lists candidate failures for every status. An empty `evidence` means that the candidate had no 5xx span.
 - `send` gives the first spans of a revision the status 500. The failed trace IDs that `send` prints are the ones that `evidence` must show.
-- With `--timeout 3s` an inconclusive run takes the full 3 seconds, because `compare` polls until the timeout.
+- With `--timeout 3s` an inconclusive run takes nearly 3 seconds. `compare` polls until the timeout minus a closing reserve of a tenth of the timeout, at most 250 ms.
 - A run ID that you used before still has its spans. A new span count for an old run ID adds to it.

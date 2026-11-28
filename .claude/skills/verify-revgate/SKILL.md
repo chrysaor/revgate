@@ -1,17 +1,20 @@
 ---
 name: verify-revgate
-description: "Prove behavior of the revgate CLI by running the built binary against a real imbhd container that holds spans sent over OTLP. Use after changing the SQL, row parsing, verdict rules, arguments, or the JSON output, and before claiming that a change works."
+description: "Prove behavior of the revgate CLI by running the built binary against a real imbhd, either in a container that holds spans a script sends or in a kind cluster where a real app on a real Deployment sends them. Use after changing the SQL, row parsing, verdict rules, arguments, the JSON output, the sample app, or the kind manifests, and before claiming that a change works."
 ---
 
 # Verify revgate
 
 `revgate` is a command-line tool. Its user is an agent or a CI job that runs `revgate compare` and reads one JSON object and an exit code. This skill runs the built binary against a real `imbhd` and keeps what it printed. Unit tests and the fake `imbhd` in `tests/` do not prove that the SQL runs on IMBH. A journey against the real server does.
 
-Every command below goes through one helper:
+There are two paths, each behind one helper:
 
 ```sh
 scripts/verify <command>
+scripts/verify-kind <command>
 ```
+
+`scripts/verify` starts `imbhd` in a container and sends spans that a script encodes. It is fast and covers every argument and noise case. `scripts/verify-kind` creates a kind cluster, deploys `imbhd` and the sample app `examples/checkout` as Deployments, rolls out revisions that differ only in an environment variable, and sends HTTP requests to the app. Use it when a claim touches the Downward API, the OpenTelemetry SDK, the Pod template hash, or a rolling update.
 
 ## Launch
 
@@ -31,6 +34,22 @@ REVGATE_VERIFY_NAME=revgate-verify-2 REVGATE_VERIFY_PORT=14320 scripts/verify la
 
 Pass the same variables to every later command. `IMBH_IMAGE` selects another `imbhd` version.
 
+### On kind
+
+```sh
+scripts/verify-kind launch
+```
+
+Launch builds `target/debug/revgate` and the image `revgate-checkout:0.1.0`, creates the kind cluster `revgate-kind` from the pinned node image of `REVGATE_KIND_K8S` (`1.37.0`, the default, or `1.35.8`), loads the image, and applies `deploy/kind/demo.yaml`. It confirms both Deployments with `kubectl rollout status`. Ready means that `imbhd` answers a query at `http://127.0.0.1:14329` and checkout answers `/healthz` at `http://127.0.0.1:14330`, and the command prints `launch: kind cluster revgate-kind (Kubernetes v1.37.0) serves ...`. The two ports reach NodePort Services through kind `extraPortMappings`, so no port-forward runs in the background. A second `launch` reuses the cluster.
+
+Requirements: `cargo`, a running Docker daemon, kind v0.33.0, `curl`, and `python3`. A host `kubectl` is not used. The helper runs the `kubectl` inside the node container with `docker exec`, so the client always matches the server, and kind writes its kubeconfig to a temporary file instead of `~/.kube/config`.
+
+Two clusters can run side by side:
+
+```sh
+REVGATE_KIND_NAME=revgate-kind-2 REVGATE_KIND_IMBH_PORT=14339 REVGATE_KIND_APP_PORT=14340 REVGATE_KIND_K8S=1.35.8 scripts/verify-kind launch
+```
+
 ## Doctor
 
 ```sh
@@ -38,6 +57,8 @@ scripts/verify doctor
 ```
 
 Doctor is read-only. It checks that Docker answers, that the container carries the label that `launch` sets, that `imbhd` is healthy and answers a query, and that the binary is built. It exits 0 only when every line reads `ok`. Run it first whenever a result looks wrong. A `FAIL` on the label line means that another process owns the container name. Do not drive that container.
+
+`scripts/verify-kind doctor` checks Docker, kind v0.33.0, that the cluster exists and its node carries the label `revgate.verify=kind` that `launch` sets, that the node runs the requested Kubernetes version, that `imbhd` and checkout answer through the mapped ports, and that the binary is built. The checkout line names the revision that answered.
 
 ## Drive
 
@@ -68,6 +89,16 @@ scripts/verify journeys
 
 It prints `PASS` or `FAIL` per journey and ends with `journeys: 8, failed: 0, image: ...`. The journeys are the features in `features/`. `scripts/verify all` runs `launch`, `journeys`, and `cleanup` in one step, and CI runs it on every pull request.
 
+### On kind
+
+```sh
+scripts/verify-kind journeys
+```
+
+The kind journeys drive the cluster the way a release does. Each step sets `FAIL_PERCENT` and `ROLLOUT` on the checkout Deployment with `kubectl set env`, waits for `kubectl rollout status` and for the Pods of every other revision to be deleted, and reads the new revision from the `pod-template-hash` label of the ReplicaSet. `scripts/kind-traffic.py send` then sends `GET /checkout?i=<n>` with the run ID and a `traceparent`, and logs the real status, the `x-revgate-revision` response header, and the trace ID of every request. After `compare`, `scripts/kind-traffic.py check` compares the tallies, the status, the exit code, `delta_pp`, and every `evidence` trace ID with that log. A difference is a `FAIL`.
+
+It ends with `journeys: 5, failed: 0, kubernetes: v1.37.0, node image: ...`. `scripts/verify-kind all` runs `launch`, `journeys`, and `cleanup`, and exits with the first failure. CI runs it for Kubernetes 1.37.0 and 1.35.8.
+
 ## Evidence
 
 Each `compare` and each `journeys` run writes to `.verify/<UTC timestamp>-<command>/` in the repository root. Git ignores the directory.
@@ -82,6 +113,16 @@ Each `compare` and each `journeys` run writes to `.verify/<UTC timestamp>-<comma
 
 A `journeys` run has one directory per journey with the first four files.
 
+A `scripts/verify-kind journeys` run writes to `.verify/<UTC timestamp>-kind-journeys/`. It holds `summary.txt`, `cluster.txt` with the node and its image, and `rollouts.txt` with the output of every `rollout status` and the ReplicaSets and Pods after each step. Each journey directory adds these files to the four above:
+
+| File | Content |
+| --- | --- |
+| `baseline.jsonl`, `candidate.jsonl`, `requests.jsonl` | one line per request: index, status, serving revision, trace ID |
+| `sender.txt` | the requests and 5xx responses per revision as the sender saw them |
+| `elapsed-ms.txt` | the wall time of `compare` |
+| `check.txt` | one `ok` or `FAIL` line per comparison with the sender |
+| `stored.txt` | the span counts in `imbhd` before and after the resend (`kind-concurrent` only) |
+
 Proof standards:
 
 - Quote `summary.txt` or `stdout.json` and the evidence path. Do not paraphrase a result that you did not run.
@@ -89,7 +130,9 @@ Proof standards:
 - A claim about the SQL or about row parsing needs a run against the real `imbhd`. A passing `cargo test` proves the output contract only.
 - A claim about which spans count needs a tally that excludes the noise that `send` adds.
 - Drive the built binary. Do not call library functions to prove what the CLI does.
-- The spans come from `scripts/send-spans.py`, not from an app in a cluster. A journey proves nothing about the Downward API, the OpenTelemetry SDK, or a rolling update. Say so when a claim touches them.
+- The spans of `scripts/verify` come from `scripts/send-spans.py`, not from an app in a cluster. Those journeys prove nothing about the Downward API, the OpenTelemetry SDK, or a rolling update. A claim about those needs `scripts/verify-kind`.
+- The kind journeys prove what the sample app and one kind node show: the Downward API value, the OpenTelemetry Rust SDK 0.33 exporter, a RollingUpdate, and kube-proxy. They do not prove another SDK, a collector between the app and `imbhd`, sampling, or a cluster with more nodes. The resent span of `kind-concurrent` is posted by `scripts/kind-traffic.py resend`, because the SDK does not resend on request.
+- Quote the Kubernetes version from `summary.txt` with every kind result.
 
 ## Cleanup
 
@@ -99,10 +142,14 @@ scripts/verify cleanup
 
 Cleanup removes the container that `launch` started. It refuses to remove a container without the launch label. It keeps `.verify/`. The image stays cached. Remove it with `docker image rm ghcr.io/moriyoshi/imbh:0.9.0` if you need the space.
 
+`scripts/verify-kind cleanup` deletes the kind cluster only when its node carries the label `revgate.verify=kind`, and it leaves any other cluster alone. Confirm with `kind get clusters`. The images `revgate-checkout:0.1.0` and `kindest/node` stay cached.
+
 ## Helpers
 
 - `scripts/verify` is the only entry point. `scripts/verify` with no argument prints its usage.
 - `scripts/send-spans.py <url> <run-id> <rev:count:5xx>...` encodes the OTLP protobuf request by hand and posts it to `/v1/traces`. `scripts/verify send` calls it.
+- `scripts/verify-kind` is the entry point of the kind path. With no argument it prints its usage.
+- `scripts/kind-traffic.py` sends requests to the sample app (`send`), waits for spans in `imbhd` (`wait`), posts stored spans again with their IDs (`resend`, which reuses the encoder of `send-spans.py`), times a command (`timed`), and compares a report or the stored spans with the sender log (`check`, `attributes`).
 - `scripts/check.sh` runs formatting, the comment check, clippy, and the tests. It needs no Docker.
 
 ## Rules that bound verification
