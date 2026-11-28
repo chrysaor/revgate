@@ -14,4 +14,4 @@ fi
 PROPTEST_RNG_SEED="${PROPTEST_RNG_SEED:-20261129}"
 export PROPTEST_RNG_SEED
 
-exec cargo mutants "$@"
+exec cargo mutants --minimum-test-timeout 240 "$@"
