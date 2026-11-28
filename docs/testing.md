@@ -1,0 +1,103 @@
+# Testing
+
+This document explains how `revgate` is tested: what each layer proves, what it does not prove, how to run it, and where a new test goes. [The architecture](architecture.md) explains the modules that the tests name.
+
+## The layers
+
+| Layer | Where | Command | Needs |
+| --- | --- | --- | --- |
+| Static checks | `scripts/check-no-comments.sh`, `scripts/check-architecture.sh`, `cargo fmt`, `cargo clippy` | `scripts/check.sh` | Rust |
+| Unit tests | `mod tests` in `src/*.rs` | `cargo test --lib` | Rust |
+| Property tests | `mod properties` in `src/*.rs` | `cargo test --lib` | Rust |
+| Contract tests | `tests/compare.rs` | `cargo test --test compare` | Rust |
+| Mutation tests | `.cargo/mutants.toml` | `scripts/mutants.sh` | cargo-mutants 27.1.0 |
+| Real `imbhd` | `scripts/verify` | `scripts/verify all` | Docker, Python 3 |
+| Reproduction on kind | `scripts/verify-kind` | `scripts/verify-kind all` | Docker, Python 3, kind v0.33.0 |
+
+`scripts/check.sh` runs the first four layers. CI runs every layer.
+
+### Static checks
+
+They prove that the code has no excuse comments, that the core imports no shell module and does no I/O, and that the code is formatted and passes `clippy` with denied warnings. They prove nothing about behavior.
+
+### Unit tests
+
+A unit test states one example of a rule: an increase equal to the allowance passes, a row without a status code is an error. It proves the rule for that example. It does not prove the rule for other values.
+
+### Property tests
+
+A property test states a rule for every value that a strategy generates, with [proptest](https://docs.rs/proptest/1.11.0/proptest/). Each property runs 256 cases, and proptest shrinks a failing case to a small one.
+
+| Module | Properties |
+| --- | --- |
+| `domain` | Each constructor accepts exactly the documented characters and lengths and never panics. Trace and span IDs are stored in lowercase, and parsing is idempotent. A finite non-negative allowance round-trips, and no other value is accepted. Tallies count the spans of each revision. |
+| `verdict` | `judge` agrees with exact integer arithmetic. A revision with fewer spans than expected is inconclusive. An increase equal to the allowance passes. One more candidate failure never improves the verdict, and one more baseline failure never worsens it. `evidence` holds at most three failures, ordered by trace ID, taken from the input, whatever the input order. |
+| `report` | Every report matches `schema/compare.v1.json`, and its status and exit code follow the table in [the design](design.md#output-contract). |
+| `imbh` | `sql_literal` gives one SQL string literal that reads back as its input. The text of `SpanQuery::sql` outside its literals does not depend on the arguments. `parse_spans` never panics on any text or JSON, and resent or reordered rows give the same spans and tallies. |
+
+The exact arithmetic in the `judge` property covers counts up to 100000 per revision and allowances in hundredths of a point. In that range one `f64` division and one comparison give the exact answer. Beyond it the comparison can be wrong. See [Limits](#limits).
+
+A property does not prove that the SQL runs on IMBH, or that the lexer in the test reads SQL the way `imbhd` does. Failure persistence is off, so a failing case prints its input and writes no file. Set `PROPTEST_RNG_SEED` to repeat a run.
+
+### Contract tests
+
+`tests/compare.rs` runs the built binary against a fake `imbhd` in the test process. It proves the contract of the CLI: the stdout object, the exit code, the time limit, and the request that `imbhd` receives. Every stdout object is validated against `schema/compare.v1.json` with the [jsonschema](https://docs.rs/jsonschema/0.63.2/jsonschema/) crate, and the schema itself is validated against the draft 2020-12 meta-schema.
+
+The fake answers what the test tells it to. It does not prove that the SQL runs on IMBH or that IMBH returns rows in that shape.
+
+Five tests measure wall time, because the contract says the command ends within `--timeout`. They are the only tests that depend on the speed of the machine. Prefer a request count or the stdout object to a clock in a new test.
+
+### Mutation tests
+
+[cargo-mutants](https://mutants.rs/) changes the code one small edit at a time, such as `<=` to `<` or a function body to `Ok(Default::default())`, and runs every unit, property, and contract test against each change. A change that no test notices is a missed mutant. It marks code whose behavior no test pins down.
+
+`scripts/mutants.sh` checks the cargo-mutants version, fixes `PROPTEST_RNG_SEED` so that two runs test the same cases, and runs `cargo mutants`. It exits with 0 when every viable mutant is caught, 2 when a mutant is missed, and 3 when a test timed out. Extra arguments go to `cargo mutants`, such as `--file src/verdict.rs` or `--in-diff git.diff`. The results are in `mutants.out/`.
+
+The rule is zero missed mutants. A missed mutant is fixed by a test that fails on it. Only an equivalent mutant, which behaves like the original code, is excluded, in `.cargo/mutants.toml` and in [the list below](#excluded-mutants).
+
+Mutation tests prove that the tests notice a change in behavior. They do not prove that the behavior is right.
+
+CI runs every mutant on every pull request and on `main`. A run takes about seven minutes on one machine, mostly in the contract tests that wait for a timeout. `--in-diff` would test only the mutants in changed lines, and would miss a mutant that survives because a test was changed or removed.
+
+### Real `imbhd`
+
+`scripts/verify all` starts `imbhd` 0.9.0 in Docker, sends spans over OTLP/HTTP, and runs the built CLI. It proves the SQL and the row parser against the server. [The design](design.md#what-scriptsverify-all-confirms-against-a-real-imbhd) lists the facts it confirmed.
+
+### Reproduction on kind
+
+`scripts/verify-kind all` deploys the sample app and `imbhd` on a kind cluster and runs the CLI during real rollouts. It proves that the spans of a real Deployment carry the revision and that the tallies match what a client sent. [The design](design.md#reproduction-test) describes the journeys.
+
+## Where a new test goes
+
+| The change | The first test |
+| --- | --- |
+| A verdict rule | A unit test in `src/verdict.rs`, and a property if the rule holds for a range of counts. |
+| A rule of a domain type | A property in `src/domain.rs`. |
+| A field or a status in the output | A property in `src/report.rs`, a contract test in `tests/compare.rs`, and `schema/compare.v1.json`. |
+| An argument | A contract test in `tests/compare.rs` that runs the binary with it. |
+| Polling, the timeout, or the HTTP call | A contract test in `tests/compare.rs` with a fake `imbhd`. |
+| The SQL or row parsing | A property in `src/imbh.rs`, and a journey in `scripts/verify`. |
+| Rollouts, the sample app, or `deploy/kind/` | A journey in `scripts/verify-kind`. |
+
+## Start with a failing test
+
+1. Write the test for the behavior you want.
+2. Run it and watch it fail for the reason you expect. Put the failure in the commit message.
+3. Change the code until the test passes. Do not weaken the test to make it pass.
+4. Run `scripts/check.sh` and `scripts/mutants.sh`. A missed mutant in the code you changed needs another test.
+
+## Excluded mutants
+
+`.cargo/mutants.toml` excludes one mutant.
+
+| Mutant | Why it is equivalent |
+| --- | --- |
+| `src/imbh.rs`: replace `<` with `<=` in `poll` | The loop condition `Instant::now() + interval < deadline` and its `<=` form differ only when the sum equals the deadline to the nanosecond, which no test can arrange. The `<=` form then sleeps once more, finds no time left, and ends with the same observation. |
+
+## Limits
+
+These are known gaps. The tests do not cover them, and the code does not handle them.
+
+- `judge` compares one `f64` division with the allowance. With tens of millions of spans per revision, an exact `delta_pp` slightly above the allowance can round to it and pass. A baseline of 29273374 spans with 41739 failures, a candidate of 29070819 spans with 28821561 failures, and `--max-delta-pp 99` pass, although the exact increase is 7e-15 points above 99. For up to 100000 spans per revision and an allowance in hundredths of a point, the property test shows that the comparison is exact.
+- The products of the counts in `judge` use `i128`. Counts near 2^60 overflow them. No run holds that many spans.
+- The tests do not cover a production collector that samples traces. [The design](design.md#production-sampling) explains why the counts are then wrong.

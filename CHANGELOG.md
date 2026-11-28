@@ -11,6 +11,8 @@ This file lists the notable changes in each release. The format follows [Keep a 
 - `scripts/verify all` checks `compare` against a real `imbhd` 0.9.0.
 - `examples/checkout` is a sample app that records the spans `compare` reads with the OpenTelemetry Rust SDK, and `deploy/kind/demo.yaml` deploys it with `imbhd`.
 - `scripts/verify-kind all` runs the reproduction test on kind with Kubernetes 1.37.0 or 1.35.8: pass, regression, inconclusive, and a paused rollout with a resent span.
+- Property tests for the domain types, the verdict, the report, and the SQL and row parsing, and a check of every `compare` output against `schema/compare.v1.json`.
+- `scripts/mutants.sh` runs mutation tests with cargo-mutants 27.1.0 and fails on a missed mutant. `docs/testing.md` describes every test layer.
 
 ### Fixed
 

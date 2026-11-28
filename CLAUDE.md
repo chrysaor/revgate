@@ -44,9 +44,13 @@ A Rust CLI for agents. It compares the HTTP 5xx rate of two revisions of a Kuber
 
 ## Verification
 
+`docs/testing.md` explains each test layer, what it proves, and where a new test goes.
+
+- A change starts with a failing test. Run it, see it fail for the expected reason, then change the code. Do not weaken a test to make it pass.
 - Run `scripts/check.sh` before you claim that a change works.
+- Run `scripts/mutants.sh` before you claim that the tests cover a change. The rule is zero missed mutants. Kill a missed mutant with a test. Exclude only an equivalent mutant, in `.cargo/mutants.toml`, with its reason in `docs/testing.md`.
 - Use the `verify-revgate` skill (`.claude/skills/verify-revgate/SKILL.md`) to prove behavior against a real `imbhd`. Its `features/` directory maps what a user can do.
-- A change to a verdict rule starts as a unit test in `src/verdict.rs`.
+- A change to a verdict rule starts as a unit test or a property in `src/verdict.rs`.
 - A change to the CLI contract starts as a test in `tests/` that runs the built binary against the fake `imbhd`.
 - The fake `imbhd` proves the contract of the CLI. `scripts/verify all` proves that the SQL runs on IMBH. It needs Docker. Say which of the two you checked.
 
@@ -54,6 +58,7 @@ A Rust CLI for agents. It compares the HTTP 5xx rate of two revisions of a Kuber
 
 ```sh
 scripts/check.sh
+scripts/mutants.sh
 scripts/verify all
 cargo run -- schema compare
 cargo run -- compare --help
