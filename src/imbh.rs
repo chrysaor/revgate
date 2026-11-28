@@ -308,3 +308,250 @@ mod tests {
         assert!(parse_spans(&body).is_err());
     }
 }
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+mod properties {
+    use std::str::FromStr;
+
+    use proptest::prelude::*;
+    use proptest::test_runner::Config;
+
+    use super::*;
+
+    fn config() -> Config {
+        Config {
+            failure_persistence: None,
+            ..Config::default()
+        }
+    }
+
+    fn split_literals(sql: &str) -> Option<(String, Vec<String>)> {
+        let mut skeleton = String::new();
+        let mut literals = Vec::new();
+        let mut chars = sql.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c != '\'' {
+                skeleton.push(c);
+                continue;
+            }
+            skeleton.push('?');
+            let mut literal = String::new();
+            loop {
+                match chars.next()? {
+                    '\'' if chars.peek() == Some(&'\'') => {
+                        chars.next();
+                        literal.push('\'');
+                    }
+                    '\'' => break,
+                    other => literal.push(other),
+                }
+            }
+            literals.push(literal);
+        }
+        Some((skeleton, literals))
+    }
+
+    fn token<T: FromStr<Err = String> + fmt::Debug>() -> impl Strategy<Value = T> {
+        "[A-Za-z0-9._-]{1,63}".prop_map(|s| s.parse().unwrap())
+    }
+
+    fn route() -> impl Strategy<Value = Route> {
+        prop_oneof![any::<String>(), "[ -~]{1,40}", "('|[a-z /]){1,20}"]
+            .prop_filter_map("not a route", |s| s.parse().ok())
+    }
+
+    fn span_query() -> impl Strategy<Value = SpanQuery> {
+        (token(), token(), token(), route(), token(), token()).prop_map(
+            |(namespace, deployment, run_id, route, baseline, candidate)| SpanQuery {
+                namespace,
+                deployment,
+                run_id,
+                route,
+                baseline,
+                candidate,
+            },
+        )
+    }
+
+    fn reference_query() -> SpanQuery {
+        SpanQuery {
+            namespace: "demo".parse().unwrap(),
+            deployment: "checkout".parse().unwrap(),
+            run_id: "smoke-42".parse().unwrap(),
+            route: "GET /checkout".parse().unwrap(),
+            baseline: "aaaaaaaaaa".parse().unwrap(),
+            candidate: "bbbbbbbbbb".parse().unwrap(),
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+    struct Span {
+        trace: u8,
+        span: u8,
+        revision: u8,
+        status: u16,
+    }
+
+    const REVISIONS: [&str; 3] = ["base", "cand", "other"];
+
+    fn spans() -> impl Strategy<Value = Vec<Span>> {
+        proptest::collection::btree_map((0u8..8, 0u8..4), (0u8..3, 100u16..600), 0..24).prop_map(
+            |spans| {
+                spans
+                    .into_iter()
+                    .map(|((trace, span), (revision, status))| Span {
+                        trace,
+                        span,
+                        revision,
+                        status,
+                    })
+                    .collect()
+            },
+        )
+    }
+
+    fn row(span: &Span, upper_case: bool, status_as_text: bool) -> Value {
+        let trace_id = format!("{:032x}", u128::from(span.trace) * 0xabc_def);
+        let span_id = format!("{:016x}", u64::from(span.span) * 0xfed);
+        let (trace_id, span_id) = if upper_case {
+            (trace_id.to_uppercase(), span_id.to_uppercase())
+        } else {
+            (trace_id, span_id)
+        };
+        let status = if status_as_text {
+            Value::from(span.status.to_string())
+        } else {
+            Value::from(span.status)
+        };
+        serde_json::json!({
+            "trace_id": trace_id,
+            "span_id": span_id,
+            "revision": REVISIONS[usize::from(span.revision)],
+            "attributes": serde_json::json!({ STATUS_CODE_ATTRIBUTE: status }).to_string(),
+        })
+    }
+
+    fn resent_rows(spans: &[Span], copies: &[(usize, bool, bool)]) -> Vec<Value> {
+        spans
+            .iter()
+            .zip(copies)
+            .flat_map(|(span, &(count, upper_case, status_as_text))| {
+                (0..count).map(move |copy| row(span, upper_case && copy % 2 == 1, status_as_text))
+            })
+            .collect()
+    }
+
+    fn observe(body: &str) -> (Vec<(TraceId, SpanId, u16)>, Observation) {
+        let spans = parse_spans(body).unwrap();
+        let mut keys: Vec<(TraceId, SpanId, u16)> = spans
+            .iter()
+            .map(|s| (s.trace_id.clone(), s.span_id.clone(), s.http_status))
+            .collect();
+        keys.sort();
+        let mut observation = Observation::from_spans(
+            &REVISIONS[0].parse().unwrap(),
+            &REVISIONS[1].parse().unwrap(),
+            &spans,
+        );
+        observation
+            .candidate_failures
+            .sort_by(|a, b| (&a.trace_id, &a.span_id).cmp(&(&b.trace_id, &b.span_id)));
+        (keys, observation)
+    }
+
+    fn json_value() -> impl Strategy<Value = Value> {
+        let leaf = prop_oneof![
+            Just(Value::Null),
+            any::<bool>().prop_map(Value::from),
+            any::<i64>().prop_map(Value::from),
+            any::<f64>().prop_map(Value::from),
+            any::<String>().prop_map(Value::from),
+            "[0-9a-fA-F]{16}|[0-9a-fA-F]{32}".prop_map(Value::from),
+        ];
+        leaf.prop_recursive(4, 32, 6, |inner| {
+            prop_oneof![
+                proptest::collection::vec(inner.clone(), 0..6).prop_map(Value::Array),
+                proptest::collection::btree_map(
+                    prop_oneof![
+                        Just("trace_id".to_owned()),
+                        Just("span_id".to_owned()),
+                        Just("revision".to_owned()),
+                        Just("attributes".to_owned()),
+                        Just(STATUS_CODE_ATTRIBUTE.to_owned()),
+                        any::<String>(),
+                    ],
+                    inner,
+                    0..6,
+                )
+                .prop_map(|map| Value::Object(map.into_iter().collect())),
+            ]
+        })
+    }
+
+    proptest! {
+        #![proptest_config(config())]
+
+        #[test]
+        fn sql_literal_is_one_literal_that_reads_back_as_the_value(value in any::<String>()) {
+            prop_assert_eq!(
+                split_literals(&sql_literal(&value)),
+                Some(("?".to_owned(), vec![value]))
+            );
+        }
+
+        #[test]
+        fn the_sql_outside_its_literals_does_not_depend_on_the_arguments(query in span_query()) {
+            let (skeleton, literals) = split_literals(&query.sql()).unwrap();
+            let (reference, _) = split_literals(&reference_query().sql()).unwrap();
+            prop_assert_eq!(skeleton, reference);
+            let revision_key = "k8s.pod.label.pod-template-hash";
+            let expected = [
+                revision_key,
+                "SERVER",
+                query.route.as_str(),
+                "k8s.namespace.name",
+                query.namespace.as_str(),
+                "k8s.deployment.name",
+                query.deployment.as_str(),
+                "revgate.run_id",
+                query.run_id.as_str(),
+                revision_key,
+                query.baseline.as_str(),
+                query.candidate.as_str(),
+            ];
+            prop_assert_eq!(literals, expected.map(str::to_owned).to_vec());
+        }
+
+        #[test]
+        fn parse_spans_never_panics_on_any_text(bytes in proptest::collection::vec(any::<u8>(), 0..300)) {
+            let _ = parse_spans(&String::from_utf8_lossy(&bytes));
+        }
+
+        #[test]
+        fn parse_spans_never_panics_on_any_json(value in json_value()) {
+            let _ = parse_spans(&value.to_string());
+            let _ = parse_spans(&Value::Array(vec![value]).to_string());
+        }
+
+        #[test]
+        fn resent_and_reordered_rows_give_the_same_spans_and_tallies(
+            (spans, resent) in spans().prop_flat_map(|spans| {
+                let copies = proptest::collection::vec((1usize..4, any::<bool>(), any::<bool>()), spans.len());
+                (Just(spans.clone()), copies.prop_map(move |copies| resent_rows(&spans, &copies)).prop_shuffle())
+            }),
+        ) {
+            let once: Vec<Value> = spans.iter().map(|s| row(s, false, false)).collect();
+            let (keys, observation) = observe(&Value::Array(once).to_string());
+            let (resent_keys, resent_observation) = observe(&Value::Array(resent).to_string());
+            prop_assert_eq!(keys.len(), spans.len());
+            prop_assert_eq!(resent_keys, keys);
+            prop_assert_eq!(resent_observation, observation);
+        }
+    }
+}
