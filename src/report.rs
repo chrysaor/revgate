@@ -1,10 +1,11 @@
-//! Turns a verdict, a list of revisions, or a query failure into the stdout JSON object and
-//! the exit code.
+//! Turns a verdict, a list of revisions, a diagnosis, or a query failure into the stdout JSON
+//! object and the exit code.
 
 use std::num::NonZeroU64;
 
 use serde::Serialize;
 
+use crate::diagnosis::{Check, Diagnosis};
 use crate::domain::{MaxDeltaPp, RevisionSummary, RevisionTally};
 use crate::verdict::{Evidence, InconclusiveReason, Verdict};
 
@@ -13,6 +14,7 @@ pub const SCHEMA_VERSION: u32 = 1;
 pub const EXIT_INTERNAL: u8 = 5;
 pub const COMPARE_SCHEMA: &str = include_str!("../schema/compare.v1.json");
 pub const REVISIONS_SCHEMA: &str = include_str!("../schema/revisions.v1.json");
+pub const DOCTOR_SCHEMA: &str = include_str!("../schema/doctor.v1.json");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -22,6 +24,7 @@ pub enum Status {
     Regression,
     Inconclusive,
     QueryFailed,
+    ChecksFailed,
 }
 
 impl Status {
@@ -34,6 +37,8 @@ impl Status {
     ];
     /// The statuses that `revisions` reports.
     pub const REVISIONS: [Status; 2] = [Status::Ok, Status::QueryFailed];
+    /// The statuses that `doctor` reports.
+    pub const DOCTOR: [Status; 3] = [Status::Ok, Status::ChecksFailed, Status::QueryFailed];
 
     pub fn exit_code(self) -> u8 {
         match self {
@@ -42,6 +47,7 @@ impl Status {
             Status::Regression => 1,
             Status::Inconclusive => 3,
             Status::QueryFailed => 4,
+            Status::ChecksFailed => 1,
         }
     }
 }
@@ -108,6 +114,7 @@ pub struct FailureOutput {
 pub enum Output {
     Compare(CompareOutput),
     Revisions(RevisionsOutput),
+    Doctor(DoctorOutput),
     Failure(FailureOutput),
 }
 
@@ -187,6 +194,93 @@ pub fn revisions(summaries: &[RevisionSummary]) -> Report {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum CheckOutcome {
+    Ok,
+    Failed,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+enum CheckOutput {
+    SpansFound {
+        name: &'static str,
+        result: CheckOutcome,
+        spans: u64,
+    },
+    Span {
+        name: &'static str,
+        result: CheckOutcome,
+        failing: u64,
+        trace_ids: Vec<String>,
+    },
+}
+
+#[derive(Debug, Serialize)]
+pub struct DoctorOutput {
+    schema_version: u32,
+    status: Status,
+    truncated: bool,
+    checks: Vec<CheckOutput>,
+}
+
+fn check_name(check: Check) -> &'static str {
+    match check {
+        Check::RevisionHash => "revision_hash",
+        Check::RunId => "run_id",
+        Check::StatusCode => "status_code",
+        Check::SpanName => "span_name",
+    }
+}
+
+fn outcome(ok: bool) -> CheckOutcome {
+    if ok {
+        CheckOutcome::Ok
+    } else {
+        CheckOutcome::Failed
+    }
+}
+
+/// The names of the checks that failed, in the order of the report.
+pub fn failed_checks(diagnosis: &Diagnosis) -> Vec<&'static str> {
+    let found = (diagnosis.spans == 0).then_some("spans_found");
+    let failed = diagnosis
+        .checks
+        .iter()
+        .filter(|c| !c.is_ok())
+        .map(|c| check_name(c.check));
+    found.into_iter().chain(failed).collect()
+}
+
+pub fn doctor(diagnosis: &Diagnosis) -> Report {
+    let status = if diagnosis.is_ok() {
+        Status::Ok
+    } else {
+        Status::ChecksFailed
+    };
+    let found = CheckOutput::SpansFound {
+        name: "spans_found",
+        result: outcome(diagnosis.spans > 0),
+        spans: diagnosis.spans,
+    };
+    let checks = diagnosis.checks.iter().map(|c| CheckOutput::Span {
+        name: check_name(c.check),
+        result: outcome(c.is_ok()),
+        failing: c.failing,
+        trace_ids: c.examples.iter().map(|t| t.as_str().to_owned()).collect(),
+    });
+    Report {
+        status,
+        output: Output::Doctor(DoctorOutput {
+            schema_version: SCHEMA_VERSION,
+            status,
+            truncated: diagnosis.truncated,
+            checks: std::iter::once(found).chain(checks).collect(),
+        }),
+    }
+}
+
 pub fn query_failed(error: &str) -> Report {
     let status = Status::QueryFailed;
     Report {
@@ -212,13 +306,15 @@ mod properties {
     use serde_json::Value;
 
     use super::*;
+    use crate::diagnosis::CheckResult;
     use crate::domain::{HttpStatus, ServerSpan, StartTime, allowances};
     use crate::verdict::evidence;
 
-    const STATUS_TABLE: [(&str, u8); 5] = [
+    const STATUS_TABLE: [(&str, u8); 6] = [
         ("ok", 0),
         ("pass", 0),
         ("regression", 1),
+        ("checks_failed", 1),
         ("inconclusive", 3),
         ("query_failed", 4),
     ];
@@ -236,6 +332,61 @@ mod properties {
 
     fn revisions_validator() -> jsonschema::Validator {
         jsonschema::validator_for(&serde_json::from_str(REVISIONS_SCHEMA).unwrap()).unwrap()
+    }
+
+    fn doctor_validator() -> jsonschema::Validator {
+        jsonschema::validator_for(&serde_json::from_str(DOCTOR_SCHEMA).unwrap()).unwrap()
+    }
+
+    const CHECK_NAMES: [(Check, &str); 4] = [
+        (Check::RevisionHash, "revision_hash"),
+        (Check::RunId, "run_id"),
+        (Check::StatusCode, "status_code"),
+        (Check::SpanName, "span_name"),
+    ];
+
+    fn diagnosis() -> impl Strategy<Value = Diagnosis> {
+        let result = (
+            any::<bool>(),
+            1u64..,
+            proptest::collection::btree_set("[0-9a-fA-F]{32}", 1..=3),
+        );
+        (
+            any::<bool>(),
+            0u64..3,
+            any::<bool>(),
+            any::<bool>(),
+            proptest::collection::vec(result, 4),
+        )
+            .prop_map(|(with_run_id, spans, large, truncated, results)| {
+                let spans = if large {
+                    spans.saturating_add(u64::MAX - 2)
+                } else {
+                    spans
+                };
+                let checks = if spans == 0 {
+                    Vec::new()
+                } else {
+                    Check::all(with_run_id)
+                        .into_iter()
+                        .zip(results)
+                        .map(|(check, (passed, failing, traces))| CheckResult {
+                            check,
+                            failing: if passed { 0 } else { failing },
+                            examples: if passed {
+                                Vec::new()
+                            } else {
+                                traces.into_iter().map(|t| t.parse().unwrap()).collect()
+                            },
+                        })
+                        .collect()
+                };
+                Diagnosis {
+                    spans,
+                    truncated: truncated && spans > 0,
+                    checks,
+                }
+            })
     }
 
     fn summaries() -> impl Strategy<Value = Vec<RevisionSummary>> {
@@ -388,18 +539,61 @@ mod properties {
         }
 
         #[test]
+        fn every_doctor_report_matches_its_schema_and_keeps_each_check_in_order(
+            diagnosis in diagnosis(),
+        ) {
+            let report = doctor(&diagnosis);
+            let output = serde_json::to_value(&report.output).unwrap();
+            let errors: Vec<String> = doctor_validator().iter_errors(&output).map(|e| e.to_string()).collect();
+            prop_assert!(errors.is_empty(), "{output}: {errors:?}");
+            let want_status = if diagnosis.is_ok() { "ok" } else { "checks_failed" };
+            prop_assert_eq!(&output["status"], want_status);
+            prop_assert_eq!(serde_json::to_value(report.status).unwrap(), Value::from(want_status));
+            prop_assert_eq!(Some(report.status.exit_code()), table_exit_code(want_status));
+            let outcome = |ok: bool| if ok { "ok" } else { "failed" };
+            let mut checks = vec![serde_json::json!({
+                "name": "spans_found",
+                "result": outcome(diagnosis.spans > 0),
+                "spans": diagnosis.spans,
+            })];
+            checks.extend(diagnosis.checks.iter().map(|c| {
+                let name = CHECK_NAMES.iter().find(|(check, _)| *check == c.check).unwrap().1;
+                serde_json::json!({
+                    "name": name,
+                    "result": outcome(c.is_ok()),
+                    "failing": c.failing,
+                    "trace_ids": c.examples.iter().map(|t| t.as_str()).collect::<Vec<_>>(),
+                })
+            }));
+            prop_assert_eq!(
+                output,
+                serde_json::json!({
+                    "schema_version": 1,
+                    "status": want_status,
+                    "truncated": diagnosis.truncated,
+                    "checks": checks,
+                })
+            );
+        }
+
+        #[test]
         fn every_query_failure_report_matches_the_schema_and_keeps_the_error(error in any::<String>()) {
             let report = query_failed(&error);
             check(&report, "query_failed")?;
             let output = serde_json::to_value(&report.output).unwrap();
             prop_assert!(revisions_validator().is_valid(&output), "{}", output);
+            prop_assert!(doctor_validator().is_valid(&output), "{}", output);
             prop_assert_eq!(&serde_json::to_value(&report.output).unwrap()["error"], &Value::from(error));
         }
     }
 
     #[test]
     fn every_status_has_one_row_in_the_exit_code_table() {
-        for status in Status::COMPARE.into_iter().chain(Status::REVISIONS) {
+        for status in Status::COMPARE
+            .into_iter()
+            .chain(Status::REVISIONS)
+            .chain(Status::DOCTOR)
+        {
             let name = serde_json::to_value(status).unwrap();
             assert_eq!(
                 table_exit_code(name.as_str().unwrap()),

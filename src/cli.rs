@@ -7,7 +7,7 @@ use clap::error::ErrorKind;
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 
 use crate::domain::{DeploymentName, MaxDeltaPp, Namespace, Revision, Route, RunId};
-use crate::imbh::{CaCertificates, RevisionQuery, SpanQuery};
+use crate::imbh::{CaCertificates, DoctorQuery, RevisionQuery, SpanQuery};
 
 #[derive(Debug, Parser)]
 #[command(name = "revgate", version, about)]
@@ -22,6 +22,8 @@ pub enum Command {
     Compare(Box<CompareArgs>),
     /// List the revisions of a Deployment that served SERVER spans, oldest first.
     Revisions(RevisionsArgs),
+    /// Check that the SERVER spans of a Deployment record what compare needs.
+    Doctor(DoctorArgs),
     /// Print the JSON Schema of a command's output.
     Schema {
         #[arg(value_enum)]
@@ -33,6 +35,7 @@ pub enum Command {
 pub enum SchemaName {
     Compare,
     Revisions,
+    Doctor,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -185,6 +188,44 @@ pub struct RevisionsArgs {
 impl RevisionsArgs {
     pub fn revision_query(&self) -> RevisionQuery {
         RevisionQuery {
+            namespace: self.namespace.clone(),
+            deployment: self.deployment.clone(),
+            run_id: self.run_id.clone(),
+            route: self.route.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+pub struct DoctorArgs {
+    /// Base URL of imbhd, starting with `http://` or `https://`.
+    #[arg(long, env = "REVGATE_IMBH_URL", default_value = DEFAULT_IMBH_URL, value_parser = parse_imbh_url)]
+    pub imbh_url: String,
+    /// PEM file of the CA certificates that an `https://` imbhd must chain to, at most 1 MiB.
+    /// They replace the Mozilla root certificates built into revgate.
+    #[arg(long, env = "REVGATE_IMBH_CA_FILE", value_name = "PATH", value_parser = CaCertificates::read)]
+    pub imbh_ca_file: Option<CaCertificates>,
+    /// Kubernetes namespace of the Deployment.
+    #[arg(long)]
+    pub namespace: Namespace,
+    /// Name of the Deployment.
+    #[arg(long)]
+    pub deployment: DeploymentName,
+    /// Test run ID that compare will take. Adds the run ID check and leaves out the spans of
+    /// other runs.
+    #[arg(long)]
+    pub run_id: Option<RunId>,
+    /// Check only the SERVER spans with this name, `{method} {http.route}`.
+    #[arg(long)]
+    pub route: Option<Route>,
+    /// Time limit for the whole command, such as `30s` or `2m`, at most `24h`.
+    #[arg(long, default_value = "30s", value_parser = parse_timeout)]
+    pub timeout: Duration,
+}
+
+impl DoctorArgs {
+    pub fn doctor_query(&self) -> DoctorQuery {
+        DoctorQuery {
             namespace: self.namespace.clone(),
             deployment: self.deployment.clone(),
             run_id: self.run_id.clone(),

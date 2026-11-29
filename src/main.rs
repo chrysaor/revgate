@@ -1,10 +1,13 @@
 use std::io::{self, Write};
 use std::process::ExitCode;
 
-use revgate::cli::{Cli, Command, CompareArgs, RevisionsArgs, SchemaName};
+use revgate::cli::{Cli, Command, CompareArgs, DoctorArgs, RevisionsArgs, SchemaName};
+use revgate::diagnosis::{Check, Diagnosis};
 use revgate::domain::RevisionSummary;
 use revgate::imbh::{self, Client};
-use revgate::report::{self, COMPARE_SCHEMA, EXIT_INTERNAL, REVISIONS_SCHEMA, Report};
+use revgate::report::{
+    self, COMPARE_SCHEMA, DOCTOR_SCHEMA, EXIT_INTERNAL, REVISIONS_SCHEMA, Report,
+};
 use revgate::verdict::{evidence, judge};
 
 fn compare(args: &CompareArgs) -> Report {
@@ -59,6 +62,31 @@ fn revisions(args: &RevisionsArgs) -> Report {
     }
 }
 
+fn doctor(args: &DoctorArgs) -> Report {
+    let client = Client::new(&args.imbh_url, args.imbh_ca_file.as_ref());
+    match imbh::observe_once(&client, &args.doctor_query(), args.timeout) {
+        Ok(observed) => {
+            let diagnosis = Diagnosis::of(&observed, &Check::all(args.run_id.is_some()));
+            let report = report::doctor(&diagnosis);
+            let failed = report::failed_checks(&diagnosis);
+            if failed.is_empty() {
+                eprintln!("revgate: {} spans, every check passed", diagnosis.spans);
+            } else {
+                eprintln!(
+                    "revgate: {} spans, failed checks: {}",
+                    diagnosis.spans,
+                    failed.join(", ")
+                );
+            }
+            report
+        }
+        Err(error) => {
+            eprintln!("revgate: {error}");
+            report::query_failed(&error.to_string())
+        }
+    }
+}
+
 fn write_stdout(text: &str) -> io::Result<()> {
     let mut stdout = io::stdout().lock();
     writeln!(stdout, "{text}")?;
@@ -71,11 +99,13 @@ fn main() -> ExitCode {
             let schema = match command {
                 SchemaName::Compare => COMPARE_SCHEMA,
                 SchemaName::Revisions => REVISIONS_SCHEMA,
+                SchemaName::Doctor => DOCTOR_SCHEMA,
             };
             (Ok(schema.trim_end().to_owned()), 0)
         }
         Command::Compare(args) => encode(compare(&args)),
         Command::Revisions(args) => encode(revisions(&args)),
+        Command::Doctor(args) => encode(doctor(&args)),
     };
     let (text, code) = match report {
         (Ok(text), code) => (text, code),
