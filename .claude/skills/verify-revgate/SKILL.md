@@ -68,7 +68,7 @@ Send spans for one test run. Each item is `<revision>:<span count>:<5xx count>`:
 scripts/verify send smoke-1 aaaaaaaaaa:100:0 bbbbbbbbbb:100:10
 ```
 
-`send` writes SERVER spans named `GET /checkout` for namespace `demo` and Deployment `checkout`. It also sends a CLIENT span, a span on another route, and a span of another run, all with status 500, and it sends the first 20 spans a second time. A correct `compare` ignores all of them. Span IDs depend only on the run ID, the revision, and the index, so sending the same run again adds no new spans to the count.
+`send` writes SERVER spans named `GET /checkout` for namespace `demo` and Deployment `checkout`. It also sends a CLIENT span, a span on another route, and a span of another run, all with status 500, and it sends the first 20 spans a second time. A correct `compare` ignores all of them. An item that ends in `:conflict`, such as `bbbbbbbbbb:100:0:conflict`, resends the first span of that revision with the other of the statuses 200 and 500, so `imbhd` holds two rows of one span that differ. Span IDs depend only on the run ID, the revision, and the index, so sending the same run again adds no new spans to the count.
 
 Run `compare` the way a user does. The helper adds `--imbh-url`:
 
@@ -87,7 +87,7 @@ Run every scripted journey:
 scripts/verify journeys
 ```
 
-It prints `PASS` or `FAIL` per journey and ends with `journeys: 10, failed: 0, image: ...`. The journeys are the features in `features/`. `scripts/verify all` runs `launch`, `journeys`, and `cleanup` in one step, and CI runs it on every pull request.
+It prints `PASS` or `FAIL` per journey and ends with `journeys: 11, failed: 0, image: ...`. The journeys are the features in `features/`. `scripts/verify all` runs `launch`, `journeys`, and `cleanup` in one step, and CI runs it on every pull request.
 
 ### On kind
 

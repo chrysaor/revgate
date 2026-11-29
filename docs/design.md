@@ -112,6 +112,7 @@ The response of `imbhd` is untrusted input. The CLI parses every row into a type
 - The trace ID is 32 hexadecimal digits and the span ID is 16, in either case.
 - The revision follows the same rule as `--baseline` and `--candidate`.
 - The HTTP status is a whole number from 100 to 599. A status of 0 or 700 is not a request that succeeded, so it fails the query.
+- Rows with the same `(trace_id, span_id)` are one span. When they agree on the revision and the status, the span counts once. When they differ, the query fails and the error names the trace ID and the span ID. A resent span is identical to the first, so a difference means a broken or hostile sender, and the CLI does not guess which row is right. The query has no `ORDER BY`, so a rule that kept the first row would make the tallies depend on the order in which `imbhd` returns the rows.
 
 ### Difference from design 0.1
 
@@ -129,6 +130,7 @@ The script starts `ghcr.io/moriyoshi/imbh:0.9.0`, sends spans over OTLP/HTTP, an
 - `hex(trace_id)` returns 32 lowercase hexadecimal digits with no prefix.
 - `attributes` is a flat JSON object, and an integer attribute stays a JSON number.
 - `imbhd` stores a resent span again. The CLI counts it once.
+- `imbhd` also stores a span that is sent again with another status as a second row. The CLI reports `query_failed` for it.
 - A query error answers with status 400 and `{"error": "..."}`.
 - A doubled single quote is the only escape in a string literal. A backslash is a plain character, so `'GET /o\'` is one literal.
 

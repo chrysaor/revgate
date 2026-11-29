@@ -11,6 +11,7 @@ This file lists the notable changes in each release. The format follows [Keep a 
 ### Fixed
 
 - A row from `imbhd` with an HTTP status outside 100 to 599 is a query failure with exit code 4. It used to count as a request that did not fail.
+- Rows from `imbhd` that share a trace ID and a span ID and differ in revision or status are a query failure with exit code 4, and the error names both IDs. The CLI used to keep the first of them, so the tallies depended on the order of the rows.
 - The verdict compares the counts with the allowance in exact integer arithmetic. It used to compare an `f64` division, so with tens of millions of spans an increase slightly above `--max-delta-pp` could pass, and counts near 2^60 overflowed.
 
 ## 0.1.0 - 2026-11-29

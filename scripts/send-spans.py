@@ -53,11 +53,11 @@ def main():
     url, run_id = sys.argv[1], sys.argv[2]
     plan = {}
     for item in sys.argv[3:]:
-        revision, count, failures = item.split(":")
-        plan[revision] = (int(count), int(failures))
+        revision, count, failures, *mode = item.split(":")
+        plan[revision] = (int(count), int(failures), mode[0] if mode else "number")
     now = time.time_ns()
     SERVER, CLIENT = 2, 3
-    for revision, (count, failures) in plan.items():
+    for revision, (count, failures, mode) in plan.items():
         resource = {
             "service.name": "checkout",
             "service.version": "1.4.2",
@@ -65,12 +65,16 @@ def main():
             "k8s.deployment.name": "checkout",
             "k8s.pod.label.pod-template-hash": revision,
         }
-        spans, failed = [], []
+        spans, failed, resent = [], [], []
         for i in range(count):
             status = 500 if i < failures else 200
-            body, trace_id = span(f"{run_id}/{revision}/{i}", "GET /checkout", SERVER,
-                                  {"revgate.run_id": run_id, "http.response.status_code": status, "http.request.method": "GET"}, now + i)
+            attrs = {"revgate.run_id": run_id, "http.response.status_code": status, "http.request.method": "GET"}
+            body, trace_id = span(f"{run_id}/{revision}/{i}", "GET /checkout", SERVER, attrs, now + i)
             spans.append(body)
+            if i < 20:
+                if mode == "conflict" and i == 0:
+                    attrs = dict(attrs, **{"http.response.status_code": 700 - status})
+                resent.append(span(f"{run_id}/{revision}/{i}", "GET /checkout", SERVER, attrs, now + i)[0])
             if status == 500:
                 failed.append(trace_id)
         noise = [
@@ -78,7 +82,7 @@ def main():
             span(f"{run_id}/{revision}/other-route", "GET /health", SERVER, {"revgate.run_id": run_id, "http.response.status_code": 500}, now)[0],
             span(f"{run_id}/{revision}/other-run", "GET /checkout", SERVER, {"revgate.run_id": run_id + "-other", "http.response.status_code": 500}, now)[0],
         ]
-        print(revision, "sent", post(url, request(resource, spans + noise)), "resend", post(url, request(resource, spans[:20])), "failed", sorted(failed)[:3])
+        print(revision, "sent", post(url, request(resource, spans + noise)), "resend", post(url, request(resource, resent)), "failed", sorted(failed)[:3])
 
 if __name__ == "__main__":
     main()

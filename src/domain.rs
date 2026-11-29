@@ -107,6 +107,12 @@ impl FromStr for TraceId {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SpanId(String);
 
+impl SpanId {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 impl FromStr for SpanId {
     type Err = String;
 
