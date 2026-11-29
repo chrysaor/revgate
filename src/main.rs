@@ -135,7 +135,7 @@ fn doctor(args: &DoctorArgs) -> Report {
     match store::observe_once(client.as_ref(), &args.doctor_query(), args.timeout) {
         Ok(observed) => {
             let diagnosis = Diagnosis::of(&observed, &Check::all(args.run_id.is_some()));
-            let report = report::doctor(&diagnosis);
+            let report = report::doctor(&diagnosis, &args.store.attributes());
             let failed = report::failed_checks(&diagnosis);
             if failed.is_empty() {
                 eprintln!("revgate: {} spans, every check passed", diagnosis.spans);

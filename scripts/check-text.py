@@ -120,6 +120,8 @@ def check_doctor(c, report, text):
         traces = [line.split()[-1] for line in below if not line.strip().startswith("fix ")]
         c.expect(traces == check.get("trace_ids", []), f"{check['name']} names the trace IDs of the JSON")
         c.expect(any(line.strip().startswith("fix ") for line in below) == (check["result"] == "failed"), f"{check['name']} says what to fix only when it failed")
+        if check["result"] == "failed" and "attribute" in check:
+            c.expect(any(line.strip().startswith("fix ") and f" {check['attribute']} " in line for line in below), f"{check['name']} names {check['attribute']} in what to fix")
 
 
 def check_trace(c, report, text):
