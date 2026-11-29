@@ -2,6 +2,7 @@
 //! OpenTelemetry SERVER spans stored in IMBH.
 
 pub mod cli;
+pub mod diagnosis;
 pub mod domain;
 pub mod imbh;
 pub mod report;
