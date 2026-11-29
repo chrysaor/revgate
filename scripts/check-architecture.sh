@@ -3,7 +3,7 @@ set -eu
 
 cd "$(dirname -- "$0")/.."
 
-core="src/domain.rs src/verdict.rs src/report.rs"
+core="src/domain.rs src/verdict.rs src/report.rs src/diagnosis.rs"
 fail=0
 
 report() {
@@ -24,6 +24,8 @@ report "src/domain.rs depends on another module of this crate:" \
 	"$(grep -nE 'crate::' src/domain.rs || true)"
 report "src/verdict.rs depends on a module other than domain:" \
 	"$(grep -nE 'crate::' src/verdict.rs | grep -vE 'crate::domain' || true)"
+report "src/diagnosis.rs depends on a module other than domain:" \
+	"$(grep -nE 'crate::' src/diagnosis.rs | grep -vE 'crate::domain' || true)"
 
 [ "$fail" -eq 0 ] && echo "architecture: PASS"
 exit "$fail"
