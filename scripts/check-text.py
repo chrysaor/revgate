@@ -6,6 +6,10 @@ WORDS = {
     "cluster_failed": "CLUSTER FAILED", "incomplete": "INCOMPLETE",
 }
 COLORS = ("\x1b[1;32m", "\x1b[1;31m", "\x1b[1;33m", "\x1b[0m")
+WARNINGS = {
+    "allowance_below_resolution": "the allowance is below the resolution: one failed request decides the verdict",
+    "allowance_within_chance": "the allowance is inside the interval: chance alone can decide the verdict at these counts",
+}
 HIDDEN = set("؜‎‏  ") | {chr(c) for c in range(0x202A, 0x202F)} | {chr(c) for c in range(0x2066, 0x206A)}
 
 
@@ -108,6 +112,18 @@ def check_compare(c, report, text):
     allowed = field(text, "allowed") or ""
     c.expect(float(allowed.removesuffix(" pp") or "nan") == float(report["max_delta_pp"]), f"the allowance {allowed} is max_delta_pp")
     c.expect(field(text, "expected") == f"{report['expected_per_revision']} spans per revision", "the expected count is expected_per_revision")
+    resolution, interval = field(text, "resolution"), field(text, "interval")
+    if "resolution_pp" in report:
+        step = re.fullmatch(r"(\S+) pp per failed request", resolution or "")
+        c.expect(step is not None and abs(float(step[1]) - report["resolution_pp"]) <= 0.05 * report["resolution_pp"],
+                 f"the resolution {resolution} is resolution_pp {report['resolution_pp']}")
+        ends = re.fullmatch(r"(\S+) to (\S+) pp \(95%\)", interval or "")
+        c.expect(ends is not None and all(abs(float(ends[i + 1]) - report["interval_pp"][side]) <= 0.005 for i, side in enumerate(("low", "high"))),
+                 f"the interval {interval} is interval_pp {report['interval_pp']}")
+    else:
+        c.expect(resolution is None and interval is None, "an inconclusive verdict shows no resolution and no interval")
+    shown = [line[len("  warning  "):] for line in text.splitlines() if line.startswith("  warning  ")]
+    c.expect(shown == [WARNINGS[w] for w in report.get("warnings", [])], f"each warning of the JSON is a line that starts with the word warning, in order: {shown}")
     evidence = [line.split() for line in text.splitlines() if re.fullmatch(r"    [0-9a-f]{32}  HTTP \d{3}", line)]
     c.expect(evidence == [[e["trace_id"], "HTTP", str(e["http_status"])] for e in report["evidence"]], "the evidence is the evidence of the JSON, in order")
 
@@ -282,6 +298,8 @@ def terminal(args):
     for code_ in COLORS:
         plain = plain.replace(code_, "")
     c.expect(plain == piped, "without its color codes the terminal text is the text of --output text")
+    if "\n  warning  " in piped:
+        c.expect("\n  \x1b[1;33mwarning\x1b[0m  " in shown, "on a terminal the word warning is colored and still a word")
     c.expect("\x1b" not in plain, "color codes are the only escape sequences")
     for name, extra in (("no-color", {"NO_COLOR": "1"}), ("dumb", {"TERM": "dumb"})):
         out, code = on_terminal(command, {**base, **extra})

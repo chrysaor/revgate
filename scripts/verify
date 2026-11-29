@@ -490,6 +490,7 @@ journeys() {
 	count=0
 
 	send journey-pass aaaaaaaaaa:100:0 bbbbbbbbbb:100:0 >/dev/null
+	send --deployment many journey-many aaaaaaaaaa:10000:0 bbbbbbbbbb:10000:0 >/dev/null
 	send journey-tolerated aaaaaaaaaa:100:0 bbbbbbbbbb:100:3 >/dev/null
 	send journey-regression aaaaaaaaaa:100:0 bbbbbbbbbb:100:10 >/dev/null
 	send journey-short aaaaaaaaaa:100:0 bbbbbbbbbb:80:0 >/dev/null
@@ -515,6 +516,8 @@ journeys() {
 	fi
 
 	compare_deployment=checkout
+	compare_expected=100
+	compare_allowance=5
 
 	twin() {
 		count=$((count + 1))
@@ -545,7 +548,7 @@ journeys() {
 		mkdir -p "$dir"
 		run_compare "$dir" --namespace demo --deployment "$compare_deployment" \
 			--baseline aaaaaaaaaa --candidate bbbbbbbbbb \
-			--expected-per-revision 100 --max-delta-pp 5 --timeout 3s "$@"
+			--expected-per-revision "$compare_expected" --max-delta-pp "$compare_allowance" --timeout 3s "$@"
 		code="$(cat "$dir/exit-code.txt")"
 		if [ "$code" -eq "$want_code" ] && grep --quiet --fixed-strings -- "$want_text" "$dir/stdout.json"; then
 			echo "PASS  $id" | tee -a "$summary"
@@ -561,6 +564,18 @@ journeys() {
 	journey compare-pass 0 '"status":"pass"' --run-id journey-pass --route 'GET /checkout'
 	journey compare-tolerated-failures 0 '"http_5xx":3},"delta_pp":3.0' --run-id journey-tolerated --route 'GET /checkout'
 	journey compare-regression 1 '"candidate":{"revision":"bbbbbbbbbb","observed":100,"http_5xx":10},"delta_pp":10.0' \
+		--run-id journey-regression --route 'GET /checkout'
+	compare_allowance=0.5
+	journey compare-hundred-requests-warn 0 '"warnings":["allowance_below_resolution","allowance_within_chance"]' \
+		--run-id journey-pass --route 'GET /checkout'
+	compare_deployment=many
+	compare_expected=10000
+	journey compare-ten-thousand-requests-resolve 0 '"resolution_pp":0.01,' --run-id journey-many --route 'GET /checkout'
+	journey compare-ten-thousand-requests-no-warning 0 '"warnings":[],' --run-id journey-many --route 'GET /checkout'
+	compare_deployment=checkout
+	compare_expected=100
+	compare_allowance=5
+	journey compare-chance-regression 1 '"warnings":["allowance_within_chance"],"evidence"' \
 		--run-id journey-regression --route 'GET /checkout'
 	journey compare-inconclusive 3 '"candidate":{"revision":"bbbbbbbbbb","observed":80,"http_5xx":0}' \
 		--run-id journey-short --route 'GET /checkout'
@@ -960,6 +975,9 @@ journeys() {
 	}
 
 	text_compare text-compare-pass 0 imbh journey-pass
+	text_journey text-compare-warning 0 imbh compare --namespace demo --deployment checkout --baseline aaaaaaaaaa \
+		--candidate bbbbbbbbbb --expected-per-revision 100 --max-delta-pp 0.5 --timeout 3s --route 'GET /checkout' \
+		--run-id journey-pass
 	text_compare text-compare-regression 1 imbh journey-regression
 	text_compare text-compare-inconclusive 3 imbh journey-short
 	text_compare clickhouse-text-compare-regression 1 clickhouse journey-regression
