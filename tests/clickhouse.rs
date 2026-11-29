@@ -655,9 +655,9 @@ fn doctor_reads_clickhouse_and_checks_each_span() {
         checks,
         json!([
             {"name": "spans_found", "result": "ok", "spans": 5},
-            {"name": "revision_hash", "result": "failed", "failing": 1, "trace_ids": failing(1)},
-            {"name": "run_id", "result": "failed", "failing": 1, "trace_ids": failing(2)},
-            {"name": "status_code", "result": "failed", "failing": 1, "trace_ids": failing(3)},
+            {"name": "revision_hash", "attribute": "k8s.pod.label.pod-template-hash", "result": "failed", "failing": 1, "trace_ids": failing(1)},
+            {"name": "run_id", "attribute": "revgate.run_id", "result": "failed", "failing": 1, "trace_ids": failing(2)},
+            {"name": "status_code", "attribute": "http.response.status_code", "result": "failed", "failing": 1, "trace_ids": failing(3)},
             {"name": "span_name", "result": "failed", "failing": 1, "trace_ids": failing(4)},
         ])
     );

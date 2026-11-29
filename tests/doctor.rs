@@ -79,13 +79,35 @@ fn found(spans: u64) -> Value {
     json!({ "name": "spans_found", "result": result, "spans": spans })
 }
 
+fn default_attribute(name: &str) -> Option<&'static str> {
+    match name {
+        "revision_hash" => Some("k8s.pod.label.pod-template-hash"),
+        "run_id" => Some("revgate.run_id"),
+        "status_code" => Some("http.response.status_code"),
+        _ => None,
+    }
+}
+
+fn with_attribute(mut check: Value, name: &str) -> Value {
+    if let Some(attribute) = default_attribute(name) {
+        check["attribute"] = json!(attribute);
+    }
+    check
+}
+
 fn ok(name: &str) -> Value {
-    json!({ "name": name, "result": "ok", "failing": 0, "trace_ids": [] })
+    with_attribute(
+        json!({ "name": name, "result": "ok", "failing": 0, "trace_ids": [] }),
+        name,
+    )
 }
 
 fn failed(name: &str, failing: u64, traces: &[usize]) -> Value {
     let trace_ids: Vec<String> = traces.iter().map(|&i| trace_id(i)).collect();
-    json!({ "name": name, "result": "failed", "failing": failing, "trace_ids": trace_ids })
+    with_attribute(
+        json!({ "name": name, "result": "failed", "failing": failing, "trace_ids": trace_ids }),
+        name,
+    )
 }
 
 fn report(status: &str, checks: Vec<Value>) -> Value {
@@ -469,6 +491,57 @@ fn the_attribute_flags_name_the_attributes_that_doctor_reads() {
 }
 
 #[test]
+fn each_check_of_an_attribute_names_the_attribute_that_the_flag_chose() {
+    let mut spans = rows(3);
+    spans[1]["revision"] = json!(null);
+    spans[2]["http_status"] = json!(null);
+    let flags = [
+        "--run-id",
+        "smoke-42",
+        "--revision-attribute",
+        "service.version",
+        "--run-id-attribute",
+        "test.run",
+        "--status-attribute",
+        "status",
+    ];
+
+    let (output, _imbh) = doctor_with(spans.clone(), |url| {
+        let mut args = base_args(Some(url));
+        args.extend(flags.map(String::from));
+        args
+    });
+
+    assert_eq!(output.status.code(), Some(1));
+    let checks = &json_stdout(&output)["checks"];
+    assert_eq!(checks[1]["name"], "revision_hash");
+    assert_eq!(checks[1]["attribute"], "service.version");
+    assert_eq!(checks[2]["name"], "run_id");
+    assert_eq!(checks[2]["attribute"], "test.run");
+    assert_eq!(checks[3]["name"], "status_code");
+    assert_eq!(checks[3]["attribute"], "status");
+    assert_eq!(checks[4]["name"], "span_name");
+    assert!(checks[4].get("attribute").is_none(), "{checks}");
+
+    let (text, _imbh) = doctor_with(spans, |url| {
+        let mut args = base_args(Some(url));
+        args.extend(flags.map(String::from));
+        args.extend(["--output".to_owned(), "text".to_owned()]);
+        args
+    });
+    let text = String::from_utf8(text.stdout).unwrap();
+    assert!(
+        text.contains("fix     set the resource attribute service.version to"),
+        "{text}"
+    );
+    assert!(
+        text.contains("fix     set status to a whole number"),
+        "{text}"
+    );
+    assert!(!text.contains("http.response.status_code"), "{text}");
+}
+
+#[test]
 fn imbh_receives_the_deployment_and_only_the_filters_given() {
     let columns = "hex(trace_id) AS trace_id, hex(span_id) AS span_id, \
                    left(name, 513) AS name, \
@@ -580,6 +653,18 @@ fn the_schema_check_rejects_an_output_that_breaks_the_contract() {
         report("pass", vec![found(2), ok("revision_hash")]),
     ];
     for output in invalid {
+        assert!(!validator.is_valid(&output), "accepted: {output}");
+    }
+    let mut no_attribute = healthy.clone();
+    no_attribute["checks"][1]
+        .as_object_mut()
+        .unwrap()
+        .remove("attribute");
+    let mut named_span_name = healthy.clone();
+    named_span_name["checks"][2]["attribute"] = json!("http.route");
+    let mut spaced_attribute = broken.clone();
+    spaced_attribute["checks"][1]["attribute"] = json!("pod template hash");
+    for output in [no_attribute, named_span_name, spaced_attribute] {
         assert!(!validator.is_valid(&output), "accepted: {output}");
     }
     let mut upper = broken.clone();

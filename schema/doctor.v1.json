@@ -117,8 +117,10 @@
       "type": "object",
       "required": ["name", "result", "failing", "trace_ids"],
       "additionalProperties": false,
+      "$ref": "#/$defs/span_check_attribute",
       "properties": {
         "name": { "$ref": "#/$defs/span_check_name" },
+        "attribute": true,
         "result": { "const": "ok" },
         "failing": { "const": 0 },
         "trace_ids": { "type": "array", "maxItems": 0 }
@@ -129,8 +131,10 @@
       "type": "object",
       "required": ["name", "result", "failing", "trace_ids"],
       "additionalProperties": false,
+      "$ref": "#/$defs/span_check_attribute",
       "properties": {
         "name": { "$ref": "#/$defs/span_check_name" },
+        "attribute": true,
         "result": { "const": "failed" },
         "failing": {
           "description": "Spans that break the rule.",
@@ -146,8 +150,26 @@
         }
       }
     },
+    "span_check_attribute": {
+      "description": "revision_hash, run_id, and status_code name the attribute that they read: the default or the value of --revision-attribute, --run-id-attribute, or --status-attribute. span_name has no attribute.",
+      "if": {
+        "properties": { "name": { "const": "span_name" } }
+      },
+      "then": {
+        "not": { "required": ["attribute"] }
+      },
+      "else": {
+        "required": ["attribute"],
+        "properties": {
+          "attribute": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9._/-]{1,255}$"
+          }
+        }
+      }
+    },
     "span_check_name": {
-      "description": "revision_hash: the resource attribute k8s.pod.label.pod-template-hash is a revision that --baseline and --candidate accept. run_id, listed only with --run-id: the span attribute revgate.run_id is a string. status_code: http.response.status_code is a whole number from 100 to 599. span_name: the span name is {method} {route}, a method in capital letters, one space, and a route that starts with /. The checks come in this order.",
+      "description": "revision_hash: the resource attribute named by attribute, k8s.pod.label.pod-template-hash by default, is a revision that --baseline and --candidate accept. run_id, listed only with --run-id: the span attribute named by attribute, revgate.run_id by default, is a string. status_code: the span attribute named by attribute, http.response.status_code by default, is a whole number from 100 to 599. span_name: the span name is {method} {route}, a method in capital letters, one space, and a route that starts with /. The checks come in this order.",
       "enum": ["revision_hash", "run_id", "status_code", "span_name"]
     }
   }

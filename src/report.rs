@@ -8,7 +8,7 @@ use serde::Serialize;
 
 use crate::diagnosis::{Check, Diagnosis};
 use crate::domain::{
-    ClusterView, MaxDeltaPp, ReplicaSetState, RevisionSummary, RevisionTally, RunId,
+    AttributeNames, ClusterView, MaxDeltaPp, ReplicaSetState, RevisionSummary, RevisionTally, RunId,
 };
 use crate::send::SendTally;
 use crate::trace::{SpanKind, SpanStatus, TraceView};
@@ -361,6 +361,8 @@ enum CheckOutput {
     },
     Span {
         name: &'static str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        attribute: Option<String>,
         result: CheckOutcome,
         failing: u64,
         trace_ids: Vec<String>,
@@ -384,6 +386,16 @@ fn check_name(check: Check) -> &'static str {
     }
 }
 
+fn check_attribute(check: Check, attributes: &AttributeNames) -> Option<String> {
+    let attribute = match check {
+        Check::RevisionHash => &attributes.revision,
+        Check::RunId => &attributes.run_id,
+        Check::StatusCode => &attributes.status,
+        Check::SpanName => return None,
+    };
+    Some(attribute.as_str().to_owned())
+}
+
 fn outcome(ok: bool) -> CheckOutcome {
     if ok {
         CheckOutcome::Ok
@@ -403,7 +415,8 @@ pub fn failed_checks(diagnosis: &Diagnosis) -> Vec<&'static str> {
     found.into_iter().chain(failed).collect()
 }
 
-pub fn doctor(diagnosis: &Diagnosis) -> Report {
+/// The report of `revgate doctor`. Each check of an attribute names the attribute that it read.
+pub fn doctor(diagnosis: &Diagnosis, attributes: &AttributeNames) -> Report {
     let status = if diagnosis.is_ok() {
         Status::Ok
     } else {
@@ -416,6 +429,7 @@ pub fn doctor(diagnosis: &Diagnosis) -> Report {
     };
     let checks = diagnosis.checks.iter().map(|c| CheckOutput::Span {
         name: check_name(c.check),
+        attribute: check_attribute(c.check, attributes),
         result: outcome(c.is_ok()),
         failing: c.failing,
         trace_ids: c.examples.iter().map(|t| t.as_str().to_owned()).collect(),
@@ -580,8 +594,8 @@ mod properties {
     use super::*;
     use crate::diagnosis::CheckResult;
     use crate::domain::{
-        ClusterRevision, ClusterSummary, ClusterView, HttpStatus, ReplicaSetState, ServerSpan,
-        StartTime, allowances,
+        AttributeName, ClusterRevision, ClusterSummary, ClusterView, HttpStatus, ReplicaSetState,
+        ServerSpan, StartTime, allowances,
     };
     use crate::verdict::evidence;
 
@@ -622,6 +636,15 @@ mod properties {
         (Check::StatusCode, "status_code"),
         (Check::SpanName, "span_name"),
     ];
+
+    fn attribute_names() -> impl Strategy<Value = AttributeNames> {
+        let name = || "[A-Za-z0-9./_-]{1,40}".prop_map(|s| s.parse::<AttributeName>().unwrap());
+        (name(), name(), name()).prop_map(|(revision, run_id, status)| AttributeNames {
+            revision,
+            run_id,
+            status,
+        })
+    }
 
     fn diagnosis() -> impl Strategy<Value = Diagnosis> {
         let result = (
@@ -918,8 +941,9 @@ mod properties {
         #[test]
         fn every_doctor_report_matches_its_schema_and_keeps_each_check_in_order(
             diagnosis in diagnosis(),
+            names in attribute_names(),
         ) {
-            let report = doctor(&diagnosis);
+            let report = doctor(&diagnosis, &names);
             let output = serde_json::to_value(&report.output).unwrap();
             let errors: Vec<String> = doctor_validator().iter_errors(&output).map(|e| e.to_string()).collect();
             prop_assert!(errors.is_empty(), "{output}: {errors:?}");
@@ -935,12 +959,22 @@ mod properties {
             })];
             checks.extend(diagnosis.checks.iter().map(|c| {
                 let name = CHECK_NAMES.iter().find(|(check, _)| *check == c.check).unwrap().1;
-                serde_json::json!({
+                let mut check = serde_json::json!({
                     "name": name,
                     "result": outcome(c.is_ok()),
                     "failing": c.failing,
                     "trace_ids": c.examples.iter().map(|t| t.as_str()).collect::<Vec<_>>(),
-                })
+                });
+                let attribute = match c.check {
+                    Check::RevisionHash => Some(&names.revision),
+                    Check::RunId => Some(&names.run_id),
+                    Check::StatusCode => Some(&names.status),
+                    Check::SpanName => None,
+                };
+                if let Some(attribute) = attribute {
+                    check["attribute"] = Value::from(attribute.as_str());
+                }
+                check
             }));
             prop_assert_eq!(
                 output,

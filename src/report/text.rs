@@ -483,19 +483,20 @@ fn cluster_revisions(page: &mut Page, output: &ClusterRevisionsOutput) {
     }
 }
 
-fn check_fix(name: &str) -> &'static str {
+fn check_fix(name: &str, attribute: Option<&str>) -> String {
+    let attribute = attribute.unwrap_or_default();
     match name {
-        "spans_found" => {
-            "no SERVER span matched: check --namespace, --deployment, and --route, and that the app exports its spans"
-        }
-        "revision_hash" => {
-            "set the resource attribute k8s.pod.label.pod-template-hash to the pod-template-hash label of the Pod"
-        }
-        "run_id" => {
-            "copy the x-revgate-run-id header of each request to the span attribute revgate.run_id"
-        }
-        "status_code" => "set http.response.status_code to a whole number from 100 to 599",
-        _ => "name each SERVER span {method} {route}, such as GET /checkout",
+        "spans_found" => "no SERVER span matched: check --namespace, --deployment, and --route, that the app exports its spans, and that the k8sattributes processor of the Collector sets k8s.namespace.name and k8s.deployment.name".to_owned(),
+        "revision_hash" => format!(
+            "set the resource attribute {attribute} to the pod-template-hash label of the Pod with the k8sattributes processor of the Collector, or name the attribute that holds the revision with --revision-attribute"
+        ),
+        "run_id" => format!(
+            "copy the x-revgate-run-id header of each request to the span attribute {attribute} in the Collector, or name the attribute that holds the run ID with --run-id-attribute"
+        ),
+        "status_code" => format!(
+            "set {attribute} to a whole number from 100 to 599, or name the attribute that holds the status with --status-attribute"
+        ),
+        _ => "name each SERVER span {method} {route}, such as GET /checkout".to_owned(),
     }
 }
 
@@ -554,13 +555,16 @@ fn doctor(page: &mut Page, output: &DoctorOutput) {
     for (check, line) in output.checks.iter().zip(layout("  ", rows)) {
         page.lines.push(line);
         if matches!(check.result(), CheckOutcome::Failed) {
-            let (name, trace_ids) = match check {
-                CheckOutput::SpansFound { name, .. } => (*name, &[][..]),
+            let (name, attribute, trace_ids) = match check {
+                CheckOutput::SpansFound { name, .. } => (*name, None, &[][..]),
                 CheckOutput::Span {
-                    name, trace_ids, ..
-                } => (*name, trace_ids.as_slice()),
+                    name,
+                    attribute,
+                    trace_ids,
+                    ..
+                } => (*name, attribute.as_deref(), trace_ids.as_slice()),
             };
-            page.text(format!("          fix     {}", check_fix(name)));
+            page.text(format!("          fix     {}", check_fix(name, attribute)));
             for (index, trace_id) in trace_ids.iter().enumerate() {
                 let label = if index == 0 { "traces" } else { "" };
                 page.text(format!("          {label:<6}  {trace_id}"));
@@ -988,6 +992,7 @@ mod tests {
 
     use super::*;
     use crate::diagnosis::{Check, CheckResult, Diagnosis};
+    use crate::domain::AttributeNames;
     use crate::domain::{
         ClusterRevision, ClusterSummary, ClusterView, HttpStatus, ReplicaSetState, RevisionSummary,
         RevisionTally, StartTime,
@@ -1338,19 +1343,23 @@ mod tests {
             ],
         };
         assert_eq!(
-            render(&report::doctor(&diagnosis), &rerun(), false),
+            render(
+                &report::doctor(&diagnosis, &AttributeNames::default()),
+                &rerun(),
+                false
+            ),
             lines(&[
                 "CHECKS FAILED  3 of 5 checks failed",
                 "  doctor read only the latest spans: more spans matched",
                 "",
                 "  ok      spans_found    102 spans",
                 "  failed  revision_hash  51 failing",
-                "          fix     set the resource attribute k8s.pod.label.pod-template-hash to the pod-template-hash label of the Pod",
+                "          fix     set the resource attribute k8s.pod.label.pod-template-hash to the pod-template-hash label of the Pod with the k8sattributes processor of the Collector, or name the attribute that holds the revision with --revision-attribute",
                 "          traces  4bf92f3577b34da6a3ce929d0e0e4736",
                 "                  1eb12c8ba6e46486ebf886a21d6887a7",
                 "  ok      run_id         0 failing",
                 "  failed  status_code    1 failing",
-                "          fix     set http.response.status_code to a whole number from 100 to 599",
+                "          fix     set http.response.status_code to a whole number from 100 to 599, or name the attribute that holds the status with --status-attribute",
                 "          traces  0000000000000000000000000000000a",
                 "  failed  span_name      2 failing",
                 "          fix     name each SERVER span {method} {route}, such as GET /checkout",
@@ -1368,9 +1377,13 @@ mod tests {
                 examples: Vec::new(),
             }],
         };
-        let text = render(&report::doctor(&run_id), &rerun(), false);
+        let text = render(
+            &report::doctor(&run_id, &AttributeNames::default()),
+            &rerun(),
+            false,
+        );
         assert!(
-            text.contains("\n          fix     copy the x-revgate-run-id header of each request to the span attribute revgate.run_id"),
+            text.contains("\n          fix     copy the x-revgate-run-id header of each request to the span attribute revgate.run_id in the Collector, or name the attribute that holds the run ID with --run-id-attribute"),
             "{text}"
         );
         assert!(!text.contains("next"), "{text}");
@@ -1384,12 +1397,16 @@ mod tests {
             checks: Vec::new(),
         };
         assert_eq!(
-            render(&report::doctor(&none), &rerun(), true),
+            render(
+                &report::doctor(&none, &AttributeNames::default()),
+                &rerun(),
+                true
+            ),
             lines(&[
                 "\u{1b}[1;31mCHECKS FAILED\u{1b}[0m  1 of 1 check failed",
                 "",
                 "  \u{1b}[1;31mfailed\u{1b}[0m  spans_found  0 spans",
-                "          fix     no SERVER span matched: check --namespace, --deployment, and --route, and that the app exports its spans",
+                "          fix     no SERVER span matched: check --namespace, --deployment, and --route, that the app exports its spans, and that the k8sattributes processor of the Collector sets k8s.namespace.name and k8s.deployment.name",
             ])
         );
         let passing = Diagnosis {
@@ -1402,7 +1419,11 @@ mod tests {
             }],
         };
         assert_eq!(
-            render(&report::doctor(&passing), &rerun(), true),
+            render(
+                &report::doctor(&passing, &AttributeNames::default()),
+                &rerun(),
+                true
+            ),
             lines(&[
                 "\u{1b}[1;32mOK\u{1b}[0m  every check passed in 1 span",
                 "",
