@@ -2,8 +2,9 @@
 //!
 //! Every request becomes one OpenTelemetry SERVER span. The resource names the
 //! namespace, the Deployment, and the `pod-template-hash` of the Pod, and the
-//! span carries the run ID from the `x-revgate-run-id` request header. Spans go
-//! to `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` over OTLP/HTTP protobuf.
+//! span carries the run ID from the `x-revgate-run-id` request header. An injected
+//! failure records an `exception` event and the status `Error`. Spans go to
+//! `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` over OTLP/HTTP protobuf.
 
 use std::env;
 use std::error::Error;
@@ -13,7 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
 use opentelemetry::propagation::{Extractor, TextMapPropagator};
-use opentelemetry::trace::{Span, SpanKind, Tracer, TracerProvider};
+use opentelemetry::trace::{Span, SpanKind, Status, Tracer, TracerProvider};
 use opentelemetry::{Context, KeyValue};
 use opentelemetry_otlp::{Protocol, SpanExporter, WithExportConfig};
 use opentelemetry_sdk::Resource;
@@ -113,6 +114,21 @@ fn status(method: &str, route: Option<Route>, query: Option<&str>, fail_percent:
     }
 }
 
+/// The `exception.type` of the exception event that an injected failure records.
+const EXCEPTION_TYPE: &str = "InjectedFailure";
+
+/// The `exception.message` of the exception event that an injected failure records, or
+/// `None` when the request did not fail on purpose. The message names the request index, so
+/// a reader of the trace can tell which request it was.
+fn exception_message(status: u16, query: Option<&str>, fail_percent: u64) -> Option<String> {
+    match (status, request_index(query)) {
+        (500, Some(index)) => Some(format!(
+            "injected failure for request {index}: FAIL_PERCENT is {fail_percent}"
+        )),
+        _ => None,
+    }
+}
+
 /// The SERVER span name that the HTTP span conventions define: `{method} {route}`,
 /// or `{method}` when no route matched.
 fn span_name(method: &str, route: Option<Route>) -> String {
@@ -156,6 +172,7 @@ impl App {
         };
         let route = Route::parse(path);
         let status = status(&method, route, query, self.config.fail_percent);
+        let exception = exception_message(status, query, self.config.fail_percent);
 
         let headers = HeaderExtractor(request.headers());
         let parent: Context = self.propagator.extract(&headers);
@@ -183,6 +200,16 @@ impl App {
             "http.response.status_code",
             i64::from(status),
         ));
+        if let Some(message) = exception {
+            span.add_event(
+                "exception",
+                vec![
+                    KeyValue::new("exception.type", EXCEPTION_TYPE),
+                    KeyValue::new("exception.message", message),
+                ],
+            );
+            span.set_status(Status::error("injected failure"));
+        }
         span.end();
     }
 }
@@ -292,6 +319,21 @@ mod tests {
     fn span_names_follow_the_http_conventions() {
         assert_eq!(span_name("GET", Some(Route::Checkout)), "GET /checkout");
         assert_eq!(span_name("GET", None), "GET");
+    }
+
+    #[test]
+    fn an_injected_failure_names_its_request_and_nothing_else_fails_with_an_exception() {
+        let failure = |query: &str, fail_percent| {
+            let status = status("GET", Some(Route::Checkout), Some(query), fail_percent);
+            exception_message(status, Some(query), fail_percent)
+        };
+        assert_eq!(
+            failure("i=1042", 50).as_deref(),
+            Some("injected failure for request 1042: FAIL_PERCENT is 50")
+        );
+        assert_eq!(failure("i=1050", 50), None);
+        assert_eq!(exception_message(400, None, 50), None);
+        assert_eq!(exception_message(404, Some("i=1"), 100), None);
     }
 
     #[test]
