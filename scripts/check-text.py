@@ -47,6 +47,19 @@ def next_commands(text):
     return [line.strip() for line in lines[lines.index("next") + 1:]] if "next" in lines else []
 
 
+def first_words(text, header):
+    lines = text.splitlines()
+    at = next((i for i, line in enumerate(lines) if line.split()[:len(header)] == header), None)
+    if at is None:
+        return None
+    rows = itertools.takewhile(lambda line: line != "", lines[at + 1:])
+    return [line.split()[0] for line in rows]
+
+
+def headline(text):
+    return text.splitlines()[0].split("  ", 1)[-1]
+
+
 def rate_ok(shown, failed, observed):
     if observed == 0:
         return shown == "-"
@@ -67,6 +80,17 @@ def check_compare(c, report, text):
     if report["status"] == "query_failed":
         c.expect(field(text, "error") == report["error"], "the error is the error of the JSON")
         return
+    if report["status"] == "regression":
+        summary = "the 5xx rate of the candidate rose by more than the allowance"
+    elif report["status"] == "pass":
+        summary = f"the 5xx rate of the candidate {'rose within the allowance' if report['delta_pp'] > 0 else 'did not rise'}"
+    else:
+        short = [f"the {role} has {report[role]['observed']}" for role in ("baseline", "candidate")
+                 if report[role]["observed"] < report["expected_per_revision"]]
+        summary = f"fewer spans than expected: {' and '.join(short)} of {report['expected_per_revision']}"
+    c.expect(headline(text) == summary, f"the headline says {summary!r}")
+    c.expect(first_words(text, ["revision", "requests"]) == [report[role]["revision"] for role in ("baseline", "candidate")],
+             "the table has the baseline and the candidate and no other row")
     for role in ("baseline", "candidate"):
         tally = report[role]
         words = row(text, tally["revision"]) or []
@@ -92,6 +116,10 @@ def check_revisions(c, report, text):
     if report["status"] != "ok":
         c.expect(field(text, "error") == report["error"], "the error is the error of the JSON")
         return
+    names = [revision["revision"] for revision in report["revisions"]]
+    served = f"{len(names)} revision{'s' if len(names) != 1 else ''} served spans, oldest first" if names else "no revision served a matching span"
+    c.expect(headline(text) == served, f"the headline says {served!r}")
+    c.expect((first_words(text, ["revision", "requests"]) or []) == names, "the table has a row for each revision of the JSON and no other")
     at = []
     for revision in report["revisions"]:
         words = row(text, revision["revision"]) or []
@@ -109,6 +137,18 @@ def check_doctor(c, report, text):
         c.expect(field(text, "error") == report["error"], "the error is the error of the JSON")
         return
     lines = text.splitlines()
+    failed = sum(check["result"] == "failed" for check in report["checks"])
+    total = len(report["checks"])
+    spans = report["checks"][0].get("spans") if report["checks"] else None
+    if failed == 0 and report["checks"] and report["checks"][0]["name"] == "spans_found":
+        summary = f"every check passed in {spans} span{'s' if spans != 1 else ''}"
+    else:
+        summary = f"{failed} of {total} check{'s' if total != 1 else ''} failed"
+    c.expect(headline(text) == summary, f"the headline says {summary!r}")
+    start = lines.index("") + 1 if "" in lines else len(lines)
+    block = list(itertools.takewhile(lambda line: line != "", lines[start:]))
+    shown = [line.split()[1] for line in block if re.match(r"  \S", line)]
+    c.expect(shown == [check["name"] for check in report["checks"]], "a line names each check of the JSON, in order, and no other")
     for check in report["checks"]:
         at = next((i for i, line in enumerate(lines) if line.split()[1:2] == [check["name"]]), None)
         if not c.expect(at is not None, f"a line names {check['name']}"):
@@ -153,6 +193,10 @@ def check_trace(c, report, text):
 
 
 def check_send(c, report, text):
+    requested = f"{report['requested']} request{'s' if report['requested'] != 1 else ''}"
+    c.expect(headline(text) == f"{report['answered']} of {requested} answered", "the headline counts the answered requests of the JSON")
+    names = [revision["revision"] or "none" for revision in report["revisions"]]
+    c.expect((first_words(text, ["revision", "answered"]) or []) == names, "the table has a row for each revision of the JSON and no other")
     c.expect(field(text, "run") == report["run_id"], "the run is run_id")
     for name in ("requested", "sent", "answered"):
         c.expect(field(text, name) == str(report[name]), f"{name} is {report[name]}")
