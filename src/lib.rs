@@ -6,4 +6,5 @@ pub mod diagnosis;
 pub mod domain;
 pub mod imbh;
 pub mod report;
+pub mod trace;
 pub mod verdict;
