@@ -255,13 +255,13 @@ run_doctor() {
 run_trace() {
 	dir="$1"
 	shift
-	printf 'revgate trace --imbh-url %s' "$url" >"$dir/command.txt"
+	printf 'revgate trace --imbh-url %s' "$target" >"$dir/command.txt"
 	for arg in "$@"; do
 		printf " '%s'" "$arg" >>"$dir/command.txt"
 	done
 	echo >>"$dir/command.txt"
 	set +e
-	"$bin" trace --imbh-url "$url" "$@" >"$dir/stdout.json" 2>"$dir/stderr.txt"
+	"$bin" trace --imbh-url "$target" "$@" >"$dir/stdout.json" 2>"$dir/stderr.txt"
 	code=$?
 	set -e
 	echo "$code" >"$dir/exit-code.txt"
@@ -567,6 +567,11 @@ journeys() {
 	checked_trace trace-resent "$small" --status ok --span-count 4 --resent 2
 	checked_trace trace-truncated "$large" --status ok --span-count 81 --resent 2 --kept 64 \
 		--sent "$root/trace-large-sent.json"
+	target="$tls_url"
+	export REVGATE_IMBH_CA_FILE="$tls_dir/ca.pem"
+	checked_trace tls-trace-private-ca "$small" --status ok --sent "$root/trace-sent.json"
+	unset REVGATE_IMBH_CA_FILE
+	target="$url"
 	checked_trace trace-not-found "$(python3 -I -c 'import os; print(os.urandom(16).hex())')" --status not_found
 
 	count=$((count + 1))

@@ -5,7 +5,7 @@ description: "Prove behavior of the revgate CLI by running the built binary agai
 
 # Verify revgate
 
-`revgate` is a command-line tool. Its user is an agent or a CI job that runs `revgate revisions`, `revgate compare`, and `revgate doctor` and reads one JSON object and an exit code. This skill runs the built binary against a real `imbhd` and keeps what it printed. Unit tests and the fake `imbhd` in `tests/` do not prove that the SQL runs on IMBH. A journey against the real server does.
+`revgate` is a command-line tool. Its user is an agent or a CI job that runs `revgate revisions`, `revgate compare`, `revgate doctor`, and `revgate trace` and reads one JSON object and an exit code. This skill runs the built binary against a real `imbhd` and keeps what it printed. Unit tests and the fake `imbhd` in `tests/` do not prove that the SQL runs on IMBH. A journey against the real server does.
 
 There are two paths, each behind one helper:
 
@@ -94,7 +94,7 @@ Run every scripted journey:
 scripts/verify journeys
 ```
 
-It prints `PASS` or `FAIL` per journey and ends with `journeys: 39, failed: 0, image: ...`. The journeys are the features in `features/`. `scripts/verify all` runs `launch`, `journeys`, and `cleanup` in one step, and CI runs it on every pull request.
+It prints `PASS` or `FAIL` per journey and ends with `journeys: 46, failed: 0, image: ...`. The journeys are the features in `features/`. `scripts/verify all` runs `launch`, `journeys`, and `cleanup` in one step, and CI runs it on every pull request.
 
 ### On kind
 
@@ -102,9 +102,9 @@ It prints `PASS` or `FAIL` per journey and ends with `journeys: 39, failed: 0, i
 scripts/verify-kind journeys
 ```
 
-The kind journeys drive the cluster the way a release does. Each step sets `FAIL_PERCENT` and `ROLLOUT` on the checkout Deployment with `kubectl set env`, waits for `kubectl rollout status` and for the Pods of every other revision to be deleted, and reads the new revision from the `pod-template-hash` label of the ReplicaSet. `scripts/kind-traffic.py send` then sends `GET /checkout?i=<n>` with the run ID and a `traceparent`, and logs the real status, the `x-revgate-revision` response header, and the trace ID of every request. After `compare`, `scripts/kind-traffic.py check` compares the tallies, the status, the exit code, `delta_pp`, and every `evidence` trace ID with that log. A difference is a `FAIL`.
+The kind journeys drive the cluster the way a release does. Each step sets `FAIL_PERCENT` and `ROLLOUT` on the checkout Deployment with `kubectl set env`, waits for `kubectl rollout status` and for the Pods of every other revision to be deleted, and reads the new revision from the `pod-template-hash` label of the ReplicaSet. `scripts/kind-traffic.py send` then sends `GET /checkout?i=<n>` with the run ID and a `traceparent`, and logs the real status, the `x-revgate-revision` response header, and the trace ID of every request. After `compare`, `scripts/kind-traffic.py check` compares the tallies, the status, the exit code, `delta_pp`, and every `evidence` trace ID with that log. `kind-trace` runs `trace` on an `evidence` trace ID, and `scripts/kind-traffic.py trace` compares the report with the rows that `imbhd` stores and with the exception message that the sample app records for the logged request. A difference is a `FAIL`.
 
-It ends with `journeys: 7, failed: 0, kubernetes: v1.37.0, node image: ...`. `scripts/verify-kind all` runs `launch`, `journeys`, and `cleanup`, and exits with the first failure. CI runs it for Kubernetes 1.37.0 and 1.35.8.
+It ends with `journeys: 8, failed: 0, kubernetes: v1.37.0, node image: ...`. `scripts/verify-kind all` runs `launch`, `journeys`, and `cleanup`, and exits with the first failure. CI runs it for Kubernetes 1.37.0 and 1.35.8.
 
 ## Evidence
 

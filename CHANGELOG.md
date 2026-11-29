@@ -14,6 +14,9 @@ This file lists the notable changes in each release. The format follows [Keep a 
 - `--imbh-ca-file <path>` and `REVGATE_IMBH_CA_FILE` name a PEM file of CA certificates that replace the built-in roots, for a proxy signed by a private CA. A file that cannot be read, is larger than 1 MiB, or holds no certificate is an argument error with exit code 2.
 - The default feature `tls` holds the TLS support. A build with `--no-default-features` has no TLS dependencies and rejects `https://` and `--imbh-ca-file` with exit code 2. `scripts/check.sh` lints that build and runs its rejection test.
 - `scripts/verify all` starts nginx 1.31.10 as a TLS proxy in front of `imbhd` with a CA that it creates with `openssl`, and checks a `pass` with the CA file and exit code 4 without it.
+- `trace <trace-id>` prints the spans of one trace from IMBH, such as a trace ID from the `evidence` of `compare`, with the kind, service, start time, duration, status, HTTP status, revision, and the type and message of each exception event. It keeps at most 64 spans, the failing spans first, at most 4 exceptions per span, 256 bytes of a name, and 1024 bytes of a message, and says when it left something out. The text that the app wrote is untrusted and stays inside JSON strings, with control and bidirectional formatting characters replaced by U+FFFD. A trace without spans is `not_found` with exit code 6. `schema trace` prints the JSON Schema of its output, `schema/trace.v1.json`.
+- The sample app records an `exception` event and the status `Error` on every request that it fails on purpose.
+- `scripts/verify all` and `scripts/verify-kind all` check `trace` against a real `imbhd` 0.9.0 and against a failed request of the sample app on kind.
 
 ### Changed
 
