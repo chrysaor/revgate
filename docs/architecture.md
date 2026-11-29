@@ -31,7 +31,8 @@ Hexagonal architecture and a functional core share one instinct, which is to kee
   │ cli.rs    arguments  ─────┼──────▶ │ domain.rs   typed values,     │
   │                           │        │             revision summary  │
   │ imbh.rs   HTTP, SQL, time ┼──────▶ │ verdict.rs  the decision      │
-  │ main.rs   stdout, exit    ┼──────▶ │ report.rs   JSON, codes       │
+  │ main.rs   stdout, exit    ┼──────▶ │ diagnosis.rs  span checks     │
+  │                           │        │ report.rs   JSON, codes       │
   └───────────────────────────┘        └───────────────────────────────┘
 ```
 
@@ -39,9 +40,10 @@ Hexagonal architecture and a functional core share one instinct, which is to kee
 | --- | --- | --- |
 | `src/domain.rs` | Core | The types: `Revision`, `RunId`, `Route`, `ServerSpan`, `RevisionTally`, `Observation`, `StartTime`, `TimedSpan`, `RevisionSummary`. Their constructors reject bad values. `RevisionSummary::from_spans` tallies spans per revision and orders the revisions. |
 | `src/verdict.rs` | Core | `judge`, which turns two tallies into a `Verdict`, and `evidence`. |
+| `src/diagnosis.rs` | Core | `ObservedSpan`, which keeps a missing or malformed value of a span as an observation, the four rules of `Check`, and `Diagnosis::of`, which counts the spans that break each rule and names their first trace IDs. |
 | `src/report.rs` | Core | The JSON object for each status of each command and the one mapping from status to exit code. |
 | `src/cli.rs` | Shell | The clap definitions. It parses every argument into a domain type. |
-| `src/imbh.rs` | Shell | The SQL text of both commands, the HTTP call and its TLS settings, the CA file of `--imbh-ca-file`, the row parser that keeps one row per span, the polling loop, the single query of `revisions`, and the clock. |
+| `src/imbh.rs` | Shell | The SQL text of every command, the HTTP call and its TLS settings, the CA file of `--imbh-ca-file`, the row parsers that keep one row per span, the polling loop, the single queries of `revisions` and `doctor`, and the clock. |
 | `src/main.rs` | Shell | The wiring: parse, poll or query, judge or summarize, report, write, exit. |
 
 One run moves data in one direction. `compare`:
@@ -58,17 +60,26 @@ arguments ─▶ RevisionsArgs ─▶ RevisionQuery ─▶ rows ─▶ Vec<Timed
   cli.rs        cli.rs           imbh.rs       imbhd      imbh.rs             domain.rs           report.rs    main.rs
 ```
 
-Both parsers in `imbh.rs` share one function that keeps one row per `(trace_id, span_id)` and fails on rows of one span that differ. Dropping a resent row and rejecting a conflicting one are part of reading untrusted rows, so they stay at the boundary, once for both commands. Grouping, counting, and ordering are decisions about typed spans, so they are in the core.
+`doctor`:
+
+```text
+arguments ─▶ DoctorArgs ─▶ DoctorQuery ─▶ rows ─▶ ObservedSpans ─▶ Diagnosis ─▶ Report ─▶ stdout, exit code
+  cli.rs       cli.rs        imbh.rs     imbhd     imbh.rs        diagnosis.rs  report.rs    main.rs
+```
+
+`doctor` reads values that `compare` rejects, so its rows do not become `ServerSpan`. `ObservedSpan` holds a `Revision` and an `HttpStatus` when the row has a valid one and `None` when it does not, and the rules in `diagnosis.rs` read those options. The rules are the same domain types that the arguments and the rows of `compare` parse into, so the two commands cannot disagree about what a valid revision or status is.
+
+The parsers in `imbh.rs` share one function that keeps one row per `(trace_id, span_id)` and fails on rows of one span that differ. Dropping a resent row and rejecting a conflicting one are part of reading untrusted rows, so they stay at the boundary, once for both commands. Grouping, counting, and ordering are decisions about typed spans, so they are in the core.
 
 ## The rules
 
 `scripts/check-architecture.sh` enforces the first four rules. It runs in `scripts/check.sh` and in CI.
 
-1. The core does not import the shell. `domain`, `verdict`, and `report` never name `crate::cli` or `crate::imbh`.
+1. The core does not import the shell. `domain`, `verdict`, `diagnosis`, and `report` never name `crate::cli` or `crate::imbh`.
 2. The core does no I/O. It uses no `clap`, no `ureq`, no clock, no thread, no file, no environment variable, and no print macro.
 3. `domain` imports no other module of the crate.
-4. `verdict` imports only `domain`.
-5. Raw data becomes a typed value at one place per boundary. Arguments become types in `cli.rs`. The parser of `--imbh-ca-file` is `imbh::CaCertificates::read`, because the certificates it returns are a `ureq` type, and `cli.rs` calls it as the parser of the flag. Rows become `ServerSpan` in `imbh::parse_spans` and `TimedSpan` in `imbh::parse_timed_spans`. Code past those places trusts its types.
+4. `verdict` and `diagnosis` import only `domain`.
+5. Raw data becomes a typed value at one place per boundary. Arguments become types in `cli.rs`. The parser of `--imbh-ca-file` is `imbh::CaCertificates::read`, because the certificates it returns are a `ureq` type, and `cli.rs` calls it as the parser of the flag. Rows become `ServerSpan` in `imbh::parse_spans`, `TimedSpan` in `imbh::parse_timed_spans`, and `ObservedSpan` in `imbh::parse_observed_spans`. Code past those places trusts its types.
 6. A rule about the verdict is a pure function with a unit test. A fact about `imbhd` lives in `imbh.rs` and is proven by `scripts/verify all`.
 7. Every decision has one home. The mapping from status to exit code is in `report.rs` only. The SQL text is in `imbh.rs` only.
 
@@ -79,7 +90,7 @@ The polling loop is in the shell, but its question, "are there enough spans?", i
 - **A new verdict rule.** Add a unit test in `src/verdict.rs`, then change `judge`. Touch no shell module.
 - **A new field in the output.** Change `report.rs`, `schema/compare.v1.json`, and `docs/design.md` together.
 - **A new argument.** Add the type to `domain.rs` if the value has rules, and the flag to `cli.rs`.
-- **A new command.** Add the subcommand to `cli.rs`, a pure function for its decision, a report function and a schema, and a branch in `main.rs`. `revisions` followed these steps. It reads the revisions from IMBH and calls no Kubernetes API, so it needed no new shell module.
+- **A new command.** Add the subcommand to `cli.rs`, a pure function for its decision, a report function and a schema, and a branch in `main.rs`. `revisions` and `doctor` followed these steps. They read IMBH and call no Kubernetes API, so they needed no new shell module. `doctor` added a core module, `diagnosis.rs`, because its rules are a decision of their own.
 
 ## When a port arrives
 

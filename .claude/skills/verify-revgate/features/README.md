@@ -33,6 +33,7 @@ Each feature file starts with an H1 title and one paragraph that describes the b
 - [Which spans count](./which-spans-count.md) covers resent spans, other runs, other routes, and CLIENT spans.
 - [Reject bad arguments](./reject-bad-arguments.md) covers exit code 2 and values that must not reach SQL.
 - [List revisions](./list-revisions.md) covers `revisions`, its order, its filters, and `schema revisions`.
+- [Check the spans](./check-the-spans.md) covers `doctor`, each of its checks, no span, `truncated`, and `schema doctor`.
 - [Output schema](./output-schema.md) covers `schema compare` and the shape of each status.
 - [Query failures](./query-failures.md) covers exit code 4.
 - [Connect over TLS](./connect-over-tls.md) covers `https://`, `--imbh-ca-file`, and the build without TLS.

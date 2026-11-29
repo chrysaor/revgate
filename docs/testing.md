@@ -10,7 +10,7 @@ This document explains how `revgate` is tested: what each layer proves, what it 
 | Dependency checks | `deny.toml` | `cargo deny check` | cargo-deny 0.20.2, network |
 | Unit tests | `mod tests` in `src/*.rs` | `cargo test --lib` | Rust |
 | Property tests | `mod properties` in `src/*.rs` | `cargo test --lib` | Rust |
-| Contract tests | `tests/compare.rs`, `tests/revisions.rs`, `tests/common/mod.rs` | `cargo test --tests` | Rust |
+| Contract tests | `tests/compare.rs`, `tests/revisions.rs`, `tests/doctor.rs`, `tests/common/mod.rs` | `cargo test --tests` | Rust |
 | Mutation tests | `.cargo/mutants.toml` | `scripts/mutants.sh` | cargo-mutants 27.1.0 |
 | Real `imbhd` | `scripts/verify` | `scripts/verify all` | Docker, Python 3, `openssl` |
 | Reproduction on kind | `scripts/verify-kind` | `scripts/verify-kind all` | Docker, Python 3, kind v0.33.0 |
@@ -39,8 +39,9 @@ A property test states a rule for every value that a strategy generates, with [p
 | --- | --- |
 | `domain` | Each constructor accepts exactly the documented characters and lengths and never panics. Trace and span IDs are stored in lowercase, and parsing is idempotent. An allowance is accepted exactly when it is a plain decimal with at most 9 fraction digits that fits in a `u64` without the point, and it keeps its exact digits. An HTTP status is accepted exactly from 100 to 599. Tallies count the spans of each revision. A start time prints as RFC 3339 that reads back as the same instant, and start times sort as their text sorts. Revision summaries count every span once and do not depend on the order of the spans. |
 | `verdict` | `judge` agrees with exact rational arithmetic for any `u64` counts and any accepted allowance, also at the smallest allowance that passes, and the sign of `delta_pp` is the sign of the increase. A revision with fewer spans than expected is inconclusive. An increase equal to the allowance passes. One more candidate failure never improves the verdict, and one more baseline failure never worsens it. `evidence` holds at most three failures, ordered by trace ID, taken from the input, whatever the input order. |
-| `report` | Every report matches `schema/compare.v1.json` or `schema/revisions.v1.json`, a `revisions` report keeps each summary in order, and its status and exit code follow the table in [the design](design.md#output-contract). |
-| `imbh` | `sql_literal` gives one SQL string literal that reads back as its input. The text of `SpanQuery::sql` outside its literals does not depend on the arguments. `parse_spans` never panics on any text or JSON, resent or reordered rows give the same spans and tallies, and rows that share a trace ID and a span ID and differ in revision or status fail in every order. The same holds for `parse_timed_spans`, which accepts a row exactly when `parse_spans` accepts it and also fails on rows of one span that differ in start time. The text of `RevisionQuery::sql` outside its literals depends only on the filters given. |
+| `diagnosis` | A span name passes `span_name` exactly when it is a route with a method in capital letters and a path. Each check counts the spans that break its rule and names the first three distinct trace IDs among them in order, whatever the order of the spans, and no check runs on no span. |
+| `report` | Every report matches `schema/compare.v1.json`, `schema/revisions.v1.json`, or `schema/doctor.v1.json`, a `revisions` report keeps each summary in order, a `doctor` report keeps each check in order, and its status and exit code follow the table in [the design](design.md#output-contract). |
+| `imbh` | `sql_literal` gives one SQL string literal that reads back as its input. The text of `SpanQuery::sql` outside its literals does not depend on the arguments. `parse_spans` never panics on any text or JSON, resent or reordered rows give the same spans and tallies, and rows that share a trace ID and a span ID and differ in revision or status fail in every order. The same holds for `parse_timed_spans`, which accepts a row exactly when `parse_spans` accepts it and also fails on rows of one span that differ in start time. The text of `RevisionQuery::sql` and of `DoctorQuery::sql` outside its literals depends only on the filters given. `parse_observed_spans` never panics on any JSON, keeps the revision and the status of every row that `parse_spans` accepts, gives the same spans for resent or reordered rows, and fails in every order on rows of one span that differ. |
 
 The exact arithmetic in the `judge` property covers counts up to 100000 per revision and allowances in hundredths of a point. In that range one `f64` division and one comparison give the exact answer. Beyond it the comparison can be wrong. See [Limits](#limits).
 
@@ -48,13 +49,13 @@ A property does not prove that the SQL runs on IMBH, or that the lexer in the te
 
 ### Contract tests
 
-`tests/compare.rs` and `tests/revisions.rs` run the built binary against a fake `imbhd` in the test process. `tests/common/mod.rs` holds the fake and the helpers that both use. They prove the contract of the CLI: the stdout object, the exit code, the time limit, and the request that `imbhd` receives. Every stdout object is validated against `schema/compare.v1.json` or `schema/revisions.v1.json` with the [jsonschema](https://docs.rs/jsonschema/0.63.2/jsonschema/) crate, and the schema itself is validated against the draft 2020-12 meta-schema.
+`tests/compare.rs`, `tests/revisions.rs`, and `tests/doctor.rs` run the built binary against a fake `imbhd` in the test process. `tests/common/mod.rs` holds the fake and the helpers that both use. They prove the contract of the CLI: the stdout object, the exit code, the time limit, and the request that `imbhd` receives. Every stdout object is validated against the schema of its command with the [jsonschema](https://docs.rs/jsonschema/0.63.2/jsonschema/) crate, and the schema itself is validated against the draft 2020-12 meta-schema.
 
 The fake answers what the test tells it to. It does not prove that the SQL runs on IMBH or that IMBH returns rows in that shape.
 
 The fake can also listen behind TLS with rustls. The tests in `mod over_tls` create a CA and a server certificate with ECDSA P-256 keys from `ring` each time they run, so the repository holds no private key. They prove that `compare` judges an `https://` `imbhd` with `--imbh-ca-file` or `REVGATE_IMBH_CA_FILE`, that a certificate from another CA and a certificate for another host are exit code 4, that a server that never answers the TLS handshake still ends within `--timeout`, and that a CA file that cannot be read, is larger than 1 MiB, or holds no certificate is exit code 2. The certificates are built in the test with a small DER encoder, because `rcgen` needs the `time` crate, and every version of `time` without the advisory RUSTSEC-2026-0009 needs Rust 1.88, above the MSRV of 1.85.
 
-Six tests measure wall time, because the contract says the command ends within `--timeout`. They are the only tests that depend on the speed of the machine. Prefer a request count or the stdout object to a clock in a new test.
+Seven tests measure wall time, because the contract says the command ends within `--timeout`. They are the only tests that depend on the speed of the machine. Prefer a request count or the stdout object to a clock in a new test.
 
 ### Mutation tests
 
@@ -96,8 +97,9 @@ While the repository is private, the macOS check runs only on a push to `main`, 
 | --- | --- |
 | A verdict rule | A unit test in `src/verdict.rs`, and a property if the rule holds for a range of counts. |
 | A rule of a domain type | A property in `src/domain.rs`. |
-| A field or a status in the output | A property in `src/report.rs`, a contract test in `tests/compare.rs` or `tests/revisions.rs`, and the schema of the command. |
-| An argument | A contract test in `tests/compare.rs` or `tests/revisions.rs` that runs the binary with it. |
+| A check of `doctor` | A unit test and a property in `src/diagnosis.rs`, a contract test in `tests/doctor.rs`, and a journey in `scripts/verify`. |
+| A field or a status in the output | A property in `src/report.rs`, a contract test in the file of the command in `tests/`, and the schema of the command. |
+| An argument | A contract test in the file of the command in `tests/` that runs the binary with it. |
 | Polling, the timeout, or the HTTP call | A contract test in `tests/compare.rs` with a fake `imbhd`. |
 | TLS or the CA file | A contract test in `mod over_tls` of `tests/compare.rs`, and a journey in `scripts/verify`. |
 | The SQL or row parsing | A property in `src/imbh.rs`, and a journey in `scripts/verify`. |
