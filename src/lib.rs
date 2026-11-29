@@ -8,5 +8,7 @@ pub mod diagnosis;
 pub mod domain;
 pub mod imbh;
 pub mod report;
+pub mod send;
+pub mod target;
 pub mod trace;
 pub mod verdict;

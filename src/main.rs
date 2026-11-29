@@ -3,7 +3,9 @@ use std::process::ExitCode;
 #[cfg(feature = "kubernetes")]
 use std::time::Instant;
 
-use revgate::cli::{Cli, Command, CompareArgs, DoctorArgs, RevisionsArgs, SchemaName, TraceArgs};
+use revgate::cli::{
+    Cli, Command, CompareArgs, DoctorArgs, RevisionsArgs, SchemaName, SendArgs, TraceArgs,
+};
 #[cfg(feature = "kubernetes")]
 use revgate::cluster;
 use revgate::diagnosis::{Check, Diagnosis};
@@ -12,8 +14,11 @@ use revgate::domain::ClusterView;
 use revgate::domain::RevisionSummary;
 use revgate::imbh::{self, Client};
 use revgate::report::{
-    self, COMPARE_SCHEMA, DOCTOR_SCHEMA, EXIT_INTERNAL, REVISIONS_SCHEMA, Report, TRACE_SCHEMA,
+    self, COMPARE_SCHEMA, DOCTOR_SCHEMA, EXIT_INTERNAL, REVISIONS_SCHEMA, Report, SEND_SCHEMA,
+    TRACE_SCHEMA,
 };
+use revgate::send::SendTally;
+use revgate::target;
 use revgate::trace::TraceView;
 use revgate::verdict::{evidence, judge};
 
@@ -147,6 +152,16 @@ fn trace(args: &TraceArgs) -> Report {
     }
 }
 
+fn send(args: &SendArgs) -> Report {
+    let outcomes = target::send(&args.plan(), args.timeout);
+    let tally = SendTally::of(args.count, &outcomes);
+    eprintln!(
+        "revgate: sent {} of {} requests, {} answered",
+        tally.sent, tally.requested, tally.answered
+    );
+    report::send(&args.run_id, &tally)
+}
+
 fn write_stdout(text: &str) -> io::Result<()> {
     let mut stdout = io::stdout().lock();
     writeln!(stdout, "{text}")?;
@@ -161,6 +176,7 @@ fn main() -> ExitCode {
                 SchemaName::Revisions => REVISIONS_SCHEMA,
                 SchemaName::Doctor => DOCTOR_SCHEMA,
                 SchemaName::Trace => TRACE_SCHEMA,
+                SchemaName::Send => SEND_SCHEMA,
             };
             (Ok(schema.trim_end().to_owned()), 0)
         }
@@ -168,6 +184,7 @@ fn main() -> ExitCode {
         Command::Revisions(args) => encode(revisions(&args)),
         Command::Doctor(args) => encode(doctor(&args)),
         Command::Trace(args) => encode(trace(&args)),
+        Command::Send(args) => encode(send(&args)),
     };
     let (text, code) = match report {
         (Ok(text), code) => (text, code),

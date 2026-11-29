@@ -105,6 +105,13 @@ impl FromStr for TraceId {
     }
 }
 
+/// The trace ID whose 32 hexadecimal digits are the number.
+impl From<u128> for TraceId {
+    fn from(value: u128) -> Self {
+        Self(format!("{value:032x}"))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SpanId(String);
 
@@ -192,6 +199,11 @@ impl HttpStatus {
     pub fn code(self) -> u16 {
         self.0
     }
+
+    /// Whether the status is a server error, 500 to 599.
+    pub fn is_5xx(self) -> bool {
+        (500..=599).contains(&self.0)
+    }
 }
 
 impl TryFrom<u16> for HttpStatus {
@@ -216,7 +228,7 @@ pub struct ServerSpan {
 
 impl ServerSpan {
     pub fn is_5xx(&self) -> bool {
-        (500..=599).contains(&self.http_status.code())
+        self.http_status.is_5xx()
     }
 }
 
@@ -880,6 +892,17 @@ mod properties {
                 http_status: HttpStatus::try_from(code).unwrap(),
             };
             prop_assert_eq!(span.is_5xx(), (500..600).contains(&code));
+            prop_assert_eq!(span.http_status.is_5xx(), (500..600).contains(&code));
+        }
+
+        #[test]
+        fn a_trace_id_made_from_a_number_is_that_number_in_32_lowercase_hex_digits(
+            n in prop_oneof![any::<u128>(), Just(0u128), Just(1u128), Just(u128::MAX)],
+        ) {
+            let id = TraceId::from(n);
+            prop_assert_eq!(id.as_str().len(), 32);
+            prop_assert_eq!(u128::from_str_radix(id.as_str(), 16), Ok(n));
+            prop_assert_eq!(id.as_str().parse::<TraceId>(), Ok(id.clone()));
         }
 
         #[test]

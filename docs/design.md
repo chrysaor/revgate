@@ -1,6 +1,6 @@
 # Design
 
-Design 0.1, 2026-11-28. Updated 2026-11-29 with the results of the kind test, the `revisions` and `doctor` commands, and the Kubernetes mode.
+Design 0.1, 2026-11-28. Updated 2026-11-29 with the results of the kind test, the `revisions`, `doctor`, and `send` commands, and the Kubernetes mode.
 
 This document covers what the CLI does. [The architecture](architecture.md) covers how the code is organized.
 
@@ -12,7 +12,7 @@ A test sends the same requests to both revisions. The sample app records an Open
 
 Light for those who want it light, and full support for MCP clients and automated agents for those who want more.
 
-- The default build and the default behavior stay small. `compare` reads traces from IMBH and contacts nothing else. It needs no cluster credentials.
+- The default build and the default behavior stay small. `compare` reads traces from IMBH and contacts nothing else. It needs no cluster credentials. `send` is the one command that contacts the app under test, and only at the URL that the caller names.
 - A capability that costs something is opt-in: a cargo feature when it adds dependencies, a flag or a separate command when it reaches another system. The Kubernetes mode, the MCP server, and any command that changes a rollout follow this rule.
 - An agent is a first-class user. Every command prints one JSON object with a published schema, never prompts, ends within its timeout, and reports its result in the exit code. A new command must hold to the same contract.
 - An opt-in capability adds context or convenience. It does not change what a verdict means.
@@ -30,6 +30,8 @@ Light for those who want it light, and full support for MCP clients and automate
 | `schema doctor` | Print the JSON Schema of the `doctor` output. | Implemented. |
 | `trace` | Print the spans and exception messages of one trace, such as a trace ID from `evidence`. | Implemented. Checked against `imbhd` 0.9.0 and on kind. |
 | `schema trace` | Print the JSON Schema of the `trace` output. | Implemented. |
+| `send` | Send requests that carry a run ID to the app under test, and count the responses of each revision. | Implemented. Checked against `imbhd` 0.9.0 with a stand-in app and on kind. |
+| `schema send` | Print the JSON Schema of the `send` output. | Implemented. |
 
 ```sh
 revgate compare \
@@ -58,7 +60,7 @@ revgate compare \
 ## Output contract
 
 - The command writes one JSON object to stdout and progress logs to stderr.
-- `schema/compare.v1.json`, `schema/revisions.v1.json`, `schema/doctor.v1.json`, and `schema/trace.v1.json` are the versioned JSON Schemas of the objects of `compare`, `revisions`, `doctor`, and `trace`. `schema_version` changes when a field or a status value changes meaning.
+- `schema/compare.v1.json`, `schema/revisions.v1.json`, `schema/doctor.v1.json`, `schema/trace.v1.json`, and `schema/send.v1.json` are the versioned JSON Schemas of the objects of `compare`, `revisions`, `doctor`, `trace`, and `send`. `schema_version` changes when a field or a status value changes meaning.
 - The command never prompts. It ends within `--timeout`, which is at most 24 hours. A longer value is an argument error.
 - A duration is a whole number and one unit: `ms`, `s`, `m`, or `h`, such as `500ms` or `2m`. The CLI parses it itself. The `humantime` crate that did this before has an unmaintained advisory, RUSTSEC-2026-0542.
 - `evidence` holds at most three traces, all from failed candidate requests. It is filled for every status, so a `pass` with a few failures still names them.
@@ -68,6 +70,7 @@ revgate compare \
 | 0 | `pass` | The 5xx rate rose by no more than `--max-delta-pp` percentage points. |
 | 0 | `ok` | `revisions` read the spans, including when none matched. |
 | 0 | `ok` | `doctor` found spans and every check passed. |
+| 0 | `ok` | `send` got a response to every request, whatever its status. |
 | 1 | `regression` | The 5xx rate rose by more than `--max-delta-pp` percentage points. |
 | 1 | `checks_failed` | `doctor` found no span, or a check failed. |
 | 2 | none | A required argument is missing or malformed. stdout is empty. |
@@ -76,6 +79,7 @@ revgate compare \
 | 5 | none | revgate could not encode or write its report. |
 | 6 | `not_found` | `trace` read no span of the trace from IMBH. |
 | 7 | `cluster_failed` | `revisions --cluster` could not read the Deployment or its ReplicaSets from the Kubernetes API. |
+| 8 | `incomplete` | `send` got no response to some requests, or the timeout ran out before it sent them all. |
 
 ## The verdict
 
@@ -352,6 +356,69 @@ When IMBH holds no span of the trace, the status is `not_found` and the exit cod
 - Exit code 4 means that the query failed, and a caller can retry it at once. A trace that is not found answered a query that worked: the ID is wrong, or the app has not exported the trace yet, and a retry helps only after the exporter has run.
 - `compare` and `revisions` never report `not_found`, and no other status uses 6, so the code alone tells the cases apart.
 
+## The send command
+
+A test of a rollout needs requests that carry a run ID, and before `send` the caller had to write its own sender, such as `scripts/kind-traffic.py send`. `send` makes `revgate` enough for the whole loop: send, then `compare`. It is not a load generator. It has no rate, no ramp, and no request body, and it measures no latency.
+
+```sh
+revgate send --url 'http://127.0.0.1:14330/checkout?i=5' --run-id smoke-42 --count 100 --concurrency 4 --timeout 60s
+```
+
+The output of the second `send` of the kind journey `kind-send` on 2026-11-29, with a shorter run ID. The candidate `5b75b7b4c` fails every request with `i=5`, and kube-proxy sent it 36 of the 100:
+
+```json
+{
+	"schema_version": 1,
+	"status": "ok",
+	"run_id": "smoke-42",
+	"requested": 100,
+	"sent": 100,
+	"answered": 100,
+	"truncated": false,
+	"revisions": [
+		{
+			"revision": "5b75b7b4c",
+			"answered": 36,
+			"statuses": {"500": 36},
+			"evidence": [
+				{"trace_id": "0034dcf672e3ac6204687aeafa845224", "http_status": 500},
+				{"trace_id": "074a76447716279febd4a33f3ca062bb", "http_status": 500},
+				{"trace_id": "081c890376a7accc03503f106576d986", "http_status": 500}
+			]
+		},
+		{"revision": "85c9496494", "answered": 64, "statuses": {"200": 64}, "evidence": []}
+	]
+}
+```
+
+- Every request goes to `--url` with `--method`, GET by default, and no body. It carries `x-revgate-run-id` with `--run-id`, which follows the rule of `--run-id` in `compare`, and a `traceparent` of its own. POST, PUT, and PATCH send `content-length: 0`, and the other methods send no framing header, because ureq would otherwise send POST with an empty chunked body.
+- `--header name=value` adds a header to every request, split at the first `=`. The name must be an HTTP token and the value visible ASCII, spaces, and tabs, so a header cannot add a line to the request. `x-revgate-run-id` and `traceparent` are refused because revgate sets them, and `content-length` and `transfer-encoding` because no request has a body.
+- A response counts as answered when its status line and headers arrive with a status from 100 to 599. Any status counts: a 5xx is data for `compare` to judge, not a failure of `send`. The body is not read.
+- The revision is the `x-revgate-revision` response header when it follows the rule of `--baseline`. A response without the header, or with another value, counts under `"revision": null`. With every span of the run in IMBH, `compare` observes `answered` spans of a revision, which gives a caller the value of `--expected-per-revision`.
+- `statuses` counts each status code. `evidence` holds at most three 5xx responses of a revision with the lowest trace IDs, the rule of `compare`, so the `evidence` of the candidate is what `compare` reports once every span has arrived, and `trace` takes its trace IDs at once.
+- The list holds at most 16 revisions, ordered by revision, then the `null` entry. A Deployment with the default `revisionHistoryLimit` of 10 keeps at most 11 ReplicaSets. When more answer, the 16 with the most responses stay, `truncated` is true, and `answered` still counts every response.
+- stderr says how many requests were sent and answered. Neither stdout nor stderr names the URL or a header value.
+- `schema/send.v1.json` is the JSON Schema of the output, and `revgate schema send` prints it.
+
+### Decisions
+
+- **A request without a response.** A connection that fails, a timeout, or a status outside 100 to 599 makes a request unanswered. The status is `incomplete` with exit code 8, the next free code after `cluster_failed`, and `error` holds the error of the first unanswered request in sending order, or says how many requests the timeout left unsent. The counts still describe the responses that arrived. A new code keeps the meaning of 4: a caller can retry `query_failed` at once, but sending again with the same run ID adds requests to the run that `compare` judges. Exit code 0 would let a caller run `compare` with too few spans of a revision and read `inconclusive` as a problem of the app. The error is the text of ureq, such as `io: Connection refused (os error 61)` or `timeout: global`, which names no URL.
+- **`--timeout` bounds the command**, as in every other command. Requests start until `--timeout` minus the closing reserve of `compare` runs out, each with the time that is left as its `timeout_global`, so a request in flight is cut off then. A separate limit per request was left out: one limit is what an agent needs to plan, and a request that hangs still ends at the deadline.
+- **Concurrency is threads.** `--concurrency` workers, 1 by default and at most 64, run on `std::thread::scope` and take the next request index from one atomic counter. Each worker keeps its own outcomes, and they are merged in index order at the end, so no lock is shared. An async runtime would add dependencies for at most 64 blocking requests.
+- **Every request opens its own connection.** The agent keeps no idle connection. kube-proxy picks an endpoint per connection, so a kept-alive connection would send every request to one Pod and hide the other revision.
+- **https:// needs the `tls` feature**, like `--imbh-url`. The default build verifies the certificate chain against the built-in Mozilla roots and the host name. `--imbh-ca-file` does not apply, because the app and `imbhd` can have different issuers. A build with `--no-default-features` rejects `https://` with exit code 2 and says that it has no TLS support.
+- **A redirect is not followed.** The 3xx status is counted. Following it could carry the run ID and the headers of `--header`, such as `authorization`, to another host, and the trace of the redirected request would be a different trace.
+- **Every request gets a `traceparent`** with a new 128-bit trace ID and 64-bit parent span ID and the sampled flag. The IDs come from the keyed SipHash of `std::collections::hash_map::RandomState` over the request index, which needs no new crate, and neither ID is zero. The trace ID of a 5xx response appears in `evidence`. The other trace IDs are not printed: 100000 of them would make an object of megabytes, and `compare` already names the failures.
+
+### What send changes in the threat model
+
+`send` is the first command that sends requests to an address other than `--imbh-url`, and the address comes from the caller. `SECURITY.md` has the full model.
+
+- It reaches what the host can reach, including internal addresses. It sends only to `--url`, without following redirects, and never reads the body.
+- Text from the app reaches the output only as a status code and as a revision that follows the rule of `--baseline`, so a hostile app cannot write into the report.
+- Header values stay out of stdout, stderr, and debug output, but an argument is visible to other users of the host in the process list.
+- Like the IMBH client, it follows `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, and `NO_PROXY`, which ureq reads by default.
+
 ## Kubernetes
 
 The CLI works with a standard `apps/v1` Deployment. During a RollingUpdate, Pods of both revisions can receive requests at the same time, so a span must say which revision served it.
@@ -517,7 +584,9 @@ An eighth journey, `kind-trace`, runs `trace` on the first `evidence` trace ID o
 
 A ninth journey, `kind-revisions-cluster`, runs `revisions --cluster` on the same paused rollout with the build that has the `kubernetes` feature, the kubeconfig that kind wrote, and `--kube-context kind-<name>`. The span fields of every revision must equal the report of `kind-revisions`. The `replica_set` of every revision and the `without_spans` list must equal what `kubectl get replicasets --output json` shows for the ReplicaSets that the Deployment controls, read before and after the command, and both revisions of the rollout must have ready replicas. The ReplicaSets of the earlier journeys served no span of the run, so `without_spans` is not empty.
 
-`tests/` runs these four rows against a fake `imbhd`, and `scripts/verify all` runs the first three against a real `imbhd` with spans that a script sends.
+A tenth journey, `kind-send`, uses `revgate send` and no other sender on the same paused rollout. It sends 100 requests of `GET /checkout?i=50`, which both revisions answer with 200, and 100 of `GET /checkout?i=5` with `--concurrency 4`, which the candidate with `FAIL_PERCENT=10` answers with 500. `compare` with the smaller `answered` of the two revisions as `--expected-per-revision` must report `regression`. The journey checks that `imbhd` stores one span per answered request of each revision with the 5xx count of `send`, that `compare` counts the same, and that the `evidence` of `compare` is the first three candidate trace IDs that `send` printed. On 2026-11-29 on Kubernetes 1.37.0, kube-proxy sent 135 of the 200 requests to the baseline and 65 to the candidate, `imbhd` stored exactly those spans with the 36 failures that `send` counted, and `compare` reported `regression` with `--expected-per-revision 65`.
+
+`tests/` runs these four rows against a fake `imbhd`, and `scripts/verify all` runs the first three against a real `imbhd` with spans that a script sends. `scripts/verify all` also runs `send` against a stand-in app that answers as two revisions and posts the SERVER span of each request to `imbhd`, then judges the run with `compare` and checks the same counts as `kind-send`.
 
 ### What `scripts/verify-kind all` confirmed
 

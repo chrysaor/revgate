@@ -1,0 +1,122 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/chrysaor/revgate/blob/main/schema/send.v1.json",
+  "title": "revgate send output",
+  "description": "The single JSON object that `revgate send` writes to stdout. Exit codes: 0 ok, 8 incomplete. Exit code 5 means that revgate could not write this object. A 5xx response is data for compare to judge, so it does not change the status.",
+  "type": "object",
+  "required": ["schema_version", "status"],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "status": { "enum": ["ok", "incomplete"] }
+  },
+  "oneOf": [
+    {
+      "description": "Every requested request got a response, whatever its status.",
+      "type": "object",
+      "required": ["schema_version", "status", "run_id", "requested", "sent", "answered", "truncated", "revisions"],
+      "additionalProperties": false,
+      "properties": {
+        "schema_version": { "const": 1 },
+        "status": { "const": "ok" },
+        "run_id": { "$ref": "#/$defs/run_id" },
+        "requested": { "$ref": "#/$defs/requested" },
+        "sent": { "$ref": "#/$defs/sent" },
+        "answered": { "$ref": "#/$defs/answered" },
+        "truncated": { "$ref": "#/$defs/truncated" },
+        "revisions": { "$ref": "#/$defs/revisions" }
+      }
+    },
+    {
+      "description": "Some requests got no response, or the timeout ran out before every request was sent. The counts and revisions describe the responses that arrived. Sending again with the same run ID adds to the run that compare judges.",
+      "type": "object",
+      "required": ["schema_version", "status", "run_id", "requested", "sent", "answered", "truncated", "revisions", "error"],
+      "additionalProperties": false,
+      "properties": {
+        "schema_version": { "const": 1 },
+        "status": { "const": "incomplete" },
+        "run_id": { "$ref": "#/$defs/run_id" },
+        "requested": { "$ref": "#/$defs/requested" },
+        "sent": { "$ref": "#/$defs/sent" },
+        "answered": { "$ref": "#/$defs/answered" },
+        "truncated": { "$ref": "#/$defs/truncated" },
+        "revisions": { "$ref": "#/$defs/revisions" },
+        "error": {
+          "description": "The error of the first request, in sending order, that got no response, or that the timeout ran out before every request was sent.",
+          "type": "string"
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "run_id": {
+      "description": "The run ID that every request carried in the x-revgate-run-id header, the value that compare takes as --run-id.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9._-]{1,128}$"
+    },
+    "requested": {
+      "description": "The value of --count.",
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 100000
+    },
+    "sent": {
+      "description": "The requests that revgate started before the timeout ran out. At most requested.",
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 100000
+    },
+    "answered": {
+      "description": "The sent requests that got a status line and headers back, with a status from 100 to 599. At most sent.",
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 100000
+    },
+    "truncated": {
+      "description": "True when more than 16 revisions answered. revisions then lists the 16 with the most responses, and answered also counts the responses of the others.",
+      "type": "boolean"
+    },
+    "revisions": {
+      "description": "One entry per revision in the x-revgate-revision response header, ordered by revision, then one entry with revision null for the responses without a valid header. Empty when no request was answered.",
+      "type": "array",
+      "maxItems": 17,
+      "items": { "$ref": "#/$defs/revision" }
+    },
+    "revision": {
+      "type": "object",
+      "required": ["revision", "answered", "statuses", "evidence"],
+      "additionalProperties": false,
+      "properties": {
+        "revision": {
+          "description": "The x-revgate-revision response header when it is a valid revision, the value that compare takes as --baseline or --candidate. null for responses without the header or with another value.",
+          "oneOf": [{ "type": "string", "pattern": "^[A-Za-z0-9._-]{1,63}$" }, { "type": "null" }]
+        },
+        "answered": {
+          "description": "The responses of the revision. With every span of the run in IMBH, compare observes this many spans of the revision.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "statuses": {
+          "description": "The count of each response status code. The counts add up to answered.",
+          "type": "object",
+          "minProperties": 1,
+          "propertyNames": { "pattern": "^[1-5][0-9]{2}$" },
+          "additionalProperties": { "type": "integer", "minimum": 1 }
+        },
+        "evidence": {
+          "description": "At most three 5xx responses of the revision, ordered by trace ID. The trace ID is the one of the traceparent header that revgate sent, which revgate trace takes. For the candidate revision, it is the evidence that compare reports once every span arrived.",
+          "type": "array",
+          "maxItems": 3,
+          "items": {
+            "type": "object",
+            "required": ["trace_id", "http_status"],
+            "additionalProperties": false,
+            "properties": {
+              "trace_id": { "type": "string", "pattern": "^[0-9a-f]{32}$" },
+              "http_status": { "type": "integer", "minimum": 500, "maximum": 599 }
+            }
+          }
+        }
+      }
+    }
+  }
+}

@@ -9,6 +9,7 @@ use clap::{ArgAction, Args, CommandFactory, Parser, Subcommand, ValueEnum};
 
 use crate::domain::{DeploymentName, MaxDeltaPp, Namespace, Revision, Route, RunId, TraceId};
 use crate::imbh::{CaCertificates, DoctorQuery, RevisionQuery, SpanQuery, TraceQuery};
+use crate::target::{Header, Plan, Url};
 
 #[derive(Debug, Parser)]
 #[command(name = "revgate", version, about)]
@@ -28,6 +29,9 @@ pub enum Command {
     /// Print the spans and exception messages of one trace, such as a trace ID from the
     /// evidence of compare.
     Trace(TraceArgs),
+    /// Send requests that carry a run ID to the app under test, and count the responses of
+    /// each revision.
+    Send(SendArgs),
     /// Print the JSON Schema of a command's output.
     Schema {
         #[arg(value_enum)]
@@ -41,6 +45,7 @@ pub enum SchemaName {
     Revisions,
     Doctor,
     Trace,
+    Send,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -269,6 +274,76 @@ impl TraceArgs {
     pub fn trace_query(&self) -> TraceQuery {
         TraceQuery {
             trace_id: self.trace_id.clone(),
+        }
+    }
+}
+
+/// An HTTP method that `send` uses.
+#[derive(Debug, Clone, Copy, ValueEnum)]
+#[value(rename_all = "UPPER")]
+pub enum HttpMethod {
+    Get,
+    Head,
+    Post,
+    Put,
+    Patch,
+    Delete,
+    Options,
+}
+
+impl HttpMethod {
+    fn method(self) -> ureq::http::Method {
+        use ureq::http::Method;
+        match self {
+            HttpMethod::Get => Method::GET,
+            HttpMethod::Head => Method::HEAD,
+            HttpMethod::Post => Method::POST,
+            HttpMethod::Put => Method::PUT,
+            HttpMethod::Patch => Method::PATCH,
+            HttpMethod::Delete => Method::DELETE,
+            HttpMethod::Options => Method::OPTIONS,
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+pub struct SendArgs {
+    /// URL of the app under test, starting with `http://` or `https://`. Every request goes
+    /// to it, and a redirect is counted, not followed.
+    #[arg(long, value_parser = Url::parse)]
+    pub url: Url,
+    /// The run ID that every request carries in the `x-revgate-run-id` header. Give
+    /// compare the same `--run-id`.
+    #[arg(long)]
+    pub run_id: RunId,
+    /// How many requests to send, from 1 to 100000.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..=100_000))]
+    pub count: u64,
+    /// HTTP method of every request. No request has a body.
+    #[arg(long, value_enum, ignore_case = true, default_value_t = HttpMethod::Get)]
+    pub method: HttpMethod,
+    /// A header that every request carries, as `name=value`. Repeat it for more headers.
+    /// revgate sets `x-revgate-run-id` and `traceparent` itself.
+    #[arg(long = "header", value_name = "NAME=VALUE", value_parser = Header::parse)]
+    pub headers: Vec<Header>,
+    /// How many requests are in flight at once, from 1 to 64.
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u64).range(1..=64))]
+    pub concurrency: u64,
+    /// Time limit for the whole command, such as `30s` or `2m`, at most `24h`. No request
+    /// starts after it runs out.
+    #[arg(long, default_value = "30s", value_parser = parse_timeout)]
+    pub timeout: Duration,
+}
+
+impl SendArgs {
+    pub fn plan(&self) -> Plan {
+        Plan {
+            url: self.url.clone(),
+            method: self.method.method(),
+            headers: self.headers.clone(),
+            run_id: self.run_id.clone(),
+            count: self.count,
+            concurrency: self.concurrency,
         }
     }
 }

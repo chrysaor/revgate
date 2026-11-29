@@ -35,8 +35,9 @@ usage: scripts/verify-kind <command>
   launch     build revgate and the checkout image, create kind cluster $name (Kubernetes $k8s),
              deploy imbhd at $imbh_url and checkout at $app_url
   doctor     check that the cluster is ours and that both services answer
-  journeys   roll out revisions of checkout, send requests, judge them with revgate, and read
-             the exception of a failed request with revgate trace
+  journeys   roll out revisions of checkout, send requests, judge them with revgate, read
+             the exception of a failed request with revgate trace, and send the requests of
+             a paused rollout with revgate send alone
   all        launch, journeys, cleanup
   cleanup    delete the kind cluster that launch created
 
@@ -224,6 +225,18 @@ send_requests() {
 	sent="$($traffic send "$app_url" "$2" "$3" "$1/$4.jsonl")"
 	echo "$sent" >>"$1/sender.txt"
 	echo "$sent" >&2
+}
+
+run_send() {
+	send_dir="$1"
+	shift
+	printf 'revgate send' >"$send_dir/command.txt"
+	for arg in "$@"; do
+		printf " '%s'" "$arg" >>"$send_dir/command.txt"
+	done
+	echo >>"$send_dir/command.txt"
+	"$bin" send "$@" >"$send_dir/stdout.json" 2>"$send_dir/stderr.txt" && send_status=0 || send_status=$?
+	echo "$send_status" >"$send_dir/exit-code.txt"
 }
 
 run_compare() {
@@ -454,6 +467,31 @@ journeys() {
 		} >"$dir/check.txt"
 		record kind-revisions 1 "$dir"
 	fi
+	id=kind-send
+	run="$id-$suffix"
+	dir="$root/$id"
+	mkdir -p "$dir/passing" "$dir/failing"
+	describe_state "still paused: revgate send alone sends the requests of $run"
+	run_send "$dir/passing" --url "$app_url/checkout?i=50" --run-id "$run" --count 100 --timeout 60s
+	run_send "$dir/failing" --url "$app_url/checkout?i=5" --run-id "$run" --count 100 --concurrency 4 --timeout 60s
+	if $traffic wait "$imbh_url" "$run" 200 >"$dir/stored.txt"; then
+		expected="$($traffic expected --revisions "$baseline,$candidate" "$dir/passing/stdout.json" "$dir/failing/stdout.json")"
+		run_compare "$dir" --run-id "$run" --baseline "$baseline" --candidate "$candidate" \
+			--expected-per-revision "$expected" --max-delta-pp 5 --timeout 60s
+		$traffic sent "$imbh_url" "$run" --sent "$dir/passing/stdout.json,$dir/passing/exit-code.txt" \
+			--sent "$dir/failing/stdout.json,$dir/failing/exit-code.txt" \
+			--report "$dir/stdout.json" --exit-code "$dir/exit-code.txt" \
+			--baseline "$baseline" --candidate "$candidate" --status regression \
+			>"$dir/check.txt" && verdict_status=0 || verdict_status=$?
+		record "$id" "$verdict_status" "$dir"
+	else
+		{
+			cat "$dir/stored.txt"
+			echo "FAIL  imbhd did not hold the 200 spans of $run"
+		} >"$dir/check.txt"
+		record "$id" 1 "$dir"
+	fi
+
 	restore_rollout
 	node_kubectl --namespace demo rollout status deployment/checkout --timeout=180s >>"$rollouts"
 	retire_others "$candidate"

@@ -1,12 +1,16 @@
-//! Turns a verdict, a list of revisions, a diagnosis, the spans of a trace, or a query failure
-//! into the stdout JSON object and the exit code.
+//! Turns a verdict, a list of revisions, a diagnosis, the spans of a trace, the tally of a
+//! `send` run, or a query failure into the stdout JSON object and the exit code.
 
+use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 
 use serde::Serialize;
 
 use crate::diagnosis::{Check, Diagnosis};
-use crate::domain::{ClusterView, MaxDeltaPp, ReplicaSetState, RevisionSummary, RevisionTally};
+use crate::domain::{
+    ClusterView, MaxDeltaPp, ReplicaSetState, RevisionSummary, RevisionTally, RunId,
+};
+use crate::send::SendTally;
 use crate::trace::{SpanKind, SpanStatus, TraceView};
 use crate::verdict::{Evidence, InconclusiveReason, Verdict};
 
@@ -17,6 +21,7 @@ pub const COMPARE_SCHEMA: &str = include_str!("../schema/compare.v1.json");
 pub const REVISIONS_SCHEMA: &str = include_str!("../schema/revisions.v1.json");
 pub const DOCTOR_SCHEMA: &str = include_str!("../schema/doctor.v1.json");
 pub const TRACE_SCHEMA: &str = include_str!("../schema/trace.v1.json");
+pub const SEND_SCHEMA: &str = include_str!("../schema/send.v1.json");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -29,6 +34,7 @@ pub enum Status {
     ChecksFailed,
     NotFound,
     ClusterFailed,
+    Incomplete,
 }
 
 impl Status {
@@ -45,6 +51,8 @@ impl Status {
     pub const DOCTOR: [Status; 3] = [Status::Ok, Status::ChecksFailed, Status::QueryFailed];
     /// The statuses that `trace` reports.
     pub const TRACE: [Status; 3] = [Status::Ok, Status::NotFound, Status::QueryFailed];
+    /// The statuses that `send` reports.
+    pub const SEND: [Status; 2] = [Status::Ok, Status::Incomplete];
 
     pub fn exit_code(self) -> u8 {
         match self {
@@ -56,6 +64,7 @@ impl Status {
             Status::ChecksFailed => 1,
             Status::NotFound => 6,
             Status::ClusterFailed => 7,
+            Status::Incomplete => 8,
         }
     }
 }
@@ -186,6 +195,28 @@ pub struct NotFoundOutput {
 }
 
 #[derive(Debug, Serialize)]
+struct RevisionAnswersOutput {
+    revision: Option<String>,
+    answered: u64,
+    statuses: BTreeMap<u16, u64>,
+    evidence: Vec<EvidenceOutput>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SendOutput {
+    schema_version: u32,
+    status: Status,
+    run_id: String,
+    requested: u64,
+    sent: u64,
+    answered: u64,
+    truncated: bool,
+    revisions: Vec<RevisionAnswersOutput>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
 #[serde(untagged)]
 pub enum Output {
     Compare(CompareOutput),
@@ -195,6 +226,7 @@ pub enum Output {
     Failure(FailureOutput),
     Trace(TraceOutput),
     NotFound(NotFoundOutput),
+    Send(SendOutput),
 }
 
 #[derive(Debug)]
@@ -472,6 +504,45 @@ fn status_name(status: SpanStatus) -> &'static str {
     }
 }
 
+/// The report of one `send` run: `ok` when every requested request got a response,
+/// `incomplete` with the first error otherwise.
+pub fn send(run_id: &RunId, tally: &SendTally) -> Report {
+    let (status, error) = if tally.is_complete() {
+        (Status::Ok, None)
+    } else {
+        let error = tally.first_error.clone().unwrap_or_else(|| {
+            format!(
+                "the timeout ran out after sending {} of {} requests",
+                tally.sent, tally.requested
+            )
+        });
+        (Status::Incomplete, Some(error))
+    };
+    Report {
+        status,
+        output: Output::Send(SendOutput {
+            schema_version: SCHEMA_VERSION,
+            status,
+            run_id: run_id.to_string(),
+            requested: tally.requested,
+            sent: tally.sent,
+            answered: tally.answered,
+            truncated: tally.truncated,
+            revisions: tally
+                .revisions
+                .iter()
+                .map(|r| RevisionAnswersOutput {
+                    revision: r.revision.as_ref().map(ToString::to_string),
+                    answered: r.answered,
+                    statuses: r.statuses.clone(),
+                    evidence: evidence_output(&r.evidence),
+                })
+                .collect(),
+            error,
+        }),
+    }
+}
+
 pub fn query_failed(error: &str) -> Report {
     failure(Status::QueryFailed, error)
 }
@@ -512,7 +583,7 @@ mod properties {
     };
     use crate::verdict::evidence;
 
-    const STATUS_TABLE: [(&str, u8); 8] = [
+    const STATUS_TABLE: [(&str, u8); 9] = [
         ("ok", 0),
         ("pass", 0),
         ("regression", 1),
@@ -521,6 +592,7 @@ mod properties {
         ("query_failed", 4),
         ("not_found", 6),
         ("cluster_failed", 7),
+        ("incomplete", 8),
     ];
 
     fn config() -> Config {
@@ -940,6 +1012,7 @@ mod properties {
             .chain(Status::REVISIONS)
             .chain(Status::DOCTOR)
             .chain(Status::TRACE)
+            .chain(Status::SEND)
         {
             let name = serde_json::to_value(status).unwrap();
             assert_eq!(
@@ -1074,6 +1147,191 @@ mod trace_properties {
             spans: vec![hostile],
         };
         let output = serde_json::to_value(&trace(&view).output).unwrap();
+        assert!(!validate(&output).is_empty(), "{output}");
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+mod send_properties {
+    use proptest::prelude::*;
+    use proptest::test_runner::Config;
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::domain::{HttpStatus, TraceId};
+    use crate::send::{Answer, Outcome};
+
+    fn config() -> Config {
+        Config {
+            failure_persistence: None,
+            ..Config::default()
+        }
+    }
+
+    fn validate(output: &Value) -> Vec<String> {
+        jsonschema::validator_for(&serde_json::from_str(SEND_SCHEMA).unwrap())
+            .unwrap()
+            .iter_errors(output)
+            .map(|e| e.to_string())
+            .collect()
+    }
+
+    fn run_id() -> RunId {
+        "run-1".parse().unwrap()
+    }
+
+    fn answer(trace: u128, status: u16, revision: Option<&str>) -> Outcome {
+        Outcome::Answered(Answer {
+            trace_id: TraceId::from(trace),
+            status: HttpStatus::try_from(status).unwrap(),
+            revision: revision.map(|r| r.parse().unwrap()),
+        })
+    }
+
+    fn outcomes() -> impl Strategy<Value = Vec<Outcome>> {
+        let outcome = prop_oneof![
+            6 => (any::<u128>(), 100u16..600, proptest::option::of(0usize..20)).prop_map(
+                |(trace, status, revision)| Outcome::Answered(Answer {
+                    trace_id: TraceId::from(trace),
+                    status: HttpStatus::try_from(status).unwrap(),
+                    revision: revision.map(|r| format!("rev-{r}").parse().unwrap()),
+                })
+            ),
+            1 => any::<String>().prop_map(Outcome::Unanswered),
+        ];
+        proptest::collection::vec(outcome, 0..80)
+    }
+
+    #[test]
+    fn a_run_with_a_response_to_every_request_is_ok_with_the_tally_of_each_revision() {
+        let tally = SendTally::of(
+            3,
+            &[
+                answer(2, 500, Some("aaaaaaaaaa")),
+                answer(1, 200, Some("aaaaaaaaaa")),
+                answer(3, 302, None),
+            ],
+        );
+        let report = send(&run_id(), &tally);
+        let output = serde_json::to_value(&report.output).unwrap();
+        assert_eq!(report.status, Status::Ok);
+        assert_eq!(report.status.exit_code(), 0);
+        assert_eq!(
+            output,
+            json!({
+                "schema_version": 1,
+                "status": "ok",
+                "run_id": "run-1",
+                "requested": 3,
+                "sent": 3,
+                "answered": 3,
+                "truncated": false,
+                "revisions": [
+                    {
+                        "revision": "aaaaaaaaaa",
+                        "answered": 2,
+                        "statuses": {"200": 1, "500": 1},
+                        "evidence": [{"trace_id": "00000000000000000000000000000002", "http_status": 500}],
+                    },
+                    {"revision": null, "answered": 1, "statuses": {"302": 1}, "evidence": []},
+                ],
+            })
+        );
+        assert!(validate(&output).is_empty(), "{output}");
+    }
+
+    #[test]
+    fn a_run_with_an_unanswered_request_is_incomplete_with_the_first_error() {
+        let tally = SendTally::of(
+            3,
+            &[
+                answer(1, 200, None),
+                Outcome::Unanswered("io: connection refused".to_owned()),
+                Outcome::Unanswered("timeout: global".to_owned()),
+            ],
+        );
+        let report = send(&run_id(), &tally);
+        let output = serde_json::to_value(&report.output).unwrap();
+        assert_eq!(report.status, Status::Incomplete);
+        assert_eq!(report.status.exit_code(), 8);
+        assert_eq!(output["status"], "incomplete");
+        assert_eq!(output["error"], "io: connection refused");
+        assert_eq!(output["answered"], 1);
+        assert!(validate(&output).is_empty(), "{output}");
+    }
+
+    #[test]
+    fn a_run_that_ran_out_of_time_before_sending_every_request_says_how_many_it_sent() {
+        let tally = SendTally::of(5, &[answer(1, 200, None), answer(2, 200, None)]);
+        let report = send(&run_id(), &tally);
+        let output = serde_json::to_value(&report.output).unwrap();
+        assert_eq!(report.status, Status::Incomplete);
+        assert_eq!(
+            output["error"],
+            "the timeout ran out after sending 2 of 5 requests"
+        );
+        assert!(validate(&output).is_empty(), "{output}");
+    }
+
+    proptest! {
+        #![proptest_config(config())]
+
+        #[test]
+        fn every_send_report_matches_its_schema_and_keeps_the_tally(
+            outcomes in outcomes(),
+            extra in 0u64..3,
+        ) {
+            let requested = outcomes.len() as u64 + extra;
+            prop_assume!(requested >= 1);
+            let tally = SendTally::of(requested, &outcomes);
+            let report = send(&run_id(), &tally);
+            let output = serde_json::to_value(&report.output).unwrap();
+            let errors = validate(&output);
+            prop_assert!(errors.is_empty(), "{output}: {errors:?}");
+            let want = if tally.is_complete() { Status::Ok } else { Status::Incomplete };
+            prop_assert_eq!(report.status, want);
+            prop_assert_eq!(&output["status"], &serde_json::to_value(want).unwrap());
+            prop_assert_eq!(output["requested"].as_u64(), Some(tally.requested));
+            prop_assert_eq!(output["sent"].as_u64(), Some(tally.sent));
+            prop_assert_eq!(output["answered"].as_u64(), Some(tally.answered));
+            prop_assert_eq!(output["truncated"].as_bool(), Some(tally.truncated));
+            let revisions = output["revisions"].as_array().unwrap();
+            prop_assert_eq!(revisions.len(), tally.revisions.len());
+            for (entry, want) in revisions.iter().zip(&tally.revisions) {
+                let name = want.revision.as_ref().map(ToString::to_string);
+                prop_assert_eq!(&entry["revision"], &json!(name));
+                prop_assert_eq!(entry["answered"].as_u64(), Some(want.answered));
+                let statuses: BTreeMap<String, u64> = want.statuses.iter().map(|(k, v)| (k.to_string(), *v)).collect();
+                prop_assert_eq!(&entry["statuses"], &json!(statuses));
+                let evidence: Vec<Value> = want.evidence.iter().map(|e| json!({"trace_id": e.trace_id.as_str(), "http_status": e.http_status.code()})).collect();
+                prop_assert_eq!(&entry["evidence"], &json!(evidence));
+            }
+            if tally.is_complete() {
+                prop_assert!(output.get("error").is_none());
+            } else {
+                let error = output["error"].as_str().unwrap();
+                match &tally.first_error {
+                    Some(first) => prop_assert_eq!(error, first.as_str()),
+                    None => prop_assert_eq!(error, format!("the timeout ran out after sending {} of {} requests", tally.sent, tally.requested)),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_send_schema_rejects_a_status_outside_its_bounds() {
+        let tally = SendTally::of(1, &[answer(1, 200, Some("aaaaaaaaaa"))]);
+        let mut output = serde_json::to_value(&send(&run_id(), &tally).output).unwrap();
+        output["revisions"][0]["statuses"] = json!({"600": 1});
+        assert!(!validate(&output).is_empty(), "{output}");
+        output["revisions"][0]["statuses"] = json!({"200": 1});
+        output["error"] = json!("extra");
         assert!(!validate(&output).is_empty(), "{output}");
     }
 }

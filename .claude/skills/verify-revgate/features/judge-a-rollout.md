@@ -11,6 +11,8 @@
 - `kind-concurrent` counts the requests of a paused rollout per serving revision while both revisions are endpoints of one Service, and counts 20 spans that were posted a second time once.
 - `kind-doctor` runs `revgate doctor` on the spans of `kind-pass` with `--run-id` and `--route 'GET /checkout'`, and every check passes. See [Check the spans](./check-the-spans.md).
 - `kind-revisions` lists the two revisions of the paused rollout with `revgate revisions`. See [List revisions](./list-revisions.md).
+- `kind-trace` reads the first `evidence` trace of `kind-regression`. See [Read a trace](./read-a-trace.md).
+- `kind-send` sends the requests of a run on the paused rollout with `revgate send` alone, and `compare` reports `regression` with the counts and the evidence of `send`. See [Send the test requests](./send-requests.md).
 
 ## How to get to it (user POV)
 
@@ -23,7 +25,7 @@ Preconditions:
 - `scripts/verify-kind launch` printed `launch: kind cluster revgate-kind (Kubernetes v1.37.0) serves ...`.
 - `scripts/verify-kind doctor` exits 0.
 
-- **Every kind journey.** Run `scripts/verify-kind journeys`. The lines `PASS  kind-pass`, `PASS  kind-span-attributes`, `PASS  kind-doctor`, `PASS  kind-regression`, `PASS  kind-inconclusive`, `PASS  kind-concurrent`, `PASS  kind-revisions`, `PASS  kind-revisions-cluster`, and `PASS  kind-trace` appear, and the last line reads `journeys: 9, failed: 0, kubernetes: v1.37.0, ...`.
+- **Every kind journey.** Run `scripts/verify-kind journeys`. The lines `PASS  kind-pass`, `PASS  kind-span-attributes`, `PASS  kind-doctor`, `PASS  kind-regression`, `PASS  kind-inconclusive`, `PASS  kind-concurrent`, `PASS  kind-revisions`, `PASS  kind-revisions-cluster`, `PASS  kind-trace`, and `PASS  kind-send` appear, and the last line reads `journeys: 10, failed: 0, kubernetes: v1.37.0, ...`.
 - **Both Kubernetes versions from scratch.** Run `REVGATE_KIND_K8S=1.37.0 scripts/verify-kind all; echo $?`, then the same with `1.35.8`. Each prints exit code 0, and `kind get clusters` lists no `revgate-kind` afterwards.
 - **One request by hand.** Run `curl -si 'http://127.0.0.1:14330/checkout?i=3' -H 'x-revgate-run-id: by-hand'`. The response has status 200 and an `x-revgate-revision` header. After about 5 seconds, `curl -s http://127.0.0.1:14329/api/query --data "SELECT resource, attributes FROM spans WHERE json_get_str(attributes, 'revgate.run_id') = 'by-hand'"` returns one row with that revision.
 - **The revision behind the hash.** Read `rollouts.txt` in the evidence directory. Each step lists the ReplicaSets with their hash, image, and the first two environment variables. Two hashes of one image differ only in `FAIL_PERCENT` or `ROLLOUT`.
