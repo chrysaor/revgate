@@ -24,19 +24,19 @@ Light for those who want it light, and full support for MCP clients and automate
 
 `docs/architecture.md` explains the structure: a functional core and an imperative shell. `scripts/check-architecture.sh` enforces it.
 
-- The core is `src/domain.rs`, `src/verdict.rs`, and `src/report.rs`. It imports no shell module and does no I/O: no `clap`, no `ureq`, no clock, no print macro.
+- The core is `src/domain.rs`, `src/verdict.rs`, `src/diagnosis.rs`, and `src/report.rs`. It imports no shell module and does no I/O: no `clap`, no `ureq`, no clock, no print macro.
 - The shell is `src/cli.rs`, `src/imbh.rs`, and `src/main.rs`.
 - `src/cli.rs` is the argument boundary. It parses and validates once and builds the types in `src/domain.rs`. Code past it does not validate again.
 - `src/imbh.rs` is the IMBH boundary. It builds the SQL, calls `POST /api/query`, parses rows, and counts each `(trace_id, span_id)` once.
 - `src/report.rs` owns the JSON output and the one mapping from status to exit code.
 - Do not add a trait for a dependency that has one implementation. `docs/architecture.md` says when the first port arrives.
-- `schema/compare.v1.json` and `schema/revisions.v1.json` are the public contracts of the output. Change it with the code, and raise `schema_version` when a field or a status changes meaning.
+- `schema/compare.v1.json`, `schema/revisions.v1.json`, and `schema/doctor.v1.json` are the public contracts of the output. Change it with the code, and raise `schema_version` when a field or a status changes meaning.
 
 ## The output contract
 
 - stdout carries one JSON object. Progress goes to stderr.
 - The command never prompts and ends within `--timeout`.
-- Exit codes: 0 `pass` or `ok`, 1 `regression`, 2 argument error, 3 `inconclusive`, 4 `query_failed`, 5 report not written.
+- Exit codes: 0 `pass` or `ok`, 1 `regression` or `checks_failed`, 2 argument error, 3 `inconclusive`, 4 `query_failed`, 5 report not written.
 - Compare rates from the integer counts. Two rounded percentages subtracted in `f64` misjudge an increase that equals the allowance.
 - Values from arguments reach SQL. The domain types restrict their characters. Do not build SQL from a raw string.
 
@@ -67,8 +67,10 @@ cargo deny check
 scripts/verify all
 cargo run -- schema compare
 cargo run -- schema revisions
+cargo run -- schema doctor
 cargo run -- compare --help
 cargo run -- revisions --help
+cargo run -- doctor --help
 ```
 
 ## What stays out of the repository

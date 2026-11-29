@@ -1,6 +1,6 @@
 # Design
 
-Design 0.1, 2026-11-28. Updated 2026-11-29 with the results of the kind test and the `revisions` command.
+Design 0.1, 2026-11-28. Updated 2026-11-29 with the results of the kind test and the `revisions` and `doctor` commands.
 
 This document covers what the CLI does. [The architecture](architecture.md) covers how the code is organized.
 
@@ -25,6 +25,8 @@ Light for those who want it light, and full support for MCP clients and automate
 | `schema compare` | Print the JSON Schema of the `compare` output. | Implemented. |
 | `revisions` | List the revisions of a Deployment from its SERVER spans, oldest first, with the requests observed for each. | Implemented. Checked against `imbhd` 0.9.0 and on kind. |
 | `schema revisions` | Print the JSON Schema of the `revisions` output. | Implemented. |
+| `doctor` | Check that the SERVER spans of a Deployment record what `compare` needs, and name the traces of the spans that do not. | Implemented. Checked against `imbhd` 0.9.0 and on kind. |
+| `schema doctor` | Print the JSON Schema of the `doctor` output. | Implemented. |
 
 ```sh
 revgate compare \
@@ -53,7 +55,7 @@ revgate compare \
 ## Output contract
 
 - The command writes one JSON object to stdout and progress logs to stderr.
-- `schema/compare.v1.json` and `schema/revisions.v1.json` are the versioned JSON Schemas of the objects of `compare` and `revisions`. `schema_version` changes when a field or a status value changes meaning.
+- `schema/compare.v1.json`, `schema/revisions.v1.json`, and `schema/doctor.v1.json` are the versioned JSON Schemas of the objects of `compare`, `revisions`, and `doctor`. `schema_version` changes when a field or a status value changes meaning.
 - The command never prompts. It ends within `--timeout`, which is at most 24 hours. A longer value is an argument error.
 - A duration is a whole number and one unit: `ms`, `s`, `m`, or `h`, such as `500ms` or `2m`. The CLI parses it itself. The `humantime` crate that did this before has an unmaintained advisory, RUSTSEC-2026-0542.
 - `evidence` holds at most three traces, all from failed candidate requests. It is filled for every status, so a `pass` with a few failures still names them.
@@ -62,7 +64,9 @@ revgate compare \
 | --- | --- | --- |
 | 0 | `pass` | The 5xx rate rose by no more than `--max-delta-pp` percentage points. |
 | 0 | `ok` | `revisions` read the spans, including when none matched. |
+| 0 | `ok` | `doctor` found spans and every check passed. |
 | 1 | `regression` | The 5xx rate rose by more than `--max-delta-pp` percentage points. |
+| 1 | `checks_failed` | `doctor` found no span, or a check failed. |
 | 2 | none | A required argument is missing or malformed. stdout is empty. |
 | 3 | `inconclusive` | A revision has fewer spans than `--expected-per-revision`. `reason` is `insufficient_spans`, and the object reports expected and observed counts. |
 | 4 | `query_failed` | The IMBH request failed or the response could not be read. |
@@ -115,6 +119,55 @@ revgate revisions \
 - `schema/revisions.v1.json` is the JSON Schema of the output, and `revgate schema revisions` prints it.
 
 The CLI counts in Rust and not in SQL. `imbhd` 0.9.0 can group, count distinct spans, and take the minimum and the maximum, as the facts below show, so the counts alone could come from SQL. The rules of `compare` cannot: a status outside 100 to 599 or a row that conflicts with another row of the same span must fail the command and name the span. The CLI therefore selects one row per stored span, with `arrow_cast(start_time, 'Int64')` as the start in nanoseconds, and reuses the row parser of `compare`. The cost is a response that grows with the number of spans. A query without `--run-id` reads every span of the Deployment, and the CLI reads at most 256 MiB of response.
+
+## The doctor command
+
+`compare` reports `inconclusive` when a revision has fewer spans than expected. The cause can be a test that has not finished, or an app that does not record what `compare` filters on. `doctor` tells the two apart without SQL written by hand. It reads the spans that `compare` would read, minus the revision filter, and checks each one against the rules that `compare` applies.
+
+```sh
+revgate doctor \
+	--namespace demo --deployment checkout \
+	--run-id smoke-42 --route 'GET /checkout' \
+	--timeout 30s
+```
+
+```json
+{
+	"schema_version": 1,
+	"status": "checks_failed",
+	"truncated": false,
+	"checks": [
+		{"name": "spans_found", "result": "ok", "spans": 102},
+		{"name": "revision_hash", "result": "failed", "failing": 51, "trace_ids": ["049b40c2abc406a1c19308e914b1b11b", "1eb12c8ba6e46486ebf886a21d6887a7", "1f0078d0511f4bdac475744c66fbe67b"]},
+		{"name": "run_id", "result": "ok", "failing": 0, "trace_ids": []},
+		{"name": "status_code", "result": "ok", "failing": 0, "trace_ids": []},
+		{"name": "span_name", "result": "ok", "failing": 0, "trace_ids": []}
+	]
+}
+```
+
+| Check | A span passes when |
+| --- | --- |
+| `spans_found` | At least one SERVER span of the namespace and the Deployment matched, of the route when `--route` is given. |
+| `revision_hash` | The resource attribute `k8s.pod.label.pod-template-hash` is a revision that `--baseline` and `--candidate` accept. |
+| `run_id` | The span attribute `revgate.run_id` is a string. The check is listed only with `--run-id`. |
+| `status_code` | `http.response.status_code` is a whole number from 100 to 599, as `compare` reads it. |
+| `span_name` | The span name is `{method} {route}`: a method in capital letters, one space, and a route that starts with `/`. |
+
+- `--namespace` and `--deployment` are required. `--route` narrows the spans to one span name. With `--run-id`, the spans are those of the run and those without a run ID, so the `run_id` check counts the spans that the app sent without one. The spans of other runs are left out.
+- Each check reports how many spans break it and the first three distinct trace IDs of those spans, in lowercase order. A span counts once per `(trace_id, span_id)`, and rows of one span that differ fail the command with `query_failed`, as in `compare`.
+- The command sends one query. It does not poll, and the query is cut off at `--timeout` minus the closing reserve of `compare`.
+- A failed check is `"status":"checks_failed"` and exit code 1. Every check passing is `"status":"ok"` and exit code 0. A failed query is `query_failed` and exit code 4. An agent tells an app that records too little (1) from an IMBH that cannot answer (4) and from an app that is ready (0) by the exit code alone. Exit code 3 would read as "wait and try again", which a missing attribute never fixes, and exit code 1 already means that the gate found a problem.
+- No matching span is `checks_failed` with `spans_found` as the only check and `spans` 0. The other checks have nothing to check, and a missing span is the first thing to fix: the namespace, the Deployment name, the route, or the exporter.
+- `schema/doctor.v1.json` is the JSON Schema of the output, and `revgate schema doctor` prints it.
+
+The CLI checks in Rust and not in SQL. `imbhd` 0.9.0 can count the spans that break each rule and take one trace ID per rule, as the facts below show. The rules themselves are the domain types of the CLI: the characters of a revision, a whole status from 100 to 599, and the form of a route. Written again in SQL, they would be two copies that can disagree. `array_agg` returns its list as one string and not as a JSON array, and a boolean column arrives as the text `"true"`, so the examples would need a second parser. The CLI therefore selects one row per stored span, with each value reduced to what the check reads, and reuses the rule of `compare` for resent and conflicting rows.
+
+The response stays small:
+
+- The query orders the rows by `start_time`, latest first, and selects at most 10001. The CLI checks the first 10000 and sets `truncated` when a 10001st row exists. Against `imbhd` 0.9.0, 10001 rows were 1590160 bytes and the command took 0.12 s.
+- `left(name, 513)` and `left(revision, 64)` cut the two texts that the app chooses. Each limit is one character more than the longest value that the CLI accepts, so a cut value still fails its check.
+- The run ID arrives as 0 or 1, and the status as one number or null. No attribute JSON is selected.
 
 ## Kubernetes
 
@@ -198,6 +251,17 @@ Queries sent by hand with `curl` to the same image on 2026-11-29 showed more abo
 - `count(DISTINCT (hex(trace_id), hex(span_id)))` fails with `Only identifiers and literals are supported in tuples`.
 - `json_get_str(resource, '<missing key>')` is null, so `IS NOT NULL` is false and `IS NULL` is true for every span.
 
+Queries sent by hand with `curl` to the same image on 2026-11-29 showed what `doctor` relies on:
+
+- A boolean column, such as `x IS NOT NULL`, `regexp_like(...)`, `name LIKE ...`, `name ~ ...`, or `starts_with(...)`, arrives as the JSON string `"true"` or `"false"`. `CASE WHEN ... THEN 0 ELSE 1 END` arrives as a JSON integer.
+- `json_get_str(attributes, 'revgate.run_id')` is null for a run ID recorded as the integer 42.
+- `CASE WHEN abs(json_get_num(...)) < 1e300 THEN json_get_num(...) END` is null for `"NaN"` and `"-inf"`, which otherwise put the bare tokens `NaN` and `-inf` in the response. It keeps `200.0`, and a missing status stays null.
+- `substr` and `substring(... from ... for ...)` fail with status 400: `Substring could not be planned by registered expr planner`. `left(text, n)` works and counts characters, not bytes: a name of 605 characters and 1205 bytes became 513 characters and 1021 bytes. `left` of null is null, and `left` keeps control characters.
+- `character_length`, `octet_length`, `regexp_replace`, `strpos`, `split_part`, `upper`, `btrim`, and `to_hex` exist. `md5` does not.
+- `ORDER BY start_time DESC LIMIT n` returns the `n` latest spans.
+- `count(DISTINCT CASE WHEN <rule> THEN concat(hex(trace_id), hex(span_id)) END)` and `min(CASE WHEN <rule> THEN hex(trace_id) END)` work. `array_agg(DISTINCT hex(trace_id))` returns the text `[a, b]` and not a JSON array.
+- `doctor` checks spans with a missing hash, a missing run ID, a missing status, a word status, a `"NaN"` status, and a name without a route, each check failing alone, and 10100 spans give `truncated`, in `scripts/verify all`.
+
 ## TLS
 
 `--imbh-url` accepts `https://` in the default build, because `imbhd` has no TLS of its own and is often reached through a proxy that terminates TLS. The default feature `tls` turns on the `rustls` feature of ureq 3.5.2: rustls 0.23 with the ring cryptography provider and the Mozilla root certificates of `webpki-roots` 1.0, compiled into the binary.
@@ -248,6 +312,8 @@ Every revision differs from the one before only in an environment variable, `FAI
 The fourth row needs two revisions behind one Service at a known moment. The test sets `minReadySeconds: 3600` and `progressDeadlineSeconds: 3700`, then changes the template. With `maxSurge: 1` and `maxUnavailable: 0`, the controller starts one new Pod and keeps both old Pods until the new Pod has been ready for an hour. The test waits until the new Pod is ready, pauses the rollout with `kubectl rollout pause`, and probes `/healthz` through the Service until both revisions have answered. It then sends 200 requests, and kube-proxy splits them between the revisions. The OpenTelemetry SDK does not resend a span on request, so `scripts/kind-traffic.py resend` reads 20 stored spans of the run from `imbhd` and posts them again with the same trace ID, span ID, resource, and attributes. The test checks that `imbhd` holds 220 rows and that `compare` counts the 200 requests of the sender. A fifth journey checks the attributes of every span that the app stored for the first row.
 
 A sixth journey, `kind-revisions`, runs `revisions` on the paused rollout. It sends 20 requests of its own run before the template changes, while only the baseline serves, and 40 more while both revisions serve. `revisions` must list the baseline and then the candidate, with the tallies that the sender saw, and in the order of the `deployment.kubernetes.io/revision` annotations of the ReplicaSets that have ready Pods.
+
+A seventh journey, `kind-doctor`, runs `doctor` with the run ID and the route of a test run on the sample app, and every check must pass. The journey passes `--route`, because the readiness probe requests `/healthz` every second without `x-revgate-run-id`, so the app records those SERVER spans without a run ID, and the `run_id` check would count them.
 
 `tests/` runs these four rows against a fake `imbhd`, and `scripts/verify all` runs the first three against a real `imbhd` with spans that a script sends.
 

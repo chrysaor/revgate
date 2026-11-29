@@ -5,7 +5,7 @@ description: "Prove behavior of the revgate CLI by running the built binary agai
 
 # Verify revgate
 
-`revgate` is a command-line tool. Its user is an agent or a CI job that runs `revgate revisions` and `revgate compare` and reads one JSON object and an exit code. This skill runs the built binary against a real `imbhd` and keeps what it printed. Unit tests and the fake `imbhd` in `tests/` do not prove that the SQL runs on IMBH. A journey against the real server does.
+`revgate` is a command-line tool. Its user is an agent or a CI job that runs `revgate revisions`, `revgate compare`, and `revgate doctor` and reads one JSON object and an exit code. This skill runs the built binary against a real `imbhd` and keeps what it printed. Unit tests and the fake `imbhd` in `tests/` do not prove that the SQL runs on IMBH. A journey against the real server does.
 
 There are two paths, each behind one helper:
 
@@ -70,7 +70,7 @@ Send spans for one test run. Each item is `<revision>:<span count>:<5xx count>`:
 scripts/verify send smoke-1 aaaaaaaaaa:100:0 bbbbbbbbbb:100:10
 ```
 
-`send` writes SERVER spans named `GET /checkout` for namespace `demo` and Deployment `checkout`. It also sends a CLIENT span, a span on another route, and a span of another run, all with status 500, and it sends the first 20 spans a second time. A correct `compare` ignores all of them. An item may end in a mode. `:text` records every status as a string such as `"500"`. `:not-a-number` records the first status as the word `"five hundred"`. `:conflict`, as in `bbbbbbbbbb:100:0:conflict`, resends the first span of that revision with the other of the statuses 200 and 500, so `imbhd` holds two rows of one span that differ. Span IDs depend only on the run ID, the revision, and the index, so sending the same run again adds no new spans to the count.
+`send` writes SERVER spans named `GET /checkout` for namespace `demo` and Deployment `checkout`. It also sends a CLIENT span, a span on another route, and a span of another run, all with status 500, and it sends the first 20 spans a second time. A correct `compare` ignores all of them. An item may end in a mode. `:text` records every status as a string such as `"500"`. `:not-a-number` records the first status as the word `"five hundred"`. `:nan-status` records the first status as the string `"NaN"`. `:no-status` leaves out the first status, `:no-run-id` the run ID of the first span, and `:no-route` names the first span `GET`. `:no-hash` leaves out the `pod-template-hash` of every span of the item. `send --deployment <name> <run-id> ...` writes the spans for another Deployment, so the `doctor` journeys do not mix with the others. `:conflict`, as in `bbbbbbbbbb:100:0:conflict`, resends the first span of that revision with the other of the statuses 200 and 500, so `imbhd` holds two rows of one span that differ. Span IDs depend only on the run ID, the revision, and the index, so sending the same run again adds no new spans to the count.
 
 Run `compare` the way a user does. The helper adds `--imbh-url`:
 
@@ -94,7 +94,7 @@ Run every scripted journey:
 scripts/verify journeys
 ```
 
-It prints `PASS` or `FAIL` per journey and ends with `journeys: 25, failed: 0, image: ...`. The journeys are the features in `features/`. `scripts/verify all` runs `launch`, `journeys`, and `cleanup` in one step, and CI runs it on every pull request.
+It prints `PASS` or `FAIL` per journey and ends with `journeys: 39, failed: 0, image: ...`. The journeys are the features in `features/`. `scripts/verify all` runs `launch`, `journeys`, and `cleanup` in one step, and CI runs it on every pull request.
 
 ### On kind
 
@@ -104,7 +104,7 @@ scripts/verify-kind journeys
 
 The kind journeys drive the cluster the way a release does. Each step sets `FAIL_PERCENT` and `ROLLOUT` on the checkout Deployment with `kubectl set env`, waits for `kubectl rollout status` and for the Pods of every other revision to be deleted, and reads the new revision from the `pod-template-hash` label of the ReplicaSet. `scripts/kind-traffic.py send` then sends `GET /checkout?i=<n>` with the run ID and a `traceparent`, and logs the real status, the `x-revgate-revision` response header, and the trace ID of every request. After `compare`, `scripts/kind-traffic.py check` compares the tallies, the status, the exit code, `delta_pp`, and every `evidence` trace ID with that log. A difference is a `FAIL`.
 
-It ends with `journeys: 6, failed: 0, kubernetes: v1.37.0, node image: ...`. `scripts/verify-kind all` runs `launch`, `journeys`, and `cleanup`, and exits with the first failure. CI runs it for Kubernetes 1.37.0 and 1.35.8.
+It ends with `journeys: 7, failed: 0, kubernetes: v1.37.0, node image: ...`. `scripts/verify-kind all` runs `launch`, `journeys`, and `cleanup`, and exits with the first failure. CI runs it for Kubernetes 1.37.0 and 1.35.8.
 
 ## Evidence
 
@@ -158,7 +158,7 @@ Cleanup removes the two containers and the network that `launch` started. It ref
 - `scripts/verify` is the entry point of the container path. With no argument it prints its usage.
 - `scripts/send-spans.py <url> <run-id> <rev:count:5xx>...` encodes the OTLP protobuf request by hand and posts it to `/v1/traces`. `scripts/verify send` calls it.
 - `scripts/verify-kind` is the entry point of the kind path. With no argument it prints its usage.
-- `scripts/kind-traffic.py` sends requests to the sample app (`send`), waits for spans in `imbhd` (`wait`), posts stored spans again with their IDs (`resend`, which reuses the encoder of `send-spans.py`), times a command (`timed`), and compares a report or the stored spans with the sender log (`check`, `attributes`). `revisions` compares a `revisions` report with the counts and start times that `imbhd` computes itself, and optionally with a sender log and a ReplicaSet list. `scripts/verify` uses it too.
+- `scripts/kind-traffic.py` sends requests to the sample app (`send`), waits for spans in `imbhd` (`wait`), posts stored spans again with their IDs (`resend`, which reuses the encoder of `send-spans.py`), times a command (`timed`), and compares a report or the stored spans with the sender log (`check`, `attributes`). `revisions` compares a `revisions` report with the counts and start times that `imbhd` computes itself, and optionally with a sender log and a ReplicaSet list. `doctor` compares a `doctor` report with the expected checks and asks `imbhd` whether each named trace holds a span that breaks the rule. `scripts/verify` uses it too.
 - `scripts/check.sh` runs formatting, the comment check, clippy, and the tests. It needs no Docker.
 
 ## Rules that bound verification

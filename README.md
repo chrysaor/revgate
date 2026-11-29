@@ -8,7 +8,7 @@ You send the same test requests to both revisions. `revgate` reads the OpenTelem
 
 The tool stays small by default: it reads traces and needs no cluster access. What costs more, such as a Kubernetes mode or an MCP server for agents, is opt-in. See [the direction](docs/design.md#direction).
 
-The project is at an early stage. `compare` and `revisions` pass their tests against a fake `imbhd`, against a real `imbhd` 0.9.0 with spans that a script sends, and on kind clusters with Kubernetes 1.37.0 and 1.35.8, where a sample app on a real Deployment records the spans during rolling updates. See [the design](docs/design.md), [the architecture](docs/architecture.md), and [the tests](docs/testing.md).
+The project is at an early stage. `compare`, `revisions`, and `doctor` pass their tests against a fake `imbhd`, against a real `imbhd` 0.9.0 with spans that a script sends, and on kind clusters with Kubernetes 1.37.0 and 1.35.8, where a sample app on a real Deployment records the spans during rolling updates. See [the design](docs/design.md), [the architecture](docs/architecture.md), and [the tests](docs/testing.md).
 
 ## Why
 
@@ -173,6 +173,41 @@ env:
 ```
 
 [`examples/checkout`](examples/checkout) is a small Rust app that records all of these with the OpenTelemetry SDK, and [`deploy/kind/demo.yaml`](deploy/kind/demo.yaml) deploys it. An old Pod must keep serving for a few seconds after it is told to stop, because `kubectl rollout status` finishes before kube-proxy stops sending it requests. The sample Deployment uses a `preStop` sleep of 5 seconds.
+
+## Check what your app records
+
+When `compare` reports `inconclusive` and the test has sent every request, the spans may lack what `compare` filters on. `revgate doctor` reads the latest SERVER spans of the Deployment and checks each one, so you need no SQL to find what is missing.
+
+```sh
+revgate doctor \
+	--imbh-url http://127.0.0.1:4318 \
+	--namespace demo --deployment checkout \
+	--run-id smoke-42 --route 'GET /checkout' \
+	--timeout 30s
+```
+
+```json
+{
+	"schema_version": 1,
+	"status": "checks_failed",
+	"truncated": false,
+	"checks": [
+		{"name": "spans_found", "result": "ok", "spans": 51},
+		{"name": "revision_hash", "result": "ok", "failing": 0, "trace_ids": []},
+		{"name": "run_id", "result": "failed", "failing": 1, "trace_ids": ["5966c74dd387fecc7710b4aa6b933f14"]},
+		{"name": "status_code", "result": "ok", "failing": 0, "trace_ids": []},
+		{"name": "span_name", "result": "ok", "failing": 0, "trace_ids": []}
+	]
+}
+```
+
+- `spans_found` fails when no SERVER span of the namespace and the Deployment matched, of the route when `--route` is given. The other checks are then left out. Check the names and the exporter first.
+- `revision_hash`, `run_id`, `status_code`, and `span_name` check the attributes in [the table above](#what-your-app-must-record) and the span name. `run_id` is checked only with `--run-id`, and the spans are then those of the run and those without a run ID.
+- Each check names up to three trace IDs of the spans that break it. Look them up in IMBH to see the whole span.
+- The command reads at most the 10000 latest spans and sets `truncated` when there are more. Narrow it with `--run-id` and `--route`.
+- It exits with 0 when every check passes, 1 when a check fails or no span matches, 4 when the query fails, and 2 on an argument error.
+
+Print the JSON Schema of the output with `revgate schema doctor`. The same schema is in [`schema/doctor.v1.json`](schema/doctor.v1.json).
 
 ## Limits
 
