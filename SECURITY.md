@@ -8,7 +8,7 @@ Do not open a public issue for a vulnerability. A wrong verdict is a normal bug,
 
 ## Supported versions
 
-Security fixes go into the latest release. No version is released yet, so fixes go to `main`.
+Security fixes go into the latest release.
 
 ## Threat model
 

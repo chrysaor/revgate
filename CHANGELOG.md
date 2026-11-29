@@ -4,6 +4,8 @@ This file lists the notable changes in each release. The format follows [Keep a 
 
 ## Unreleased
 
+## 0.1.0 - 2026-11-29
+
 ### Added
 
 - `compare` reads SERVER spans of two revisions from IMBH and returns `pass`, `regression`, or `inconclusive` with exit codes 0, 1, and 3.
