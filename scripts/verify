@@ -214,13 +214,13 @@ run_compare() {
 run_revisions() {
 	dir="$1"
 	shift
-	printf 'revgate revisions --imbh-url %s' "$url" >"$dir/command.txt"
+	printf 'revgate revisions --imbh-url %s' "$target" >"$dir/command.txt"
 	for arg in "$@"; do
 		printf " '%s'" "$arg" >>"$dir/command.txt"
 	done
 	echo >>"$dir/command.txt"
 	set +e
-	"$bin" revisions --imbh-url "$url" "$@" >"$dir/stdout.json" 2>"$dir/stderr.txt"
+	"$bin" revisions --imbh-url "$target" "$@" >"$dir/stdout.json" 2>"$dir/stderr.txt"
 	code=$?
 	set -e
 	echo "$code" >"$dir/exit-code.txt"
@@ -359,6 +359,10 @@ journeys() {
 	journey tls-private-ca 0 '"status":"pass"' --run-id journey-pass --route 'GET /checkout' \
 		--imbh-ca-file "$tls_dir/ca.pem"
 	journey tls-untrusted-ca 4 'invalid peer certificate: UnknownIssuer' --run-id journey-pass --route 'GET /checkout'
+	revisions_journey tls-revisions-private-ca 0 '"revision":"aaaaaaaaaa","observed":100,"http_5xx":0' --deployment checkout \
+		--run-id journey-pass --route 'GET /checkout' --imbh-ca-file "$tls_dir/ca.pem"
+	revisions_journey tls-revisions-untrusted-ca 4 'invalid peer certificate: UnknownIssuer' --deployment checkout \
+		--run-id journey-pass --route 'GET /checkout'
 	target="$url"
 
 	count=$((count + 1))

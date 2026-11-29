@@ -331,7 +331,8 @@ fn argument_errors_exit_2_with_empty_stdout() {
         with(base_args(unreachable), "--timeout", "86401s"),
         with(base_args(unreachable), "--baseline", OLDER),
         base_args(Some("http://")),
-        base_args(Some("https://127.0.0.1:9")),
+        base_args(Some("https://")),
+        base_args(Some("ftp://127.0.0.1:9")),
     ];
     for args in cases {
         let output = run(&args);

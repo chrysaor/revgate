@@ -6,6 +6,7 @@
 
 - `tls-private-ca` judges spans through a proxy whose certificate a private CA signs, with `--imbh-ca-file`.
 - `tls-untrusted-ca` reports `query_failed` with `invalid peer certificate: UnknownIssuer` when the same proxy is reached without the CA file.
+- `tls-revisions-private-ca` and `tls-revisions-untrusted-ca` show the same two results for `revisions`.
 - `tls-wrong-host` reports `query_failed` with `not valid for name` when the certificate names another host.
 - `tls-stalled-handshake` ends within `--timeout` with `query_failed` when the server never answers the handshake.
 - `reject-ca-file` exits with code 2 when the CA file cannot be read, is larger than 1 MiB, or holds no PEM certificate.
