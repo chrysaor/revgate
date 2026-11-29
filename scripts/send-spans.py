@@ -50,9 +50,14 @@ def post(url, body):
         return response.status
 
 def main():
-    url, run_id = sys.argv[1], sys.argv[2]
+    args = sys.argv[1:]
+    deployment = "checkout"
+    if len(args) > 2 and args[1] == "--deployment":
+        deployment = args[2]
+        del args[1:3]
+    url, run_id = args[0], args[1]
     plan = {}
-    for item in sys.argv[3:]:
+    for item in args[2:]:
         revision, count, failures, *mode = item.split(":")
         plan[revision] = (int(count), int(failures), mode[0] if mode else "number")
     now = time.time_ns()
@@ -62,20 +67,28 @@ def main():
             "service.name": "checkout",
             "service.version": "1.4.2",
             "k8s.namespace.name": "demo",
-            "k8s.deployment.name": "checkout",
+            "k8s.deployment.name": deployment,
             "k8s.pod.label.pod-template-hash": revision,
         }
+        if mode == "no-hash":
+            del resource["k8s.pod.label.pod-template-hash"]
         spans, failed, resent = [], [], []
         for i in range(count):
             status = 500 if i < failures else 200
-            recorded = str(status) if mode == "text" else "five hundred" if mode == "not-a-number" and i == 0 else status
+            first = {"not-a-number": "five hundred", "nan-status": "NaN"}
+            recorded = str(status) if mode == "text" else first[mode] if mode in first and i == 0 else status
             attrs = {"revgate.run_id": run_id, "http.response.status_code": recorded, "http.request.method": "GET"}
-            body, trace_id = span(f"{run_id}/{revision}/{i}", "GET /checkout", SERVER, attrs, now + i)
+            if i == 0 and mode == "no-run-id":
+                del attrs["revgate.run_id"]
+            if i == 0 and mode == "no-status":
+                del attrs["http.response.status_code"]
+            name = "GET" if i == 0 and mode == "no-route" else "GET /checkout"
+            body, trace_id = span(f"{run_id}/{revision}/{i}", name, SERVER, attrs, now + i)
             spans.append(body)
             if i < 20:
                 if mode == "conflict" and i == 0:
                     attrs = dict(attrs, **{"http.response.status_code": 700 - status})
-                resent.append(span(f"{run_id}/{revision}/{i}", "GET /checkout", SERVER, attrs, now + i)[0])
+                resent.append(span(f"{run_id}/{revision}/{i}", name, SERVER, attrs, now + i)[0])
             if status == 500:
                 failed.append(trace_id)
         noise = [

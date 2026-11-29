@@ -274,6 +274,41 @@ def revisions(args):
     return checks.finish()
 
 
+BROKEN = {
+    "revision_hash": "json_get_str(resource, 'k8s.pod.label.pod-template-hash') IS NULL",
+    "run_id": "json_get_str(attributes, 'revgate.run_id') IS NULL",
+    "status_code": "coalesce(CASE WHEN abs(json_get_num(attributes, 'http.response.status_code')) < 1e300 "
+                   "THEN json_get_num(attributes, 'http.response.status_code') END NOT BETWEEN 100 AND 599, true)",
+    "span_name": "NOT (name ~ '^[A-Z]+ /')",
+}
+
+
+def doctor(args):
+    checks = Checks()
+    report = json.load(open(args.report))
+    exit_code = int(open(args.exit_code).read())
+    want_exit = {"ok": 0, "checks_failed": 1}[args.status]
+    checks.expect(report.get("status") == args.status, f"status is {report.get('status')}, want {args.status}")
+    checks.expect(exit_code == want_exit, f"exit code is {exit_code}, want {want_exit}")
+    listed = report.get("checks", [])
+    got = [f"{c.get('name')}={c.get('result')}:{c.get('spans', c.get('failing'))}" for c in listed]
+    checks.expect(got == args.check, f"checks are {got}, want {args.check}")
+    checks.expect(report.get("truncated") is args.truncated,
+                  f"truncated is {report.get('truncated')}, want {str(args.truncated).lower()}")
+    scope = (f"kind = 'SERVER' AND json_get_str(resource, 'k8s.namespace.name') = {sql_literal(args.namespace)} "
+             f"AND json_get_str(resource, 'k8s.deployment.name') = {sql_literal(args.deployment)}")
+    for entry in listed[1:]:
+        traces = entry.get("trace_ids", [])
+        failing = entry.get("failing", 0)
+        checks.expect(len(traces) == min(3, failing) and traces == sorted(set(traces)),
+                      f"{entry.get('name')}: trace_ids {traces} are min(3, {failing}) distinct IDs in order")
+        for trace_id in traces:
+            rows = query(args.imbh_url, f"SELECT count(*) AS n FROM spans WHERE {scope} "
+                                        f"AND hex(trace_id) = {sql_literal(trace_id)} AND {BROKEN[entry.get('name')]}")
+            checks.expect(rows[0]["n"] >= 1, f"{entry.get('name')}: imbhd holds a span of trace {trace_id} that breaks the rule")
+    return checks.finish()
+
+
 def main():
     parser = argparse.ArgumentParser(description="Drive the checkout app on kind and compare what the sender saw with revgate.")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -340,6 +375,17 @@ def main():
     p.add_argument("--replicasets", help="file of HASH REVISION READY lines from kubectl")
     p.add_argument("logs", nargs="*")
     p.set_defaults(func=revisions)
+
+    p = commands.add_parser("doctor", help="compare a revgate doctor report with the spans that imbhd holds")
+    p.add_argument("imbh_url")
+    p.add_argument("--report", required=True)
+    p.add_argument("--exit-code", required=True)
+    p.add_argument("--namespace", default="demo")
+    p.add_argument("--deployment", required=True)
+    p.add_argument("--status", required=True, choices=["ok", "checks_failed"])
+    p.add_argument("--check", action="append", default=[], help="<name>=<ok|failed>:<count>, in the order of the report")
+    p.add_argument("--truncated", action="store_true", help="IMBH holds more rows than doctor reads")
+    p.set_defaults(func=doctor)
 
     args = parser.parse_args()
     sys.exit(args.func(args) or 0)
