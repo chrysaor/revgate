@@ -13,7 +13,8 @@ use clap::{
 
 use crate::clickhouse::{self, Login, Table};
 use crate::domain::{
-    DeploymentName, Identifier, MaxDeltaPp, Namespace, Revision, Route, RunId, TraceId,
+    AttributeName, AttributeNames, DeploymentName, Identifier, MaxDeltaPp, Namespace,
+    REVISION_ATTRIBUTE, RUN_ID_ATTRIBUTE, Revision, Route, RunId, STATUS_ATTRIBUTE, TraceId,
 };
 use crate::report::text::{Rerun, StoreFlag};
 use crate::store::{CaCertificates, DoctorQuery, RevisionQuery, SpanQuery, TraceQuery};
@@ -149,7 +150,8 @@ pub enum StoreKind {
     Clickhouse,
 }
 
-/// Where the spans are read from.
+/// Where the spans are read from, and which of their attributes hold the revision, the run
+/// ID, and the status.
 #[derive(Debug, Args)]
 pub struct StoreArgs {
     /// The store of the spans.
@@ -189,6 +191,17 @@ pub struct StoreArgs {
     pub clickhouse_table: Identifier,
     #[arg(skip)]
     pub clickhouse_login: Login,
+    /// Resource attribute that holds the revision of a span, such as the `pod-template-hash`
+    /// label that the Collector `k8sattributes` processor adds to the spans of a Pod.
+    #[arg(long, env = "REVGATE_REVISION_ATTRIBUTE", value_name = "NAME", default_value = REVISION_ATTRIBUTE)]
+    pub revision_attribute: AttributeName,
+    /// Span attribute that holds the run ID of a request, a string.
+    #[arg(long, env = "REVGATE_RUN_ID_ATTRIBUTE", value_name = "NAME", default_value = RUN_ID_ATTRIBUTE)]
+    pub run_id_attribute: AttributeName,
+    /// Span attribute that holds the HTTP status code of a request, a number or a numeric
+    /// string.
+    #[arg(long, env = "REVGATE_STATUS_ATTRIBUTE", value_name = "NAME", default_value = STATUS_ATTRIBUTE)]
+    pub status_attribute: AttributeName,
 }
 
 impl StoreArgs {
@@ -196,6 +209,14 @@ impl StoreArgs {
         Table {
             database: self.clickhouse_database.clone(),
             table: self.clickhouse_table.clone(),
+        }
+    }
+
+    pub fn attributes(&self) -> AttributeNames {
+        AttributeNames {
+            revision: self.revision_attribute.clone(),
+            run_id: self.run_id_attribute.clone(),
+            status: self.status_attribute.clone(),
         }
     }
 }
@@ -528,8 +549,9 @@ impl Command {
     }
 }
 
-/// The flags of the trace store, as the argument ID and the flag.
-const STORE_FLAGS: [(&str, &str); 7] = [
+/// The flags of the trace store and of the attributes that it holds, as the argument ID and
+/// the flag.
+const STORE_FLAGS: [(&str, &str); 10] = [
     ("store", "--store"),
     ("imbh_url", "--imbh-url"),
     ("imbh_ca_file", "--imbh-ca-file"),
@@ -537,6 +559,9 @@ const STORE_FLAGS: [(&str, &str); 7] = [
     ("clickhouse_ca_file", "--clickhouse-ca-file"),
     ("clickhouse_database", "--clickhouse-database"),
     ("clickhouse_table", "--clickhouse-table"),
+    ("revision_attribute", "--revision-attribute"),
+    ("run_id_attribute", "--run-id-attribute"),
+    ("status_attribute", "--status-attribute"),
 ];
 
 /// The store flags given on the command line, in the order of `--help`. A value from the

@@ -431,6 +431,44 @@ fn argument_errors_exit_2_with_empty_stdout() {
 }
 
 #[test]
+fn the_attribute_flags_name_the_attributes_that_doctor_reads() {
+    let imbh = FakeImbh::serving(Vec::new());
+    let mut args = with(base_args(Some(&imbh.url)), "--run-id", "smoke-42");
+    args.extend(
+        [
+            "--revision-attribute",
+            "service.version",
+            "--run-id-attribute",
+            "test.run",
+            "--status-attribute",
+            "status",
+        ]
+        .map(String::from),
+    );
+
+    assert_eq!(run(&args).status.code(), Some(1));
+
+    let sql = imbh.first_sql();
+    for part in [
+        "left(json_get_str(resource, 'service.version'), 64) AS revision",
+        "CASE WHEN json_get_str(attributes, 'test.run') IS NULL THEN 0 ELSE 1 END AS has_run_id",
+        "CASE WHEN abs(json_get_num(attributes, 'status')) < 1e300 \
+         THEN json_get_num(attributes, 'status') END AS http_status",
+        "AND (json_get_str(attributes, 'test.run') IS NULL \
+         OR json_get_str(attributes, 'test.run') = 'smoke-42')",
+    ] {
+        assert!(sql.contains(part), "{part}: {sql}");
+    }
+    for default in [
+        "pod-template-hash",
+        "revgate.run_id",
+        "http.response.status_code",
+    ] {
+        assert!(!sql.contains(default), "{default}: {sql}");
+    }
+}
+
+#[test]
 fn imbh_receives_the_deployment_and_only_the_filters_given() {
     let columns = "hex(trace_id) AS trace_id, hex(span_id) AS span_id, \
                    left(name, 513) AS name, \

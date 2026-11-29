@@ -8,11 +8,11 @@ use std::collections::btree_map::Entry;
 use serde::{Deserialize, Deserializer};
 
 use crate::diagnosis::{ObservedSpan, ObservedSpans};
-use crate::domain::{HttpStatus, Revision, ServerSpan, SpanId, StartTime, TimedSpan, TraceId};
+use crate::domain::{
+    AttributeName, HttpStatus, Revision, ServerSpan, SpanId, StartTime, TimedSpan, TraceId,
+};
 use crate::store::{DOCTOR_ROW_LIMIT, QueryError};
 use crate::trace::{Exception, SpanKind, SpanStatus, TraceSpan};
-
-pub const STATUS_CODE_ATTRIBUTE: &str = "http.response.status_code";
 
 #[derive(Deserialize)]
 #[serde(untagged)]
@@ -93,31 +93,34 @@ pub struct Event {
     pub attributes: serde_json::Map<String, serde_json::Value>,
 }
 
-/// A status must be a whole number from 100 to 599.
+/// A status must be a whole number from 100 to 599. An error is the rest of a sentence
+/// whose subject is the status attribute.
 fn http_status(value: Option<f64>) -> Result<HttpStatus, String> {
-    let value = value.ok_or_else(|| {
-        format!("{STATUS_CODE_ATTRIBUTE} is missing, or is neither a number nor a numeric string")
-    })?;
+    let value =
+        value.ok_or(" is missing, or is neither a number nor a numeric string".to_owned())?;
     if value.fract() != 0.0 || !(0.0..=f64::from(u16::MAX)).contains(&value) {
-        return Err(format!(
-            "{STATUS_CODE_ATTRIBUTE} is not a whole number from 100 to 599: {value}"
-        ));
+        return Err(format!(" is not a whole number from 100 to 599: {value}"));
     }
-    HttpStatus::try_from(value as u16).map_err(|e| format!("{STATUS_CODE_ATTRIBUTE}: {e}"))
+    HttpStatus::try_from(value as u16).map_err(|e| format!(": {e}"))
 }
 
-fn parse_row(row: Row) -> Result<ServerSpan, String> {
+/// The status of a row that must have one. An error names the status attribute.
+fn required_status(attribute: &AttributeName, value: Option<f64>) -> Result<HttpStatus, String> {
+    http_status(value).map_err(|rest| format!("{attribute}{rest}"))
+}
+
+fn parse_row(status: &AttributeName, row: Row) -> Result<ServerSpan, String> {
     Ok(ServerSpan {
         trace_id: row.trace_id.parse::<TraceId>()?,
         span_id: row.span_id.parse::<SpanId>()?,
         revision: row.revision.parse::<Revision>()?,
-        http_status: http_status(row.http_status)?,
+        http_status: required_status(status, row.http_status)?,
     })
 }
 
-fn parse_timed_row(timed: TimedRow) -> Result<TimedSpan, String> {
+fn parse_timed_row(status: &AttributeName, timed: TimedRow) -> Result<TimedSpan, String> {
     Ok(TimedSpan {
-        span: parse_row(timed.row)?,
+        span: parse_row(status, timed.row)?,
         start_time: StartTime::from_unix_nanos(timed.start_ns),
     })
 }
@@ -177,16 +180,26 @@ fn distinct<R, T: PartialEq>(
 /// One span per `(trace_id, span_id)` of the rows of `compare`, ordered by those IDs. Rows
 /// that repeat a span with the same revision and status give one span. Rows that share the
 /// IDs and differ in revision or status are an error.
-pub fn spans(store: &str, rows: Vec<Row>) -> Result<Vec<ServerSpan>, QueryError> {
+pub fn spans(
+    store: &str,
+    status: &AttributeName,
+    rows: Vec<Row>,
+) -> Result<Vec<ServerSpan>, QueryError> {
     let ids = |span: &ServerSpan| (span.trace_id.clone(), span.span_id.clone());
-    distinct(store, rows, parse_row, ids, describe_span)
+    let parse = |row| parse_row(status, row);
+    distinct(store, rows, parse, ids, describe_span)
 }
 
 /// One span per `(trace_id, span_id)` of the rows of `revisions`, with the rules of `spans`.
 /// Rows of one span that differ in start time are also an error.
-pub fn timed_spans(store: &str, rows: Vec<TimedRow>) -> Result<Vec<TimedSpan>, QueryError> {
+pub fn timed_spans(
+    store: &str,
+    status: &AttributeName,
+    rows: Vec<TimedRow>,
+) -> Result<Vec<TimedSpan>, QueryError> {
     let ids = |timed: &TimedSpan| (timed.span.trace_id.clone(), timed.span.span_id.clone());
-    distinct(store, rows, parse_timed_row, ids, describe_timed_span)
+    let parse = |row| parse_timed_row(status, row);
+    distinct(store, rows, parse, ids, describe_timed_span)
 }
 
 fn parse_observed_row(row: ObservedRow) -> Result<ObservedSpan, String> {
@@ -275,6 +288,7 @@ fn exceptions(events: Vec<Event>) -> Vec<Exception> {
 }
 
 fn parse_trace_row<E>(
+    status: &AttributeName,
     row: TraceRow<E>,
     events: &impl Fn(E) -> Result<Vec<Event>, String>,
 ) -> Result<TraceSpan, String> {
@@ -294,7 +308,7 @@ fn parse_trace_row<E>(
         status_message: row.status_message,
         http_status: row
             .http_status
-            .map(|status| http_status(Some(status)))
+            .map(|value| required_status(status, Some(value)))
             .transpose()?,
         revision: row
             .revision
@@ -319,10 +333,11 @@ fn describe_trace_span(span: &TraceSpan) -> String {
 /// and differ in any field are an error. An error names no text that the app wrote.
 pub fn trace_spans<E>(
     store: &str,
+    status: &AttributeName,
     rows: Vec<TraceRow<E>>,
     events: impl Fn(E) -> Result<Vec<Event>, String>,
 ) -> Result<Vec<TraceSpan>, QueryError> {
     let ids = |span: &TraceSpan| (span.trace_id.clone(), span.span_id.clone());
-    let parse = |row| parse_trace_row(row, &events);
+    let parse = |row| parse_trace_row(status, row, &events);
     distinct(store, rows, parse, ids, describe_trace_span)
 }

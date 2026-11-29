@@ -351,6 +351,35 @@ fn argument_errors_exit_2_with_empty_stdout() {
 }
 
 #[test]
+fn the_attribute_flags_name_the_attributes_that_revisions_reads() {
+    let imbh = FakeImbh::serving(Vec::new());
+    let mut args = with(base_args(Some(&imbh.url)), "--run-id", "smoke-42");
+    args.extend(
+        [
+            "--revision-attribute",
+            "service.version",
+            "--run-id-attribute",
+            "test.run",
+            "--status-attribute",
+            "status",
+        ]
+        .map(String::from),
+    );
+
+    assert_eq!(run(&args).status.code(), Some(0));
+
+    let sql = imbh.first_sql();
+    for part in [
+        "json_get_str(resource, 'service.version') AS revision",
+        "json_get_num(attributes, 'status') AS http_status",
+        "AND json_get_str(resource, 'service.version') IS NOT NULL",
+        "AND json_get_str(attributes, 'test.run') = 'smoke-42'",
+    ] {
+        assert!(sql.contains(part), "{part}: {sql}");
+    }
+}
+
+#[test]
 fn imbh_receives_the_deployment_and_only_the_filters_given() {
     let columns = "hex(trace_id) AS trace_id, hex(span_id) AS span_id, \
                    json_get_str(resource, 'k8s.pod.label.pod-template-hash') AS revision, \

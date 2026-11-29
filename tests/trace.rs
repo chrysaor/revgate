@@ -387,6 +387,34 @@ fn imbh_receives_the_trace_id_as_a_binary_literal_in_lowercase() {
 }
 
 #[test]
+fn the_attribute_flags_name_the_attributes_that_trace_reads() {
+    let imbh = FakeImbh::serving(Vec::new());
+    let mut args = args(Some(&imbh.url), TRACE);
+    args.extend(
+        [
+            "--revision-attribute",
+            "service.version",
+            "--run-id-attribute",
+            "test.run",
+            "--status-attribute",
+            "status",
+        ]
+        .map(String::from),
+    );
+
+    assert_eq!(run(&args).status.code(), Some(6));
+
+    let sql = imbh.first_sql();
+    assert!(
+        sql.contains(
+            "json_get_num(attributes, 'status') AS http_status, \
+             json_get_str(resource, 'service.version') AS revision, events"
+        ),
+        "{sql}"
+    );
+}
+
+#[test]
 fn the_imbh_url_can_come_from_the_environment() {
     let imbh = FakeImbh::serving(vec![failing_root()]);
 

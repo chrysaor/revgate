@@ -12,7 +12,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
 use crate::diagnosis::ObservedSpans;
-use crate::domain::{Identifier, ServerSpan, TimedSpan};
+use crate::domain::{AttributeName, AttributeNames, Identifier, ServerSpan, TimedSpan};
 use crate::rows::{self, Event, ObservedRow, Row, TimedRow, TraceRow};
 use crate::store::{
     self, CaCertificates, DoctorQuery, QueryError, RevisionQuery, SpanQuery, TraceQuery, TraceStore,
@@ -69,31 +69,31 @@ pub fn param_value(value: &str) -> String {
 }
 
 const COMPARE_SQL: &str = "SELECT TraceId AS trace_id, SpanId AS span_id, \
-     ResourceAttributes['k8s.pod.label.pod-template-hash'] AS revision, \
-     SpanAttributes['http.response.status_code'] AS http_status \
+     ResourceAttributes[{revision_attribute:String}] AS revision, \
+     SpanAttributes[{status_attribute:String}] AS http_status \
      FROM {database:Identifier}.{table:Identifier} \
      WHERE SpanKind = 'Server' \
      AND SpanName = {route:String} \
      AND ResourceAttributes['k8s.namespace.name'] = {namespace:String} \
      AND ResourceAttributes['k8s.deployment.name'] = {deployment:String} \
-     AND SpanAttributes['revgate.run_id'] = {run_id:String} \
-     AND ResourceAttributes['k8s.pod.label.pod-template-hash'] IN ({baseline:String}, {candidate:String})";
+     AND SpanAttributes[{run_id_attribute:String}] = {run_id:String} \
+     AND ResourceAttributes[{revision_attribute:String}] IN ({baseline:String}, {candidate:String})";
 
 const REVISIONS_SQL: &str = "SELECT TraceId AS trace_id, SpanId AS span_id, \
-     ResourceAttributes['k8s.pod.label.pod-template-hash'] AS revision, \
-     SpanAttributes['http.response.status_code'] AS http_status, \
+     ResourceAttributes[{revision_attribute:String}] AS revision, \
+     SpanAttributes[{status_attribute:String}] AS http_status, \
      toUnixTimestamp64Nano(Timestamp) AS start_ns \
      FROM {database:Identifier}.{table:Identifier} \
      WHERE SpanKind = 'Server' \
      AND ResourceAttributes['k8s.namespace.name'] = {namespace:String} \
      AND ResourceAttributes['k8s.deployment.name'] = {deployment:String} \
-     AND mapContains(ResourceAttributes, 'k8s.pod.label.pod-template-hash')";
+     AND mapContains(ResourceAttributes, {revision_attribute:String})";
 
 const DOCTOR_SQL: &str = "SELECT TraceId AS trace_id, SpanId AS span_id, \
      leftUTF8(SpanName, 513) AS name, \
-     leftUTF8(ResourceAttributes['k8s.pod.label.pod-template-hash'], 64) AS revision, \
-     mapContains(SpanAttributes, 'revgate.run_id') AS has_run_id, \
-     SpanAttributes['http.response.status_code'] AS http_status \
+     leftUTF8(ResourceAttributes[{revision_attribute:String}], 64) AS revision, \
+     mapContains(SpanAttributes, {run_id_attribute:String}) AS has_run_id, \
+     SpanAttributes[{status_attribute:String}] AS http_status \
      FROM {database:Identifier}.{table:Identifier} \
      WHERE SpanKind = 'Server' \
      AND ResourceAttributes['k8s.namespace.name'] = {namespace:String} \
@@ -105,23 +105,26 @@ const TRACE_SQL: &str = "SELECT TraceId AS trace_id, SpanId AS span_id, \
      toUnixTimestamp64Nano(Timestamp) AS start_ns, \
      if(Duration < 9223372036854775808, Duration, 0) AS duration_ns, \
      upper(StatusCode) AS status_code, nullIf(StatusMessage, '') AS status_message, \
-     SpanAttributes['http.response.status_code'] AS http_status, \
-     if(mapContains(ResourceAttributes, 'k8s.pod.label.pod-template-hash'), \
-     ResourceAttributes['k8s.pod.label.pod-template-hash'], NULL) AS revision, \
+     SpanAttributes[{status_attribute:String}] AS http_status, \
+     if(mapContains(ResourceAttributes, {revision_attribute:String}), \
+     ResourceAttributes[{revision_attribute:String}], NULL) AS revision, \
      arrayZip(Events.Name, Events.Attributes) AS events \
      FROM {database:Identifier}.{table:Identifier} \
      WHERE TraceId = {trace_id:String}";
 
-const RUN_ID_FILTER: &str = " AND SpanAttributes['revgate.run_id'] = {run_id:String}";
+const RUN_ID_FILTER: &str = " AND SpanAttributes[{run_id_attribute:String}] = {run_id:String}";
 const ROUTE_FILTER: &str = " AND SpanName = {route:String}";
-const NO_OR_SAME_RUN_ID_FILTER: &str = " AND (NOT mapContains(SpanAttributes, 'revgate.run_id') \
-     OR SpanAttributes['revgate.run_id'] = {run_id:String})";
+const NO_OR_SAME_RUN_ID_FILTER: &str = " AND (NOT mapContains(SpanAttributes, {run_id_attribute:String}) \
+     OR SpanAttributes[{run_id_attribute:String}] = {run_id:String})";
 const DOCTOR_ORDER: &str = " ORDER BY Timestamp DESC LIMIT 10001";
 
 impl SpanQuery {
     /// The statement of this query for ClickHouse.
-    pub fn clickhouse_sql(&self, table: &Table) -> Statement {
+    pub fn clickhouse_sql(&self, table: &Table, attributes: &AttributeNames) -> Statement {
         Statement::new(table, &[COMPARE_SQL])
+            .with("revision_attribute", attributes.revision.as_str())
+            .with("run_id_attribute", attributes.run_id.as_str())
+            .with("status_attribute", attributes.status.as_str())
             .with("route", self.route.as_str())
             .with("namespace", self.namespace.as_str())
             .with("deployment", self.deployment.as_str())
@@ -133,7 +136,7 @@ impl SpanQuery {
 
 impl RevisionQuery {
     /// The statement of this query for ClickHouse.
-    pub fn clickhouse_sql(&self, table: &Table) -> Statement {
+    pub fn clickhouse_sql(&self, table: &Table, attributes: &AttributeNames) -> Statement {
         let run_id = self.run_id.as_ref().map(|run_id| run_id.as_str());
         let route = self.route.as_ref().map(|route| route.as_str());
         let parts = [
@@ -142,10 +145,14 @@ impl RevisionQuery {
             route.map_or("", |_| ROUTE_FILTER),
         ];
         let statement = Statement::new(table, &parts)
+            .with("revision_attribute", attributes.revision.as_str())
+            .with("status_attribute", attributes.status.as_str())
             .with("namespace", self.namespace.as_str())
             .with("deployment", self.deployment.as_str());
         let statement = match run_id {
-            Some(run_id) => statement.with("run_id", run_id),
+            Some(run_id) => statement
+                .with("run_id_attribute", attributes.run_id.as_str())
+                .with("run_id", run_id),
             None => statement,
         };
         match route {
@@ -157,7 +164,7 @@ impl RevisionQuery {
 
 impl DoctorQuery {
     /// The statement of this query for ClickHouse.
-    pub fn clickhouse_sql(&self, table: &Table) -> Statement {
+    pub fn clickhouse_sql(&self, table: &Table, attributes: &AttributeNames) -> Statement {
         let run_id = self.run_id.as_ref().map(|run_id| run_id.as_str());
         let route = self.route.as_ref().map(|route| route.as_str());
         let parts = [
@@ -167,6 +174,9 @@ impl DoctorQuery {
             DOCTOR_ORDER,
         ];
         let statement = Statement::new(table, &parts)
+            .with("revision_attribute", attributes.revision.as_str())
+            .with("run_id_attribute", attributes.run_id.as_str())
+            .with("status_attribute", attributes.status.as_str())
             .with("namespace", self.namespace.as_str())
             .with("deployment", self.deployment.as_str());
         let statement = match route {
@@ -182,8 +192,11 @@ impl DoctorQuery {
 
 impl TraceQuery {
     /// The statement of this query for ClickHouse.
-    pub fn clickhouse_sql(&self, table: &Table) -> Statement {
-        Statement::new(table, &[TRACE_SQL]).with("trace_id", self.trace_id.as_str())
+    pub fn clickhouse_sql(&self, table: &Table, attributes: &AttributeNames) -> Statement {
+        Statement::new(table, &[TRACE_SQL])
+            .with("revision_attribute", attributes.revision.as_str())
+            .with("status_attribute", attributes.status.as_str())
+            .with("trace_id", self.trace_id.as_str())
     }
 }
 
@@ -205,13 +218,13 @@ fn decode_rows<R: DeserializeOwned>(body: &str) -> Result<Vec<R>, QueryError> {
 }
 
 /// Parses a `FORMAT JSON` answer of `SpanQuery::clickhouse_sql` with `rows::spans`.
-pub fn parse_spans(body: &str) -> Result<Vec<ServerSpan>, QueryError> {
-    rows::spans(STORE, decode_rows::<Row>(body)?)
+pub fn parse_spans(status: &AttributeName, body: &str) -> Result<Vec<ServerSpan>, QueryError> {
+    rows::spans(STORE, status, decode_rows::<Row>(body)?)
 }
 
 /// Parses a `FORMAT JSON` answer of `RevisionQuery::clickhouse_sql` with `rows::timed_spans`.
-pub fn parse_timed_spans(body: &str) -> Result<Vec<TimedSpan>, QueryError> {
-    rows::timed_spans(STORE, decode_rows::<TimedRow>(body)?)
+pub fn parse_timed_spans(status: &AttributeName, body: &str) -> Result<Vec<TimedSpan>, QueryError> {
+    rows::timed_spans(STORE, status, decode_rows::<TimedRow>(body)?)
 }
 
 /// Parses a `FORMAT JSON` answer of `DoctorQuery::clickhouse_sql` with `rows::observed_spans`.
@@ -237,8 +250,13 @@ fn events(events: Events) -> Result<Vec<Event>, String> {
 }
 
 /// Parses a `FORMAT JSON` answer of `TraceQuery::clickhouse_sql` with `rows::trace_spans`.
-pub fn parse_trace_spans(body: &str) -> Result<Vec<TraceSpan>, QueryError> {
-    rows::trace_spans(STORE, decode_rows::<TraceRow<Events>>(body)?, events)
+pub fn parse_trace_spans(status: &AttributeName, body: &str) -> Result<Vec<TraceSpan>, QueryError> {
+    rows::trace_spans(
+        STORE,
+        status,
+        decode_rows::<TraceRow<Events>>(body)?,
+        events,
+    )
 }
 
 /// The base URL of the ClickHouse HTTP interface. It starts with `http://` or `https://`,
@@ -330,11 +348,13 @@ impl Login {
     }
 }
 
-/// The client of one ClickHouse HTTP interface.
+/// The client of one ClickHouse HTTP interface, and the attributes of its spans that hold
+/// what revgate reads.
 pub struct Client {
     agent: ureq::Agent,
     url: String,
     table: Table,
+    attributes: AttributeNames,
     login: Login,
 }
 
@@ -343,12 +363,14 @@ impl Client {
         url: &Url,
         ca_certificates: Option<&CaCertificates>,
         table: Table,
+        attributes: AttributeNames,
         login: Login,
     ) -> Self {
         Self {
             agent: store::agent(ca_certificates),
             url: format!("{}/", url.as_str().trim_end_matches('/')),
             table,
+            attributes,
             login,
         }
     }
@@ -379,7 +401,8 @@ impl TraceStore for Client {
     }
 
     fn spans(&self, query: &SpanQuery, timeout: Duration) -> Result<Vec<ServerSpan>, QueryError> {
-        parse_spans(&self.post(query.clickhouse_sql(&self.table), timeout)?)
+        let body = self.post(query.clickhouse_sql(&self.table, &self.attributes), timeout)?;
+        parse_spans(&self.attributes.status, &body)
     }
 
     fn timed_spans(
@@ -387,7 +410,8 @@ impl TraceStore for Client {
         query: &RevisionQuery,
         timeout: Duration,
     ) -> Result<Vec<TimedSpan>, QueryError> {
-        parse_timed_spans(&self.post(query.clickhouse_sql(&self.table), timeout)?)
+        let body = self.post(query.clickhouse_sql(&self.table, &self.attributes), timeout)?;
+        parse_timed_spans(&self.attributes.status, &body)
     }
 
     fn observed_spans(
@@ -395,7 +419,9 @@ impl TraceStore for Client {
         query: &DoctorQuery,
         timeout: Duration,
     ) -> Result<ObservedSpans, QueryError> {
-        parse_observed_spans(&self.post(query.clickhouse_sql(&self.table), timeout)?)
+        parse_observed_spans(
+            &self.post(query.clickhouse_sql(&self.table, &self.attributes), timeout)?,
+        )
     }
 
     fn trace_spans(
@@ -403,7 +429,8 @@ impl TraceStore for Client {
         query: &TraceQuery,
         timeout: Duration,
     ) -> Result<Vec<TraceSpan>, QueryError> {
-        parse_trace_spans(&self.post(query.clickhouse_sql(&self.table), timeout)?)
+        let body = self.post(query.clickhouse_sql(&self.table, &self.attributes), timeout)?;
+        parse_trace_spans(&self.attributes.status, &body)
     }
 }
 
@@ -455,15 +482,18 @@ mod tests {
 
     #[test]
     fn the_doctor_sql_reads_one_row_past_the_limit_and_one_character_past_each_bound() {
-        let sql = doctor_query(None, None).clickhouse_sql(&table()).sql;
+        let sql = doctor_query(None, None)
+            .clickhouse_sql(&table(), &AttributeNames::default())
+            .sql;
         assert!(sql.contains(&format!("LIMIT {} FORMAT JSON", DOCTOR_ROW_LIMIT + 1)));
         assert!(sql.contains("leftUTF8(SpanName, 513)"));
-        assert!(sql.contains("'k8s.pod.label.pod-template-hash'], 64)"));
+        assert!(sql.contains("[{revision_attribute:String}], 64)"));
     }
 
     #[test]
     fn the_doctor_filters_follow_the_where_clause_and_come_before_the_order() {
-        let statement = doctor_query(Some("smoke-42"), Some("GET /")).clickhouse_sql(&table());
+        let statement = doctor_query(Some("smoke-42"), Some("GET /"))
+            .clickhouse_sql(&table(), &AttributeNames::default());
         let sql = &statement.sql;
         let route = sql.find(ROUTE_FILTER).unwrap();
         let run_id = sql.find(NO_OR_SAME_RUN_ID_FILTER).unwrap();
@@ -471,7 +501,7 @@ mod tests {
         assert!(route < run_id);
         assert!(run_id < sql.find(DOCTOR_ORDER).unwrap());
         assert_eq!(
-            &statement.params[4..],
+            &statement.params[7..],
             [
                 ("route", "GET /".to_owned()),
                 ("run_id", "smoke-42".to_owned())
@@ -512,7 +542,13 @@ mod tests {
     #[test]
     fn a_client_queries_the_root_path_of_the_url() {
         for url in ["http://clickhouse:8123", "http://clickhouse:8123/"] {
-            let client = Client::new(&url.parse().unwrap(), None, table(), Login::default());
+            let client = Client::new(
+                &url.parse().unwrap(),
+                None,
+                table(),
+                AttributeNames::default(),
+                Login::default(),
+            );
             assert_eq!(client.url, "http://clickhouse:8123/");
         }
     }
@@ -561,7 +597,7 @@ mod tests {
             "trace_id": "A".repeat(32), "span_id": "1".repeat(16),
             "revision": "rev", "http_status": "503"
         }]));
-        let spans = parse_spans(&body).unwrap();
+        let spans = parse_spans(&AttributeNames::default().status, &body).unwrap();
         assert_eq!(spans.len(), 1);
         assert_eq!(spans[0].trace_id.as_str(), "a".repeat(32));
         assert_eq!(spans[0].http_status.code(), 503);
@@ -570,7 +606,9 @@ mod tests {
     #[test]
     fn an_answer_that_is_not_an_object_with_data_is_an_error_that_names_clickhouse() {
         for body in ["[]", "{}", "not json", "{\"data\": {}}"] {
-            let error = parse_spans(body).unwrap_err().to_string();
+            let error = parse_spans(&AttributeNames::default().status, body)
+                .unwrap_err()
+                .to_string();
             assert!(
                 error.starts_with("ClickHouse response is not a JSON answer of span rows: "),
                 "{error}"
@@ -607,7 +645,7 @@ mod tests {
                 ["exception", {}],
             ],
         }]));
-        let spans = parse_trace_spans(&body).unwrap();
+        let spans = parse_trace_spans(&AttributeNames::default().status, &body).unwrap();
         assert_eq!(spans.len(), 1);
         let span = &spans[0];
         assert_eq!(span.trace_id, "a".repeat(32).parse::<TraceId>().unwrap());
@@ -643,7 +681,10 @@ mod tests {
                 "duration_ns": 3, "status_code": "UNSET", "status_message": null,
                 "http_status": "", "revision": null, "events": events,
             }]));
-            assert!(parse_trace_spans(&body).is_err(), "{body}");
+            assert!(
+                parse_trace_spans(&AttributeNames::default().status, &body).is_err(),
+                "{body}"
+            );
         }
     }
 }
@@ -686,6 +727,19 @@ mod properties {
 
     fn table() -> impl Strategy<Value = Table> {
         (identifier(), identifier()).prop_map(|(database, table)| Table { database, table })
+    }
+
+    fn attribute_names() -> impl Strategy<Value = AttributeNames> {
+        let name = || "[A-Za-z0-9./_-]{1,40}".prop_map(|s| s.parse::<AttributeName>().unwrap());
+        (name(), name(), name()).prop_map(|(revision, run_id, status)| AttributeNames {
+            revision,
+            run_id,
+            status,
+        })
+    }
+
+    fn store() -> impl Strategy<Value = (Table, AttributeNames)> {
+        (table(), attribute_names())
     }
 
     fn span_query() -> impl Strategy<Value = SpanQuery> {
@@ -733,14 +787,22 @@ mod properties {
 
     fn statements() -> impl Strategy<Value = (Statement, Statement)> {
         prop_oneof![
-            (span_query(), table(), table())
-                .prop_map(|(q, a, b)| (q.clickhouse_sql(&a), q.clickhouse_sql(&b))),
-            (revision_query(), table(), table())
-                .prop_map(|(q, a, b)| (q.clickhouse_sql(&a), q.clickhouse_sql(&b))),
-            (doctor_query(), table(), table())
-                .prop_map(|(q, a, b)| (q.clickhouse_sql(&a), q.clickhouse_sql(&b))),
-            (trace_query(), table(), table())
-                .prop_map(|(q, a, b)| (q.clickhouse_sql(&a), q.clickhouse_sql(&b))),
+            (span_query(), store(), store()).prop_map(|(q, (a, x), (b, y))| (
+                q.clickhouse_sql(&a, &x),
+                q.clickhouse_sql(&b, &y)
+            )),
+            (revision_query(), store(), store()).prop_map(|(q, (a, x), (b, y))| (
+                q.clickhouse_sql(&a, &x),
+                q.clickhouse_sql(&b, &y)
+            )),
+            (doctor_query(), store(), store()).prop_map(|(q, (a, x), (b, y))| (
+                q.clickhouse_sql(&a, &x),
+                q.clickhouse_sql(&b, &y)
+            )),
+            (trace_query(), store(), store()).prop_map(|(q, (a, x), (b, y))| (
+                q.clickhouse_sql(&a, &x),
+                q.clickhouse_sql(&b, &y)
+            )),
         ]
     }
 
@@ -778,22 +840,33 @@ mod properties {
         }
 
         #[test]
-        fn the_sql_of_a_query_is_the_same_text_for_any_table(
+        fn the_sql_of_a_query_is_the_same_text_for_any_table_and_any_attribute_names(
             (one, other) in statements(),
         ) {
             prop_assert_eq!(&one.sql, &other.sql);
-            prop_assert_eq!(&one.params[2..], &other.params[2..]);
+            let names = |s: &Statement| s.params.iter().map(|(name, _)| *name).collect::<Vec<_>>();
+            prop_assert_eq!(names(&one), names(&other));
+            let store = ["database", "table", "revision_attribute", "run_id_attribute", "status_attribute"];
+            let values = |s: &Statement| {
+                s.params.iter().filter(|(name, _)| !store.contains(name)).cloned().collect::<Vec<_>>()
+            };
+            prop_assert_eq!(values(&one), values(&other));
         }
 
         #[test]
-        fn the_sql_of_compare_is_one_text_for_every_value(a in span_query(), b in span_query(), t in table()) {
-            let (one, other) = (a.clickhouse_sql(&t), b.clickhouse_sql(&t));
+        fn the_sql_of_compare_is_one_text_for_every_value(
+            a in span_query(), b in span_query(), (t, n) in store(),
+        ) {
+            let (one, other) = (a.clickhouse_sql(&t, &n), b.clickhouse_sql(&t, &n));
             prop_assert_eq!(&one.sql, &other.sql);
             prop_assert_eq!(
                 one.params,
                 vec![
                     ("database", t.database.as_str().to_owned()),
                     ("table", t.table.as_str().to_owned()),
+                    ("revision_attribute", n.revision.as_str().to_owned()),
+                    ("run_id_attribute", n.run_id.as_str().to_owned()),
+                    ("status_attribute", n.status.as_str().to_owned()),
                     ("route", a.route.as_str().to_owned()),
                     ("namespace", a.namespace.as_str().to_owned()),
                     ("deployment", a.deployment.as_str().to_owned()),
@@ -806,28 +879,33 @@ mod properties {
 
         #[test]
         fn the_sql_of_revisions_depends_only_on_which_filters_are_given(
-            a in revision_query(), b in revision_query(), t in table(),
+            a in revision_query(), b in revision_query(), (t, n) in store(),
         ) {
-            let (one, other) = (a.clickhouse_sql(&t), b.clickhouse_sql(&t));
+            let (one, other) = (a.clickhouse_sql(&t, &n), b.clickhouse_sql(&t, &n));
             let same_filters = a.run_id.is_some() == b.run_id.is_some()
                 && a.route.is_some() == b.route.is_some();
             prop_assert_eq!(one.sql == other.sql, same_filters);
             let mut expected = vec![
                 ("database", t.database.as_str().to_owned()),
                 ("table", t.table.as_str().to_owned()),
+                ("revision_attribute", n.revision.as_str().to_owned()),
+                ("status_attribute", n.status.as_str().to_owned()),
                 ("namespace", a.namespace.as_str().to_owned()),
                 ("deployment", a.deployment.as_str().to_owned()),
             ];
-            expected.extend(a.run_id.as_ref().map(|r| ("run_id", r.as_str().to_owned())));
+            if let Some(run_id) = &a.run_id {
+                expected.push(("run_id_attribute", n.run_id.as_str().to_owned()));
+                expected.push(("run_id", run_id.as_str().to_owned()));
+            }
             expected.extend(a.route.as_ref().map(|r| ("route", r.as_str().to_owned())));
             prop_assert_eq!(one.params, expected);
         }
 
         #[test]
         fn the_sql_of_doctor_depends_only_on_which_filters_are_given(
-            a in doctor_query(), b in doctor_query(), t in table(),
+            a in doctor_query(), b in doctor_query(), (t, n) in store(),
         ) {
-            let (one, other) = (a.clickhouse_sql(&t), b.clickhouse_sql(&t));
+            let (one, other) = (a.clickhouse_sql(&t, &n), b.clickhouse_sql(&t, &n));
             let same_filters = a.run_id.is_some() == b.run_id.is_some()
                 && a.route.is_some() == b.route.is_some();
             prop_assert_eq!(one.sql == other.sql, same_filters);
@@ -838,8 +916,10 @@ mod properties {
         }
 
         #[test]
-        fn the_sql_of_trace_carries_the_trace_id_as_a_parameter(q in trace_query(), t in table()) {
-            let statement = q.clickhouse_sql(&t);
+        fn the_sql_of_trace_carries_the_trace_id_as_a_parameter(
+            q in trace_query(), (t, n) in store(),
+        ) {
+            let statement = q.clickhouse_sql(&t, &n);
             let sql = format!("{TRACE_SQL} FORMAT JSON");
             prop_assert_eq!(&statement.sql, &sql);
             prop_assert_eq!(
@@ -876,9 +956,9 @@ mod properties {
 
         #[test]
         fn parse_trace_spans_never_panics_on_any_text(body in any::<String>()) {
-            let _ = parse_trace_spans(&body);
-            let _ = parse_spans(&body);
-            let _ = parse_timed_spans(&body);
+            let _ = parse_trace_spans(&AttributeNames::default().status, &body);
+            let _ = parse_spans(&AttributeNames::default().status, &body);
+            let _ = parse_timed_spans(&AttributeNames::default().status, &body);
             let _ = parse_observed_spans(&body);
         }
     }

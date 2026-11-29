@@ -513,6 +513,137 @@ fn imbh_receives_a_post_to_api_query_naming_the_route_and_run() {
     );
 }
 
+fn with_attribute_flags(mut args: Vec<String>) -> Vec<String> {
+    args.extend(
+        [
+            "--revision-attribute",
+            "k8s.pod.label.app.kubernetes.io/version",
+            "--run-id-attribute",
+            "test.run",
+            "--status-attribute",
+            "status",
+        ]
+        .map(String::from),
+    );
+    args
+}
+
+fn columns_and_filters(sql: &str) -> (String, String) {
+    let (columns, filters) = sql
+        .strip_prefix("SELECT ")
+        .and_then(|rest| rest.split_once(" FROM spans "))
+        .unwrap();
+    (columns.to_owned(), filters.to_owned())
+}
+
+#[test]
+fn the_attribute_flags_name_the_attributes_that_imbh_reads() {
+    let mut spans = rows(BASELINE, 100, |_| false);
+    spans.extend(rows(CANDIDATE, 100, |_| false));
+    let imbh = FakeImbh::serving(spans);
+
+    let output = run(&with_attribute_flags(base_args(Some(&imbh.url))));
+
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let (columns, filters) = columns_and_filters(&imbh.first_sql());
+    assert_eq!(
+        columns,
+        "hex(trace_id) AS trace_id, hex(span_id) AS span_id, \
+         json_get_str(resource, 'k8s.pod.label.app.kubernetes.io/version') AS revision, \
+         json_get_num(attributes, 'status') AS http_status"
+    );
+    assert!(
+        filters.contains("AND json_get_str(attributes, 'test.run') = 'smoke-42'"),
+        "{filters}"
+    );
+    assert!(
+        filters.contains(&format!(
+            "AND json_get_str(resource, 'k8s.pod.label.app.kubernetes.io/version') IN ('{BASELINE}', '{CANDIDATE}')"
+        )),
+        "{filters}"
+    );
+    for default in [
+        "k8s.pod.label.pod-template-hash",
+        "revgate.run_id",
+        "http.response.status_code",
+    ] {
+        assert!(!filters.contains(default), "{default}: {filters}");
+    }
+}
+
+#[test]
+fn the_attribute_names_can_come_from_the_environment() {
+    let mut spans = rows(BASELINE, 100, |_| false);
+    spans.extend(rows(CANDIDATE, 100, |_| false));
+    let imbh = FakeImbh::serving(spans);
+
+    let output = run_with_env(
+        &base_args(Some(&imbh.url)),
+        &[
+            ("REVGATE_REVISION_ATTRIBUTE", "service.version"),
+            ("REVGATE_RUN_ID_ATTRIBUTE", "test.run"),
+            ("REVGATE_STATUS_ATTRIBUTE", "http.status_code"),
+        ],
+    );
+
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let (columns, filters) = columns_and_filters(&imbh.first_sql());
+    assert!(
+        columns.contains("json_get_str(resource, 'service.version') AS revision"),
+        "{columns}"
+    );
+    assert!(
+        columns.contains("json_get_num(attributes, 'http.status_code') AS http_status"),
+        "{columns}"
+    );
+    assert!(
+        filters.contains("json_get_str(attributes, 'test.run') = 'smoke-42'"),
+        "{filters}"
+    );
+}
+
+#[test]
+fn an_attribute_name_outside_the_rule_is_an_argument_error_with_exit_2() {
+    let imbh = FakeImbh::serving(Vec::new());
+    for flag in [
+        "--revision-attribute",
+        "--run-id-attribute",
+        "--status-attribute",
+    ] {
+        for name in ["", "a b", "x') OR 1=1 --", "a[0]", "caf\u{e9}"] {
+            let mut args = base_args(Some(&imbh.url));
+            args.extend([flag.to_owned(), name.to_owned()]);
+
+            let output = run(&args);
+
+            assert_eq!(output.status.code(), Some(2), "{flag} {name:?}");
+            assert!(output.stdout.is_empty(), "{flag} {name:?}");
+        }
+    }
+    assert_eq!(imbh.request_count(), 0);
+}
+
+#[test]
+fn a_missing_status_names_the_status_attribute_that_the_flag_chose() {
+    let mut spans = rows(BASELINE, 100, |_| false);
+    spans.extend(rows(CANDIDATE, 99, |_| false));
+    spans.push(row(CANDIDATE, 99, json!(null)));
+    let imbh = FakeImbh::serving(spans);
+    let mut args = base_args(Some(&imbh.url));
+    args.extend(["--status-attribute".to_owned(), "status".to_owned()]);
+
+    let output = run(&args);
+
+    assert_eq!(output.status.code(), Some(4));
+    let report = json_stdout(&output);
+    let error = report["error"].as_str().unwrap();
+    assert!(
+        error.contains(": status is missing, or is neither a number nor a numeric string"),
+        "{error}"
+    );
+    assert!(!error.contains("http.response.status_code"), "{error}");
+}
+
 #[test]
 fn schema_compare_prints_the_schema_with_every_status() {
     let output = run(&["schema".to_owned(), "compare".to_owned()]);
@@ -1259,6 +1390,29 @@ mod text {
         let bad = run_with_env(&args, &[("REVGATE_OUTPUT", "yaml")]);
         assert_eq!(bad.status.code(), Some(2));
         assert!(bad.stdout.is_empty());
+    }
+
+    #[test]
+    fn the_next_command_repeats_the_attribute_flags_of_the_command_line_only() {
+        let mut spans = rows(BASELINE, 100, |_| false);
+        spans.extend(rows(CANDIDATE, 100, |i| i == 3));
+        let imbh = FakeImbh::serving(spans);
+        let mut args = with_output(&base_args(None), "text");
+        args.extend(["--status-attribute".to_owned(), "status".to_owned()]);
+
+        let text = text_stdout(&run_with_env(
+            &args,
+            &[
+                ("REVGATE_IMBH_URL", &imbh.url),
+                ("REVGATE_RUN_ID_ATTRIBUTE", "test.run"),
+            ],
+        ));
+
+        let id = trace_id(CANDIDATE, 3);
+        assert_eq!(
+            next_commands(&text),
+            [format!("revgate trace {id} --status-attribute status")]
+        );
     }
 
     #[test]
