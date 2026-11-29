@@ -363,6 +363,7 @@ fn a_slow_imbh_is_a_query_failure_with_exit_4_within_the_timeout() {
     });
     let args = with(base_args(Some(&imbh.url)), "--timeout", "3s");
 
+    common::warm_up();
     let started = Instant::now();
     let output = run(&args);
     let elapsed = started.elapsed();

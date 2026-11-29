@@ -14,10 +14,10 @@ report() {
 	fi
 }
 
-report "the core depends on the shell (crate::cli, crate::imbh):" \
-	"$(grep -nE 'crate::(cli|imbh)' $core || true)"
-report "the core depends on an I/O crate (clap, ureq):" \
-	"$(grep -nE '^use (clap|ureq)|(clap|ureq)::' $core || true)"
+report "the core depends on the shell (crate::cli, crate::imbh, crate::cluster):" \
+	"$(grep -nE 'crate::(cli|imbh|cluster)' $core || true)"
+report "the core depends on an I/O crate (clap, ureq, kube, k8s_openapi, tokio):" \
+	"$(grep -nE '^use (clap|ureq|kube|k8s_openapi|tokio)|(clap|ureq|kube|k8s_openapi|tokio)::' $core || true)"
 report "the core does I/O (std::net, fs, io, env, process, thread, time, print macros):" \
 	"$(grep -nE 'std::(net|fs|io|env|process|thread|time)|e?println!|e?print!|dbg!' $core || true)"
 report "src/domain.rs depends on another module of this crate:" \
