@@ -2,16 +2,16 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/chrysaor/revgate/blob/main/schema/revisions.v1.json",
   "title": "revgate revisions output",
-  "description": "The single JSON object that `revgate revisions` writes to stdout. Exit codes: 0 ok, 4 query_failed. Exit code 5 means that revgate could not write this object.",
+  "description": "The single JSON object that `revgate revisions` writes to stdout. Exit codes: 0 ok, 4 query_failed, 7 cluster_failed. Exit code 5 means that revgate could not write this object.",
   "type": "object",
   "required": ["schema_version", "status"],
   "properties": {
     "schema_version": { "const": 1 },
-    "status": { "enum": ["ok", "query_failed"] }
+    "status": { "enum": ["ok", "query_failed", "cluster_failed"] }
   },
   "oneOf": [
     {
-      "description": "The query succeeded. The list is empty when no SERVER span matched.",
+      "description": "The query succeeded without the Kubernetes mode. The list is empty when no SERVER span matched.",
       "type": "object",
       "required": ["schema_version", "status", "revisions"],
       "additionalProperties": false,
@@ -26,28 +26,57 @@
       }
     },
     {
-      "description": "The IMBH request failed, answered with a non-2xx status, or returned rows that could not be parsed.",
+      "description": "The query and the Kubernetes API requests succeeded in the Kubernetes mode, --cluster or REVGATE_CLUSTER.",
+      "type": "object",
+      "required": ["schema_version", "status", "revisions", "without_spans"],
+      "additionalProperties": false,
+      "properties": {
+        "schema_version": { "const": 1 },
+        "status": { "const": "ok" },
+        "revisions": {
+          "description": "One entry per revision that served SERVER spans, ordered by first_seen and then by revision, as without the Kubernetes mode.",
+          "type": "array",
+          "items": { "$ref": "#/$defs/cluster_revision" }
+        },
+        "without_spans": {
+          "description": "The ReplicaSets of the Deployment whose revision served no matching SERVER span, ordered by replica_set.revision and then by revision.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["revision", "replica_set"],
+            "additionalProperties": false,
+            "properties": {
+              "revision": { "$ref": "#/$defs/hash" },
+              "replica_set": { "$ref": "#/$defs/replica_set" }
+            }
+          }
+        }
+      }
+    },
+    {
+      "description": "query_failed: the IMBH request failed, answered with a non-2xx status, or returned rows that could not be parsed. cluster_failed: in the Kubernetes mode, the kubeconfig could not be read, a Kubernetes API request failed or did not answer in time, the Deployment does not exist, or a ReplicaSet of it could not be read.",
       "type": "object",
       "required": ["schema_version", "status", "error"],
       "additionalProperties": false,
       "properties": {
         "schema_version": { "const": 1 },
-        "status": { "const": "query_failed" },
+        "status": { "enum": ["query_failed", "cluster_failed"] },
         "error": { "type": "string" }
       }
     }
   ],
   "$defs": {
-    "revision": {
+    "hash": {
+      "description": "The pod-template-hash label of the revision, the value that compare takes as --baseline or --candidate.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9._-]{1,63}$"
+    },
+    "spans": {
+      "description": "The tally and the start times of a revision that served SERVER spans.",
       "type": "object",
       "required": ["revision", "observed", "http_5xx", "first_seen", "last_seen"],
-      "additionalProperties": false,
       "properties": {
-        "revision": {
-          "description": "The pod-template-hash label of the revision, the value that compare takes as --baseline or --candidate.",
-          "type": "string",
-          "pattern": "^[A-Za-z0-9._-]{1,63}$"
-        },
+        "revision": { "$ref": "#/$defs/hash" },
         "observed": {
           "description": "Distinct SERVER spans, counted once per (trace_id, span_id).",
           "type": "integer",
@@ -65,6 +94,47 @@
         "last_seen": {
           "description": "The start time of the latest span of the revision.",
           "$ref": "#/$defs/timestamp"
+        }
+      }
+    },
+    "revision": {
+      "$ref": "#/$defs/spans",
+      "unevaluatedProperties": false
+    },
+    "cluster_revision": {
+      "$ref": "#/$defs/spans",
+      "required": ["replica_set"],
+      "properties": {
+        "replica_set": {
+          "description": "The ReplicaSet of the Deployment that carries this pod-template-hash, or null when the cluster has none, such as an old ReplicaSet that the revision history limit removed.",
+          "oneOf": [
+            { "$ref": "#/$defs/replica_set" },
+            { "type": "null" }
+          ]
+        }
+      },
+      "unevaluatedProperties": false
+    },
+    "replica_set": {
+      "description": "What the Kubernetes API reported about the ReplicaSet when revisions read it.",
+      "type": "object",
+      "required": ["revision", "replicas", "ready_replicas"],
+      "additionalProperties": false,
+      "properties": {
+        "revision": {
+          "description": "The deployment.kubernetes.io/revision annotation of the ReplicaSet. Each new Pod template of the Deployment gets the next number, and a template that comes back, as after kubectl rollout undo, gets a new one.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "replicas": {
+          "description": "spec.replicas: the Pods that the Deployment wants of this revision. 0 for a revision that the rollout scaled down.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "ready_replicas": {
+          "description": "status.readyReplicas: the Pods of this revision that are ready. 0 when the API leaves it out.",
+          "type": "integer",
+          "minimum": 0
         }
       }
     },

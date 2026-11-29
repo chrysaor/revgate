@@ -6,7 +6,7 @@ use std::num::NonZeroU64;
 use serde::Serialize;
 
 use crate::diagnosis::{Check, Diagnosis};
-use crate::domain::{MaxDeltaPp, RevisionSummary, RevisionTally};
+use crate::domain::{ClusterView, MaxDeltaPp, ReplicaSetState, RevisionSummary, RevisionTally};
 use crate::trace::{SpanKind, SpanStatus, TraceView};
 use crate::verdict::{Evidence, InconclusiveReason, Verdict};
 
@@ -28,6 +28,7 @@ pub enum Status {
     QueryFailed,
     ChecksFailed,
     NotFound,
+    ClusterFailed,
 }
 
 impl Status {
@@ -39,7 +40,7 @@ impl Status {
         Status::QueryFailed,
     ];
     /// The statuses that `revisions` reports.
-    pub const REVISIONS: [Status; 2] = [Status::Ok, Status::QueryFailed];
+    pub const REVISIONS: [Status; 3] = [Status::Ok, Status::QueryFailed, Status::ClusterFailed];
     /// The statuses that `doctor` reports.
     pub const DOCTOR: [Status; 3] = [Status::Ok, Status::ChecksFailed, Status::QueryFailed];
     /// The statuses that `trace` reports.
@@ -54,6 +55,7 @@ impl Status {
             Status::QueryFailed => 4,
             Status::ChecksFailed => 1,
             Status::NotFound => 6,
+            Status::ClusterFailed => 7,
         }
     }
 }
@@ -109,6 +111,34 @@ pub struct RevisionsOutput {
 }
 
 #[derive(Debug, Serialize)]
+struct ReplicaSetOutput {
+    revision: u64,
+    replicas: u32,
+    ready_replicas: u32,
+}
+
+#[derive(Debug, Serialize)]
+struct ClusterRevisionOutput {
+    #[serde(flatten)]
+    spans: RevisionOutput,
+    replica_set: Option<ReplicaSetOutput>,
+}
+
+#[derive(Debug, Serialize)]
+struct WithoutSpansOutput {
+    revision: String,
+    replica_set: ReplicaSetOutput,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ClusterRevisionsOutput {
+    schema_version: u32,
+    status: Status,
+    revisions: Vec<ClusterRevisionOutput>,
+    without_spans: Vec<WithoutSpansOutput>,
+}
+
+#[derive(Debug, Serialize)]
 pub struct FailureOutput {
     schema_version: u32,
     status: Status,
@@ -160,6 +190,7 @@ pub struct NotFoundOutput {
 pub enum Output {
     Compare(CompareOutput),
     Revisions(RevisionsOutput),
+    ClusterRevisions(ClusterRevisionsOutput),
     Doctor(DoctorOutput),
     Failure(FailureOutput),
     Trace(TraceOutput),
@@ -221,6 +252,24 @@ pub fn verdict(
     }
 }
 
+fn revision_output(summary: &RevisionSummary) -> RevisionOutput {
+    RevisionOutput {
+        revision: summary.tally.revision.to_string(),
+        observed: summary.tally.observed,
+        http_5xx: summary.tally.http_5xx,
+        first_seen: summary.first_seen.to_string(),
+        last_seen: summary.last_seen.to_string(),
+    }
+}
+
+fn replica_set_output(state: &ReplicaSetState) -> ReplicaSetOutput {
+    ReplicaSetOutput {
+        revision: state.revision.get(),
+        replicas: state.replicas,
+        ready_replicas: state.ready_replicas,
+    }
+}
+
 pub fn revisions(summaries: &[RevisionSummary]) -> Report {
     let status = Status::Ok;
     Report {
@@ -228,14 +277,33 @@ pub fn revisions(summaries: &[RevisionSummary]) -> Report {
         output: Output::Revisions(RevisionsOutput {
             schema_version: SCHEMA_VERSION,
             status,
-            revisions: summaries
+            revisions: summaries.iter().map(revision_output).collect(),
+        }),
+    }
+}
+
+/// The `revisions` report of the Kubernetes mode.
+pub fn cluster_revisions(view: &ClusterView) -> Report {
+    let status = Status::Ok;
+    Report {
+        status,
+        output: Output::ClusterRevisions(ClusterRevisionsOutput {
+            schema_version: SCHEMA_VERSION,
+            status,
+            revisions: view
+                .revisions
                 .iter()
-                .map(|s| RevisionOutput {
-                    revision: s.tally.revision.to_string(),
-                    observed: s.tally.observed,
-                    http_5xx: s.tally.http_5xx,
-                    first_seen: s.first_seen.to_string(),
-                    last_seen: s.last_seen.to_string(),
+                .map(|r| ClusterRevisionOutput {
+                    spans: revision_output(&r.summary),
+                    replica_set: r.replica_set.as_ref().map(replica_set_output),
+                })
+                .collect(),
+            without_spans: view
+                .without_spans
+                .iter()
+                .map(|r| WithoutSpansOutput {
+                    revision: r.revision.to_string(),
+                    replica_set: replica_set_output(&r.replica_set),
                 })
                 .collect(),
         }),
@@ -405,7 +473,15 @@ fn status_name(status: SpanStatus) -> &'static str {
 }
 
 pub fn query_failed(error: &str) -> Report {
-    let status = Status::QueryFailed;
+    failure(Status::QueryFailed, error)
+}
+
+/// The report of a Kubernetes API request that failed or a response that could not be read.
+pub fn cluster_failed(error: &str) -> Report {
+    failure(Status::ClusterFailed, error)
+}
+
+fn failure(status: Status, error: &str) -> Report {
     Report {
         status,
         output: Output::Failure(FailureOutput {
@@ -430,10 +506,13 @@ mod properties {
 
     use super::*;
     use crate::diagnosis::CheckResult;
-    use crate::domain::{HttpStatus, ServerSpan, StartTime, allowances};
+    use crate::domain::{
+        ClusterRevision, ClusterSummary, ClusterView, HttpStatus, ReplicaSetState, ServerSpan,
+        StartTime, allowances,
+    };
     use crate::verdict::evidence;
 
-    const STATUS_TABLE: [(&str, u8); 7] = [
+    const STATUS_TABLE: [(&str, u8); 8] = [
         ("ok", 0),
         ("pass", 0),
         ("regression", 1),
@@ -441,6 +520,7 @@ mod properties {
         ("inconclusive", 3),
         ("query_failed", 4),
         ("not_found", 6),
+        ("cluster_failed", 7),
     ];
 
     fn config() -> Config {
@@ -524,6 +604,52 @@ mod properties {
             }
         });
         proptest::collection::vec(summary, 0..6)
+    }
+
+    fn replica_set_state() -> impl Strategy<Value = ReplicaSetState> {
+        (1u64.., any::<u32>(), any::<u32>()).prop_map(|(revision, replicas, ready_replicas)| {
+            ReplicaSetState {
+                revision: NonZeroU64::new(revision).unwrap(),
+                replicas,
+                ready_replicas,
+            }
+        })
+    }
+
+    fn cluster_view() -> impl Strategy<Value = ClusterView> {
+        let served = summaries().prop_flat_map(|summaries| {
+            let count = summaries.len();
+            (
+                Just(summaries),
+                proptest::collection::vec(proptest::option::of(replica_set_state()), count),
+            )
+        });
+        let apart = proptest::collection::vec(("[A-Za-z0-9._-]{1,63}", replica_set_state()), 0..4);
+        (served, apart).prop_map(|((summaries, states), apart)| ClusterView {
+            revisions: summaries
+                .into_iter()
+                .zip(states)
+                .map(|(summary, replica_set)| ClusterSummary {
+                    summary,
+                    replica_set,
+                })
+                .collect(),
+            without_spans: apart
+                .into_iter()
+                .map(|(hash, replica_set)| ClusterRevision {
+                    revision: hash.parse().unwrap(),
+                    replica_set,
+                })
+                .collect(),
+        })
+    }
+
+    fn replica_set_json(state: &ReplicaSetState) -> Value {
+        serde_json::json!({
+            "revision": state.revision.get(),
+            "replicas": state.replicas,
+            "ready_replicas": state.ready_replicas,
+        })
     }
 
     fn table_exit_code(status: &str) -> Option<u8> {
@@ -663,6 +789,59 @@ mod properties {
         }
 
         #[test]
+        fn every_cluster_revisions_report_matches_its_schema_and_keeps_each_revision_in_order(
+            view in cluster_view(),
+        ) {
+            let report = cluster_revisions(&view);
+            let output = serde_json::to_value(&report.output).unwrap();
+            let errors: Vec<String> = revisions_validator().iter_errors(&output).map(|e| e.to_string()).collect();
+            prop_assert!(errors.is_empty(), "{output}: {errors:?}");
+            prop_assert_eq!(report.status, Status::Ok);
+            prop_assert_eq!(Some(report.status.exit_code()), table_exit_code("ok"));
+            let revisions: Vec<Value> = view
+                .revisions
+                .iter()
+                .map(|r| serde_json::json!({
+                    "revision": r.summary.tally.revision.as_str(),
+                    "observed": r.summary.tally.observed,
+                    "http_5xx": r.summary.tally.http_5xx,
+                    "first_seen": r.summary.first_seen.to_string(),
+                    "last_seen": r.summary.last_seen.to_string(),
+                    "replica_set": r.replica_set.as_ref().map(replica_set_json),
+                }))
+                .collect();
+            let without_spans: Vec<Value> = view
+                .without_spans
+                .iter()
+                .map(|r| serde_json::json!({
+                    "revision": r.revision.as_str(),
+                    "replica_set": replica_set_json(&r.replica_set),
+                }))
+                .collect();
+            prop_assert_eq!(
+                output,
+                serde_json::json!({
+                    "schema_version": 1,
+                    "status": "ok",
+                    "revisions": revisions,
+                    "without_spans": without_spans,
+                })
+            );
+        }
+
+        #[test]
+        fn every_cluster_failure_matches_the_revisions_schema_and_keeps_the_error(error in any::<String>()) {
+            let report = cluster_failed(&error);
+            let output = serde_json::to_value(&report.output).unwrap();
+            let errors: Vec<String> = revisions_validator().iter_errors(&output).map(|e| e.to_string()).collect();
+            prop_assert!(errors.is_empty(), "{output}: {errors:?}");
+            prop_assert_eq!(&output["status"], "cluster_failed");
+            prop_assert_eq!(serde_json::to_value(report.status).unwrap(), Value::from("cluster_failed"));
+            prop_assert_eq!(Some(report.status.exit_code()), table_exit_code("cluster_failed"));
+            prop_assert_eq!(&output["error"], &Value::from(error));
+        }
+
+        #[test]
         fn every_doctor_report_matches_its_schema_and_keeps_each_check_in_order(
             diagnosis in diagnosis(),
         ) {
@@ -708,6 +887,49 @@ mod properties {
             prop_assert!(revisions_validator().is_valid(&output), "{}", output);
             prop_assert!(doctor_validator().is_valid(&output), "{}", output);
             prop_assert_eq!(&serde_json::to_value(&report.output).unwrap()["error"], &Value::from(error));
+        }
+    }
+
+    #[test]
+    fn the_revisions_schema_rejects_a_report_that_mixes_the_two_modes() {
+        let entry = serde_json::json!({
+            "revision": "64b8d95f77",
+            "observed": 1,
+            "http_5xx": 0,
+            "first_seen": "2026-11-29T02:54:07.224467000Z",
+            "last_seen": "2026-11-29T02:54:07.224467000Z",
+        });
+        let mut with_replica_set = entry.clone();
+        with_replica_set["replica_set"] =
+            serde_json::json!({"revision": 1, "replicas": 1, "ready_replicas": 1});
+        let traces_only =
+            serde_json::json!({"schema_version": 1, "status": "ok", "revisions": [entry]});
+        let cluster = serde_json::json!({
+            "schema_version": 1, "status": "ok", "revisions": [with_replica_set], "without_spans": [],
+        });
+        assert!(revisions_validator().is_valid(&traces_only));
+        assert!(revisions_validator().is_valid(&cluster));
+        let mut missing_list = cluster.clone();
+        missing_list
+            .as_object_mut()
+            .unwrap()
+            .remove("without_spans");
+        let mut missing_replica_set = traces_only.clone();
+        missing_replica_set["without_spans"] = serde_json::json!([]);
+        let mut zero_revision = cluster.clone();
+        zero_revision["revisions"][0]["replica_set"]["revision"] = serde_json::json!(0);
+        let mut extra_in_cluster = cluster.clone();
+        extra_in_cluster["revisions"][0]["ready"] = serde_json::json!(true);
+        let mut extra_in_traces = traces_only.clone();
+        extra_in_traces["revisions"][0]["ready"] = serde_json::json!(true);
+        for output in [
+            missing_list,
+            missing_replica_set,
+            zero_revision,
+            extra_in_cluster,
+            extra_in_traces,
+        ] {
+            assert!(!revisions_validator().is_valid(&output), "{output}");
         }
     }
 
