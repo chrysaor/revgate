@@ -1,6 +1,6 @@
 # Design
 
-Design 0.1, 2026-11-28. Updated 2026-11-29 with the results of the kind test and the `revisions` and `doctor` commands.
+Design 0.1, 2026-11-28. Updated 2026-11-29 with the results of the kind test, the `revisions` and `doctor` commands, and the Kubernetes mode.
 
 This document covers what the CLI does. [The architecture](architecture.md) covers how the code is organized.
 
@@ -24,6 +24,7 @@ Light for those who want it light, and full support for MCP clients and automate
 | `compare` | Compare two revisions for one test run and one HTTP route. | Implemented. Checked against `imbhd` 0.9.0. |
 | `schema compare` | Print the JSON Schema of the `compare` output. | Implemented. |
 | `revisions` | List the revisions of a Deployment from its SERVER spans, oldest first, with the requests observed for each. | Implemented. Checked against `imbhd` 0.9.0 and on kind. |
+| `revisions --cluster` | Add the ReplicaSet revision number, replicas, and ready replicas of each revision from the Kubernetes API. Needs the `kubernetes` feature. | Implemented. Checked with a fake API server and on kind. |
 | `schema revisions` | Print the JSON Schema of the `revisions` output. | Implemented. |
 | `doctor` | Check that the SERVER spans of a Deployment record what `compare` needs, and name the traces of the spans that do not. | Implemented. Checked against `imbhd` 0.9.0 and on kind. |
 | `schema doctor` | Print the JSON Schema of the `doctor` output. | Implemented. |
@@ -74,6 +75,7 @@ revgate compare \
 | 4 | `query_failed` | The IMBH request failed or the response could not be read. |
 | 5 | none | revgate could not encode or write its report. |
 | 6 | `not_found` | `trace` read no span of the trace from IMBH. |
+| 7 | `cluster_failed` | `revisions --cluster` could not read the Deployment or its ReplicaSets from the Kubernetes API. |
 
 ## The verdict
 
@@ -93,7 +95,7 @@ Polling stops a closing reserve before the timeout. The reserve is a tenth of `-
 
 ## The revisions command
 
-`compare` needs the `pod-template-hash` of both revisions. `revisions` reads them from the same SERVER spans that `compare` counts, so a caller needs no `kubectl` and no cluster credentials, and `revgate` keeps IMBH as its one outside system. A ReplicaSet that served no request of the run does not appear, and that is the revision that `compare` could not judge anyway. The ReplicaSet revision number and the ready replicas are not part of the output.
+`compare` needs the `pod-template-hash` of both revisions. `revisions` reads them from the same SERVER spans that `compare` counts, so a caller needs no `kubectl` and no cluster credentials, and `revgate` keeps IMBH as its one outside system. A ReplicaSet that served no request of the run does not appear, and that is the revision that `compare` could not judge anyway. Without [the Kubernetes mode](#the-kubernetes-mode), the ReplicaSet revision number and the ready replicas are not part of the output.
 
 ```sh
 revgate revisions \
@@ -122,6 +124,119 @@ revgate revisions \
 - `schema/revisions.v1.json` is the JSON Schema of the output, and `revgate schema revisions` prints it.
 
 The CLI counts in Rust and not in SQL. `imbhd` 0.9.0 can group, count distinct spans, and take the minimum and the maximum, as the facts below show, so the counts alone could come from SQL. The rules of `compare` cannot: a status outside 100 to 599 or a row that conflicts with another row of the same span must fail the command and name the span. The CLI therefore selects one row per stored span, with `arrow_cast(start_time, 'Int64')` as the start in nanoseconds, and reuses the row parser of `compare`. The cost is a response that grows with the number of spans. A query without `--run-id` reads every span of the Deployment, and the CLI reads at most 256 MiB of response.
+
+## The Kubernetes mode
+
+The Kubernetes mode reads the cluster for the context that spans cannot give: which ReplicaSets the Deployment has, their `deployment.kubernetes.io/revision` numbers, and how many of their Pods are ready. It follows [the direction](#direction). It is the cargo feature `kubernetes`, off by default, and in a build with the feature it is still off until `--cluster` or `REVGATE_CLUSTER` turns it on. It adds context and never changes a verdict.
+
+It comes in two steps. The first is implemented. The second is the design that the first was built to allow.
+
+### Step one: revisions --cluster
+
+```sh
+revgate revisions \
+	--namespace demo --deployment checkout \
+	--run-id smoke-42 --route 'GET /checkout' \
+	--cluster --kube-context kind-demo \
+	--timeout 30s
+```
+
+```json
+{
+	"schema_version": 1,
+	"status": "ok",
+	"revisions": [
+		{"revision": "64b8d95f77", "observed": 100, "http_5xx": 0, "first_seen": "2026-11-29T02:54:07.224467000Z", "last_seen": "2026-11-29T02:54:09.731052000Z", "replica_set": {"revision": 4, "replicas": 2, "ready_replicas": 2}},
+		{"revision": "75bc9649b6", "observed": 100, "http_5xx": 10, "first_seen": "2026-11-29T02:55:12.008113000Z", "last_seen": "2026-11-29T02:55:14.940267000Z", "replica_set": {"revision": 5, "replicas": 1, "ready_replicas": 1}}
+	],
+	"without_spans": [
+		{"revision": "5d4f8c7b9a", "replica_set": {"revision": 3, "replicas": 0, "ready_replicas": 0}}
+	]
+}
+```
+
+- The command queries IMBH first, as without the mode. A failed query is `query_failed` with exit code 4, and the command then does not contact the cluster.
+- It then sends two GET requests: the Deployment, and the ReplicaSets of the namespace that match the label selector of the Deployment. It keeps a ReplicaSet only when its controller `ownerReference` has the UID of the Deployment, because two Deployments can have overlapping selectors. It writes nothing. The RBAC it needs is `get` on `deployments` and `list` on `replicasets`.
+- `replica_set` holds the `deployment.kubernetes.io/revision` annotation as `revision`, `spec.replicas` as `replicas`, and `status.readyReplicas` as `ready_replicas`. The API server leaves `readyReplicas` out when it is 0, so a missing value is 0. A revision whose ReplicaSet the cluster no longer has, because the Deployment keeps only `revisionHistoryLimit` old ReplicaSets, has `"replica_set": null`.
+- `without_spans` lists the ReplicaSets of the Deployment whose hash no span of the query names, ordered by revision number and then by hash. It is always present in the mode and is the empty list when every ReplicaSet served.
+- A ReplicaSet of the Deployment without a `pod-template-hash` label that is a valid revision, without a revision annotation of decimal digits above 0, without `spec.replicas`, or with a negative count fails the command and names the ReplicaSet. So do two ReplicaSets with one hash. The Deployment controller writes all of these, so a missing one means that something else changed the object, and a guess would hide it.
+- A failure to read the cluster gives `{"schema_version":1,"status":"cluster_failed","error":"..."}` and exit code 7. `error` names the context, the Deployment, and the namespace, and carries the message of the API server, such as `deployments.apps "checkout" not found` or a `forbidden` message.
+- The cluster read gets the time that the query left, up to `--timeout` minus the closing reserve of `compare`. An API server that does not answer and a credential plugin that does not end both give `cluster_failed` within `--timeout`.
+- The output without the mode is unchanged. `schema/revisions.v1.json` describes both outputs, and a report must match one of them: no `replica_set` and no `without_spans` without the mode, both with it. `schema_version` stays 1, because no field or status changed meaning. The schema gained one status and two fields that only the mode writes.
+
+#### The switch and the context
+
+`--cluster` is a flag of `revisions` and `REVGATE_CLUSTER` its environment variable. `REVGATE_CLUSTER` set to `0`, `false`, `no`, `off`, or nothing leaves the mode off, and any other value turns it on, so a job can turn the mode off for one step without unsetting the variable. `--kube-context <name>` replaces the current context of the kubeconfig. It is an argument error without the mode, also when `REVGATE_CLUSTER` is set and false, because a context that the command ignores is a mistake that the caller should see.
+
+Without `--kube-context`, the client takes the kubeconfig in `KUBECONFIG` or `~/.kube/config` with its current context. When there is no kubeconfig and the process runs in a Pod, it takes the service account of the Pod. This is what `kubectl` does, so a job that runs `kubectl` reaches the same cluster.
+
+A build without the feature rejects `--cluster` and a true `REVGATE_CLUSTER` with exit code 2 and a message that says the build has no Kubernetes support, as the build without TLS rejects `https://`. The check is the constant `cfg!(feature = "kubernetes")` in `cli.rs` and not a function behind `#[cfg(not(feature = "kubernetes"))]`, so both builds compile the branch and the mutation tests of the feature build reach it.
+
+#### Revisions that only the cluster knows
+
+A ReplicaSet that served no span of the query is not a revision of `revisions`: the list means the revisions that served the run, and every entry has `observed`, `first_seen`, and `last_seen`. The mode lists such a ReplicaSet apart, in `without_spans`.
+
+| Option | Verdict |
+| --- | --- |
+| A separate `without_spans` list (chosen) | `revisions` keeps its meaning, so a caller that takes the first and the last entry as baseline and candidate still gets two revisions that served. The candidate of a rollout that has no ready Pod yet appears in `without_spans` with `ready_replicas` 0, which is the fact that step two needs to explain an `inconclusive`. |
+| An entry in `revisions` with `observed` 0 | Rejected. `first_seen` and `last_seen` would be `null`, the order by `first_seen` would need a rule for missing times, and the old ReplicaSets that the Deployment keeps would fill the list with revisions that served nothing. |
+| Leave them out | Rejected. The output could not say that the candidate exists and has no ready Pod, which is the most common reason that a run sees only one revision. |
+
+`replica_set` is one object and not three flat fields such as `replica_set_revision`. The three values come from one object of the cluster, and `null` for the whole object says that the ReplicaSet is gone, where three fields would be `null` together. `replicas` is there next to `ready_replicas` because a count of ready Pods means little without the count that was asked for: 0 of 0 is a scaled-down revision, and 0 of 2 is a revision whose Pods are not ready.
+
+#### Exit code 7
+
+A failure to read the cluster is a new status, `cluster_failed`, with the next free exit code, 7. Code 4 means that the IMBH query failed, and an agent that sees it retries IMBH or checks its URL. A forbidden list or a wrong context needs other work, so the two failures have different codes. No existing code changes meaning.
+
+#### Why the kube crate
+
+| Option | Verdict |
+| --- | --- |
+| `kube` 5.2 with `k8s-openapi` 0.29 (chosen) | It reads the kubeconfig as `kubectl` does: contexts, CA data and files, client certificates, tokens, token files, `exec` credential plugins, and the in-cluster service account. The typed `Deployment` and `ReplicaSet` of `k8s-openapi` make the conversion a function of plain structs that tests build without a server. |
+| Run `kubectl` and parse its JSON | Rejected. revgate would depend on a binary of the machine and its version, and `SECURITY.md` promises that the command starts no process. |
+| ureq and a kubeconfig parser of our own | Rejected. The hard part of a client is the kubeconfig and its credential plugins, and a partial reader would fail on the clusters of real users. |
+
+`kube` runs on tokio. `cluster.rs` builds a current-thread runtime for the two requests and nothing else in revgate is async. `kube` runs an `exec` credential plugin with a blocking call while it builds the client, so `cluster.rs` builds the client on a blocking thread, puts the whole read under `tokio::time::timeout`, and shuts the runtime down without waiting for that thread. A plugin that never ends then does not hold revgate past `--timeout`. The plugin process keeps running after revgate exits, as it would after `kubectl` was killed.
+
+The features are `client`, `rustls-tls`, and `ring`, with the default features off. That is rustls with the ring provider, the same TLS stack that ureq uses, and no OpenSSL: `cargo tree` with the feature lists no `openssl-sys`. Unlike the IMBH client, the API client trusts the CA of the kubeconfig, which is how a cluster names its own CA. `k8s-openapi` takes the feature `earliest`, the Kubernetes 1.33 API, because revgate reads only the `apps/v1` fields that every maintained version serves.
+
+`kube` 5.2.0 declares Rust 1.95, and a later `kube` can raise that. The feature is opt-in, so a raise reaches only the users who build it.
+
+#### What the feature costs
+
+The measurements were taken on 2026-11-29 the same way as [the TLS candidates](#why-rustls-with-ring), on macOS 26.6 on an Apple M3 Max with rustc 1.100.0.
+
+The build time is the median of 3 runs, with a 1-minute load average between 12 and 23.
+
+| Build | Crates, macOS / Linux | `Cargo.lock` entries | Binary, unstripped / stripped | Clean build, CPU / wall |
+| --- | --- | --- | --- | --- |
+| Default | 49 / 49 | 228, of which the build uses 49 | 3.93 MB / 3.13 MB | 49.2 s / 10.4 s |
+| `--features kubernetes` | 133 / 131 | 228 | 11.61 MB / 8.90 MB | 164.4 s / 26.8 s |
+
+The feature adds 84 crates on macOS and 82 on Linux, among them `kube`, `k8s-openapi`, `tokio`, `hyper`, `tower`, and `jsonpath-rust`, and 93 entries to `Cargo.lock`, which had 135. It makes the binary three times as large and a clean release build three times as long in CPU time. The default build, its binary, and its build time do not change: `Cargo.lock` lists the optional crates, and cargo builds none of them without the feature.
+
+`deny.toml` adds one license, `Apache-2.0 WITH LLVM-exception`. It is the license of `ar_archive_writer`, a build dependency of `psm`, which `pest` reaches through `pest_stack_guard` for the JSONPath parser of `kube-client`. It runs while the crate builds and does not reach the binary.
+
+#### Release archives and cargo install
+
+The release archives and a plain `cargo install revgate` leave the feature out in this release. A user who wants the mode runs `cargo install revgate --locked --features kubernetes`.
+
+| Option | Verdict |
+| --- | --- |
+| Leave the feature out of the archives and the default (chosen for now) | The light path stays light: the default binary, its crate count, and its build time do not change, and it starts no credential plugin. The cost is that a user of the mode builds it. |
+| A second archive per target with the feature | Deferred. It doubles the release builds and the archives to check. It is the next choice once step two makes the mode useful for `compare` and a user asks for a binary. |
+| Turn the feature on by default | Rejected. Every user would pay for a client that only the users of the mode run, against the direction of the project. |
+
+### Step two: compare without --baseline and --candidate
+
+Not implemented. With the mode on, `compare` can take both revisions from the Deployment, and `inconclusive` can say why a revision has too few spans.
+
+- The candidate is the ReplicaSet of the Deployment whose revision number equals the `deployment.kubernetes.io/revision` annotation of the Deployment. The Deployment controller writes that annotation when it starts a rollout.
+- The baseline is the ReplicaSet with the largest revision number below the candidate that still has replicas. A rollout that has finished has none, and the command then fails with exit code 7 and says that no rollout is in progress. It never guesses a baseline from a ReplicaSet scaled to 0.
+- `--baseline` and `--candidate` given explicitly win over the cluster. Without the mode both stay required, as they are now.
+- The report adds the `replica_set` object of each side, as in `revisions`, and says that the cluster chose the revisions.
+- An `inconclusive` report adds the ready replicas of each side, so an agent can tell a candidate with no ready Pod from a candidate that served too few requests of the run. The verdict rules do not change. A cluster read that fails after the spans were judged does not turn a `pass` or a `regression` into another status: the mode reads the cluster before it polls, and a failure there is exit code 7 before any judgment.
+- `schema/compare.v1.json` then gains the optional fields of the mode, and `schema_version` stays 1 if no field changes meaning.
 
 ## The doctor command
 
@@ -399,6 +514,8 @@ A sixth journey, `kind-revisions`, runs `revisions` on the paused rollout. It se
 A seventh journey, `kind-doctor`, runs `doctor` with the run ID and the route of a test run on the sample app, and every check must pass. The journey passes `--route`, because the readiness probe requests `/healthz` every second without `x-revgate-run-id`, so the app records those SERVER spans without a run ID, and the `run_id` check would count them.
 
 An eighth journey, `kind-trace`, runs `trace` on the first `evidence` trace ID of the regression row. The sample app records an `exception` event and the status `Error` on every request that it fails on purpose, with a message that names the request index. The SERVER span of the trace must hold that message for the index that the sender logged with the trace ID. On 2026-11-29 on Kubernetes 1.37.0 it did, and the trace held that one span: its parent is the span ID of the `traceparent` that the sender made up, which no exporter sent.
+
+A ninth journey, `kind-revisions-cluster`, runs `revisions --cluster` on the same paused rollout with the build that has the `kubernetes` feature, the kubeconfig that kind wrote, and `--kube-context kind-<name>`. The span fields of every revision must equal the report of `kind-revisions`. The `replica_set` of every revision and the `without_spans` list must equal what `kubectl get replicasets --output json` shows for the ReplicaSets that the Deployment controls, read before and after the command, and both revisions of the rollout must have ready replicas. The ReplicaSets of the earlier journeys served no span of the run, so `without_spans` is not empty.
 
 `tests/` runs these four rows against a fake `imbhd`, and `scripts/verify all` runs the first three against a real `imbhd` with spans that a script sends.
 

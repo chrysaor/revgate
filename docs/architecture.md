@@ -31,21 +31,22 @@ Hexagonal architecture and a functional core share one instinct, which is to kee
   │ cli.rs    arguments  ─────┼──────▶ │ domain.rs   typed values,     │
   │                           │        │             revision summary  │
   │ imbh.rs   HTTP, SQL, time ┼──────▶ │ verdict.rs  the decision      │
-  │ main.rs   stdout, exit    ┼──────▶ │ diagnosis.rs  span checks     │
-  │                           │        │ report.rs   JSON, codes       │
+  │ cluster.rs  Kubernetes API┼──────▶ │ diagnosis.rs  span checks     │
+  │ main.rs   stdout, exit    ┼──────▶ │ report.rs   JSON, codes       │
   │                           │        │ trace.rs    bounded trace     │
   └───────────────────────────┘        └───────────────────────────────┘
 ```
 
 | Module | Side | Owns |
 | --- | --- | --- |
-| `src/domain.rs` | Core | The types: `Revision`, `RunId`, `Route`, `ServerSpan`, `RevisionTally`, `Observation`, `StartTime`, `TimedSpan`, `RevisionSummary`. Their constructors reject bad values. `RevisionSummary::from_spans` tallies spans per revision and orders the revisions. |
+| `src/domain.rs` | Core | The types: `Revision`, `RunId`, `Route`, `ServerSpan`, `RevisionTally`, `Observation`, `StartTime`, `TimedSpan`, `RevisionSummary`, `ReplicaSetState`, `ClusterRevision`, `ClusterView`. Their constructors reject bad values. `RevisionSummary::from_spans` tallies spans per revision and orders the revisions. `ClusterView::join` gives each summary its ReplicaSet and lists the ReplicaSets that no span names. |
 | `src/verdict.rs` | Core | `judge`, which turns two tallies into a `Verdict`, and `evidence`. |
 | `src/diagnosis.rs` | Core | `ObservedSpan`, which keeps a missing or malformed value of a span as an observation, the four rules of `Check`, and `Diagnosis::of`, which counts the spans that break each rule and names their first trace IDs. |
 | `src/report.rs` | Core | The JSON object for each status of each command and the one mapping from status to exit code. |
 | `src/trace.rs` | Core | `TraceSpan`, `TraceView`, and the bounds of `trace`. `TraceView::from_spans` orders the spans, keeps the failing spans first when there are too many, and cuts and cleans the text that the app wrote. |
 | `src/cli.rs` | Shell | The clap definitions. It parses every argument into a domain type. |
 | `src/imbh.rs` | Shell | The SQL text of every command, the HTTP call and its TLS settings, the CA file of `--imbh-ca-file`, the row parsers that keep one row per span, the polling loop, the single queries of `revisions` and `doctor`, and the clock. |
+| `src/cluster.rs` | Shell | Built only with the `kubernetes` feature. The kubeconfig or in-cluster configuration, the two GET requests of `revisions --cluster`, their timeout, and `replica_set_revisions`, which turns the Deployment and its ReplicaSets into `ClusterRevision` values. |
 | `src/main.rs` | Shell | The wiring: parse, poll or query, judge or summarize, report, write, exit. |
 
 One run moves data in one direction. `compare`:
@@ -60,6 +61,13 @@ arguments ─▶ CompareArgs ─▶ SpanQuery ─▶ rows ─▶ Vec<ServerSpan>
 ```text
 arguments ─▶ RevisionsArgs ─▶ RevisionQuery ─▶ rows ─▶ Vec<TimedSpan> ─▶ Vec<RevisionSummary> ─▶ Report ─▶ stdout, exit code
   cli.rs        cli.rs           imbh.rs       imbhd      imbh.rs             domain.rs           report.rs    main.rs
+```
+
+`revisions --cluster` adds a second read after the query. A failed query stops the command before the cluster is read:
+
+```text
+RevisionsArgs ─▶ Deployment, ReplicaSetList ─▶ Vec<ClusterRevision> ─▶ ClusterView ─▶ Report
+   cli.rs           Kubernetes API              cluster.rs              domain.rs    report.rs
 ```
 
 `doctor`:
@@ -84,11 +92,11 @@ arguments ─▶ TraceArgs ─▶ TraceQuery ─▶ rows ─▶ Vec<TraceSpan> �
 
 `scripts/check-architecture.sh` enforces the first four rules. It runs in `scripts/check.sh` and in CI.
 
-1. The core does not import the shell. `domain`, `verdict`, `diagnosis`, `report`, and `trace` never name `crate::cli` or `crate::imbh`.
-2. The core does no I/O. It uses no `clap`, no `ureq`, no clock, no thread, no file, no environment variable, and no print macro.
+1. The core does not import the shell. `domain`, `verdict`, `diagnosis`, `report`, and `trace` never name `crate::cli`, `crate::imbh`, or `crate::cluster`.
+2. The core does no I/O. It uses no `clap`, no `ureq`, no `kube`, no `k8s_openapi`, no `tokio`, no clock, no thread, no file, no environment variable, and no print macro.
 3. `domain` imports no other module of the crate.
 4. `verdict`, `diagnosis`, and `trace` import only `domain`.
-5. Raw data becomes a typed value at one place per boundary. Arguments become types in `cli.rs`. The parser of `--imbh-ca-file` is `imbh::CaCertificates::read`, because the certificates it returns are a `ureq` type, and `cli.rs` calls it as the parser of the flag. Rows become `ServerSpan` in `imbh::parse_spans`, `TimedSpan` in `imbh::parse_timed_spans`, `ObservedSpan` in `imbh::parse_observed_spans`, and `TraceSpan` in `imbh::parse_trace_spans`. Code past those places trusts its types.
+5. Raw data becomes a typed value at one place per boundary. Arguments become types in `cli.rs`. The parser of `--imbh-ca-file` is `imbh::CaCertificates::read`, because the certificates it returns are a `ureq` type, and `cli.rs` calls it as the parser of the flag. Rows become `ServerSpan` in `imbh::parse_spans`, `TimedSpan` in `imbh::parse_timed_spans`, `ObservedSpan` in `imbh::parse_observed_spans`, and `TraceSpan` in `imbh::parse_trace_spans`. The Deployment and its ReplicaSets become `ClusterRevision` in `cluster::replica_set_revisions`, a pure function of the `k8s-openapi` types that unit tests and properties call without a server. Code past those places trusts its types.
 6. A rule about the verdict is a pure function with a unit test. A fact about `imbhd` lives in `imbh.rs` and is proven by `scripts/verify all`.
 7. Every decision has one home. The mapping from status to exit code is in `report.rs` only. The SQL text is in `imbh.rs` only.
 
@@ -99,13 +107,15 @@ The polling loop is in the shell, but its question, "are there enough spans?", i
 - **A new verdict rule.** Add a unit test in `src/verdict.rs`, then change `judge`. Touch no shell module.
 - **A new field in the output.** Change `report.rs`, `schema/compare.v1.json`, and `docs/design.md` together.
 - **A new argument.** Add the type to `domain.rs` if the value has rules, and the flag to `cli.rs`.
-- **A new command.** Add the subcommand to `cli.rs`, a pure function for its decision, a report function and a schema, and a branch in `main.rs`. `revisions` and `doctor` followed these steps. They read IMBH and call no Kubernetes API, so they needed no new shell module. `doctor` added a core module, `diagnosis.rs`, because its rules are a decision of their own.
+- **A new command.** Add the subcommand to `cli.rs`, a pure function for its decision, a report function and a schema, and a branch in `main.rs`. `revisions` and `doctor` followed these steps. They read IMBH and call no Kubernetes API, so they needed no new shell module. The Kubernetes mode of `revisions` reaches a second system, so it added `cluster.rs` behind a cargo feature. `doctor` added a core module, `diagnosis.rs`, because its rules are a decision of their own.
 
 ## When a port arrives
 
 The design notes that a production collector often drops successful traces. The 5xx rate must then come from HTTP request metrics, with traces as evidence only. That is a second source for the same `Observation`.
 
 On the day that second source exists, introduce one trait that returns an `Observation`, and make the IMBH span reader and the metrics reader its two implementations. `Observation` is already the data that crosses that line, so `judge` and `report` do not change. Until then, `main.rs` calls `imbh::poll` directly.
+
+The Kubernetes API is not that second source. It says which ReplicaSets exist and how many of their Pods are ready, not how many requests failed, so it adds context to an `Observation` and never replaces one. `main.rs` calls `cluster::read_revisions` directly, and there is no trait for it.
 
 ## Sources
 
