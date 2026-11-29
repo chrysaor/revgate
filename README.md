@@ -4,11 +4,11 @@
 
 `revgate` tells an agent or a CI job whether a new revision of a Kubernetes Deployment returns more HTTP 5xx responses than the revision before it.
 
-You send the same test requests to both revisions. `revgate` reads the OpenTelemetry traces of those requests from [IMBH](https://github.com/moriyoshi/imbh), compares the 5xx rates, and prints one JSON object with a verdict and the trace IDs of failed requests.
+You send the same test requests to both revisions. `revgate` reads the OpenTelemetry traces of those requests from [IMBH](https://github.com/moriyoshi/imbh) or from the ClickHouse table of the OpenTelemetry Collector `clickhouse` exporter, compares the 5xx rates, and prints one JSON object with a verdict and the trace IDs of failed requests.
 
 The tool stays small by default: it reads traces and needs no cluster access. What costs more, such as a Kubernetes mode or an MCP server for agents, is opt-in. See [the direction](docs/design.md#direction).
 
-The project is at an early stage. `compare`, `revisions`, `doctor`, `trace`, and `send` pass their tests against a fake `imbhd`, against a real `imbhd` 0.9.0 with spans that a script sends, and on kind clusters with Kubernetes 1.37.0 and 1.35.8, where a sample app on a real Deployment records the spans during rolling updates. See [the design](docs/design.md), [the architecture](docs/architecture.md), and [the tests](docs/testing.md).
+The project is at an early stage. `compare`, `revisions`, `doctor`, `trace`, and `send` pass their tests against a fake `imbhd`, against a real `imbhd` 0.9.0 and a real ClickHouse behind a real Collector with spans that a script sends, and on kind clusters with Kubernetes 1.37.0 and 1.35.8, where a sample app on a real Deployment records the spans during rolling updates. See [the design](docs/design.md), [the architecture](docs/architecture.md), and [the tests](docs/testing.md).
 
 ## Why
 
@@ -211,7 +211,7 @@ TLS is the default feature `tls`. `cargo install revgate --locked --no-default-f
 | 1 | `regression` | The 5xx rate rose by more than `--max-delta-pp` percentage points. |
 | 2 | none | A required argument is missing or malformed. |
 | 3 | `inconclusive` | A revision has fewer spans than `--expected-per-revision`. More spans than that are all counted. |
-| 4 | `query_failed` | The IMBH request failed or the response could not be read. |
+| 4 | `query_failed` | The request to the trace store failed or the response could not be read. |
 | 5 | none | revgate could not encode or write its report. |
 
 A script acts on the exit code alone:
@@ -226,6 +226,33 @@ esac
 ```
 
 Print the JSON Schema of the output with `revgate schema compare`. The same schema is in [`schema/compare.v1.json`](schema/compare.v1.json).
+
+## Read the spans from ClickHouse
+
+When the OpenTelemetry Collector exports your traces to ClickHouse with the `clickhouse` exporter of the contrib distribution, `compare`, `revisions`, `doctor`, and `trace` read them there with `--store clickhouse`. The output, the verdict, and the exit codes do not change.
+
+```sh
+export REVGATE_STORE=clickhouse
+export REVGATE_CLICKHOUSE_URL=http://clickhouse.internal.example:8123
+export REVGATE_CLICKHOUSE_USER=revgate_reader
+export REVGATE_CLICKHOUSE_PASSWORD="$(cat /run/secrets/revgate-reader)"
+revgate compare --namespace demo --deployment checkout --run-id smoke-42 --route 'GET /checkout' \
+	--baseline 64b8d95f77 --candidate 75bc9649b6 --expected-per-revision 100
+```
+
+- revgate reads over the HTTP interface, port 8123 by default, not the native port 9000 that the exporter writes to. `https://` and `--clickhouse-ca-file` work as `--imbh-url` and `--imbh-ca-file` do.
+- `--clickhouse-database` and `--clickhouse-table` default to `otel` and `otel_traces`, the defaults of the exporter. Set them to its `database` and `traces_table_name`.
+- The user and the password come only from `REVGATE_CLICKHOUSE_USER` and `REVGATE_CLICKHOUSE_PASSWORD`, and travel in headers. No flag takes them, and a URL with a user, a password, or a query is an argument error.
+- Give revgate a user that can only read the span table:
+
+```sql
+CREATE USER revgate_reader IDENTIFIED BY '...' SETTINGS readonly = 1;
+GRANT SELECT ON otel.otel_traces TO revgate_reader;
+```
+
+- The exporter stores every attribute as text. A run ID recorded as the integer 42 is the run ID `42` in ClickHouse and no run ID in IMBH. Record it as a string.
+
+[The design](docs/design.md#clickhouse) has the columns that each query reads.
 
 ## Read a failed trace
 
@@ -271,11 +298,11 @@ This is the output for a failed request of the sample app on kind. The parent sp
 
 | Exit code | Status | Meaning |
 | --- | --- | --- |
-| 0 | `ok` | IMBH holds at least one span of the trace. |
+| 0 | `ok` | The trace store holds at least one span of the trace. |
 | 2 | none | The trace ID is not 32 hexadecimal digits, or another argument is malformed. |
-| 4 | `query_failed` | The IMBH request failed or the response could not be read. |
+| 4 | `query_failed` | The request to the trace store failed or the response could not be read. |
 | 5 | none | revgate could not encode or write its report. |
-| 6 | `not_found` | IMBH holds no span of the trace. The ID is wrong, or the app has not exported the trace yet. |
+| 6 | `not_found` | The trace store holds no span of the trace. The ID is wrong, or the app has not exported the trace yet. |
 
 Print the JSON Schema of the output with `revgate schema trace`. The same schema is in [`schema/trace.v1.json`](schema/trace.v1.json).
 
@@ -346,7 +373,7 @@ Print the JSON Schema of the output with `revgate schema doctor`. The same schem
 
 - It compares HTTP 5xx responses only. Latency, 4xx responses, and gRPC status codes are not part of the verdict.
 - One command judges one route. Run it once per route.
-- It reads traces from IMBH only, over `http://` or `https://`. It sends no credentials, so a proxy that asks for a token or a client certificate rejects it.
+- It reads traces from IMBH or from the table of the ClickHouse exporter, over `http://` or `https://`. It sends a user and a password to ClickHouse only, and no other credential, so a proxy that asks for a token or a client certificate rejects it.
 - It counts every span that it finds, so the app must keep every trace of a test run.
 - `send` sends test requests, not load, to one URL. Nothing in revgate changes the rollout. Your script does that.
 - It is not a statistical test. With 100 requests per revision, one failed request moves the rate by one percentage point. Choose `--expected-per-revision` and `--max-delta-pp` with that in mind.

@@ -5,6 +5,7 @@ This directory is the maintained source for verifying what a user of `revgate` c
 ## Baseline preconditions
 
 - `scripts/verify launch` printed `launch: imbhd (...) answers at http://127.0.0.1:14319`.
+- For the ClickHouse journeys, it also printed `launch: ClickHouse (...) answers at http://127.0.0.1:14322`.
 - `scripts/verify doctor` exits 0.
 - Never drive a container that `launch` did not start.
 - For the kind journeys, `scripts/verify-kind doctor` exits 0 instead. Never drive a cluster that `scripts/verify-kind launch` did not create.
@@ -39,4 +40,5 @@ Each feature file starts with an H1 title and one paragraph that describes the b
 - [Output schema](./output-schema.md) covers `schema compare` and the shape of each status.
 - [Query failures](./query-failures.md) covers exit code 4.
 - [Connect over TLS](./connect-over-tls.md) covers `https://`, `--imbh-ca-file`, and the build without TLS.
+- [Read the spans from ClickHouse](./read-from-clickhouse.md) covers `--store clickhouse`, the twin journeys against ClickHouse and the Collector, credentials, and the database and the table.
 - [Judge a rollout on a real cluster](./judge-a-rollout.md) covers the kind journeys: a real app, the Downward API, rolling updates, and a paused rollout.
