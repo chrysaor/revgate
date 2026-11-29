@@ -386,6 +386,30 @@ fn resent_spans_count_once_per_revision() {
 }
 
 #[test]
+fn rows_that_share_a_span_id_and_differ_are_a_query_failure_with_exit_4() {
+    let other_revision = {
+        let mut row = row(BASELINE, 7, json!(200));
+        row["trace_id"] = json!(trace_id(CANDIDATE, 7));
+        row
+    };
+    for conflict in [row(CANDIDATE, 7, json!(500)), other_revision] {
+        let mut spans = rows(BASELINE, 100, |_| false);
+        spans.extend(rows(CANDIDATE, 100, |_| false));
+        spans.push(conflict);
+        let imbh = FakeImbh::serving(spans);
+
+        let output = run(&base_args(Some(&imbh.url)));
+
+        assert_eq!(output.status.code(), Some(4));
+        let report = json_stdout(&output);
+        assert_eq!(report["status"], "query_failed");
+        let error = report["error"].as_str().unwrap();
+        assert!(error.contains(&trace_id(CANDIDATE, 7)), "{error}");
+        assert!(error.contains(&format!("{:016x}", 7)), "{error}");
+    }
+}
+
+#[test]
 fn a_numeric_string_status_code_is_accepted() {
     let mut spans = rows(BASELINE, 100, |_| false);
     spans.extend((0..100).map(|i| row(CANDIDATE, i, json!(if i < 6 { "503" } else { "200" }))));

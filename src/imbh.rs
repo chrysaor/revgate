@@ -1,6 +1,7 @@
 //! The boundary to `imbhd`: SQL, `POST /api/query`, and row parsing.
 
-use std::collections::HashSet;
+use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 use std::fmt;
 use std::num::NonZeroU64;
 use std::thread;
@@ -119,19 +120,36 @@ fn parse_row(row: Row) -> Result<ServerSpan, String> {
     })
 }
 
-/// Parses a `/api/query` response body and keeps the first row of each `(trace_id, span_id)`.
+/// Parses a `/api/query` response body into one span per `(trace_id, span_id)`, ordered by
+/// those IDs. Rows that repeat a span with the same revision and status give one span. Rows
+/// that share the IDs and differ in revision or status are an error.
 pub fn parse_spans(body: &str) -> Result<Vec<ServerSpan>, QueryError> {
     let rows: Vec<Row> = serde_json::from_str(body)
         .map_err(|e| QueryError::new(format!("IMBH response is not an array of span rows: {e}")))?;
-    let mut seen = HashSet::new();
-    let mut spans = Vec::new();
+    let mut spans = BTreeMap::new();
     for (index, row) in rows.into_iter().enumerate() {
         let span = parse_row(row).map_err(|e| QueryError::new(format!("IMBH row {index}: {e}")))?;
-        if seen.insert((span.trace_id.clone(), span.span_id.clone())) {
-            spans.push(span);
+        match spans.entry((span.trace_id.clone(), span.span_id.clone())) {
+            Entry::Vacant(entry) => {
+                entry.insert(span);
+            }
+            Entry::Occupied(entry) if entry.get() == &span => {}
+            Entry::Occupied(entry) => {
+                let earlier = entry.get();
+                return Err(QueryError::new(format!(
+                    "IMBH row {index}: trace_id {} span_id {} has revision {} and status {}, \
+                     and an earlier row of the same span has revision {} and status {}",
+                    span.trace_id.as_str(),
+                    span.span_id.as_str(),
+                    span.revision,
+                    span.http_status.code(),
+                    earlier.revision,
+                    earlier.http_status.code(),
+                )));
+            }
         }
     }
-    Ok(spans)
+    Ok(spans.into_values().collect())
 }
 
 pub struct Client {
@@ -434,9 +452,15 @@ mod properties {
         )
     }
 
+    fn ids(span: &Span) -> (String, String) {
+        (
+            format!("{:032x}", u128::from(span.trace) * 0xabc_def),
+            format!("{:016x}", u64::from(span.span) * 0xfed),
+        )
+    }
+
     fn row(span: &Span, upper_case: bool, status_as_text: bool) -> Value {
-        let trace_id = format!("{:032x}", u128::from(span.trace) * 0xabc_def);
-        let span_id = format!("{:016x}", u64::from(span.span) * 0xfed);
+        let (trace_id, span_id) = ids(span);
         let (trace_id, span_id) = if upper_case {
             (trace_id.to_uppercase(), span_id.to_uppercase())
         } else {
@@ -481,6 +505,14 @@ mod properties {
             .candidate_failures
             .sort_by(|a, b| (&a.trace_id, &a.span_id).cmp(&(&b.trace_id, &b.span_id)));
         (keys, observation)
+    }
+
+    fn conflicting(span: &Span, revision_offset: u8, status_offset: u16) -> Span {
+        Span {
+            revision: (span.revision + revision_offset) % 3,
+            status: 100 + (span.status - 100 + status_offset) % 500,
+            ..span.clone()
+        }
     }
 
     fn json_value() -> impl Strategy<Value = Value> {
@@ -555,6 +587,27 @@ mod properties {
         fn parse_spans_never_panics_on_any_json(value in json_value()) {
             let _ = parse_spans(&value.to_string());
             let _ = parse_spans(&Value::Array(vec![value]).to_string());
+        }
+
+        #[test]
+        fn rows_that_share_ids_and_differ_fail_in_every_order(
+            (conflict, rows) in spans()
+                .prop_filter("no span", |spans| !spans.is_empty())
+                .prop_flat_map(|spans| {
+                    let offsets = prop_oneof![(1u8..3, Just(0u16)), (Just(0u8), 1u16..500), (1u8..3, 1u16..500)];
+                    let copies = proptest::collection::vec((1usize..4, any::<bool>(), any::<bool>()), spans.len());
+                    (Just(spans.clone()), 0..spans.len(), offsets, copies)
+                })
+                .prop_flat_map(|(spans, pick, (revision_offset, status_offset), copies)| {
+                    let conflict = spans[pick].clone();
+                    let mut rows = resent_rows(&spans, &copies);
+                    rows.push(row(&conflicting(&conflict, revision_offset, status_offset), false, false));
+                    (Just(conflict), Just(rows).prop_shuffle())
+                }),
+        ) {
+            let error = parse_spans(&Value::Array(rows).to_string()).unwrap_err().to_string();
+            let (trace_id, span_id) = ids(&conflict);
+            prop_assert!(error.contains(&trace_id) && error.contains(&span_id), "{}", error);
         }
 
         #[test]

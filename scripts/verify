@@ -15,7 +15,9 @@ usage: scripts/verify <command>
 
   launch                          build revgate and start imbhd at $url
   doctor                          check that the instance is ours and answers
-  send <run-id> <rev:count:5xx>   send SERVER spans for one run, one item per revision
+  send <run-id> <rev:count:5xx[:mode]>
+                                  send SERVER spans for one run, one item per revision;
+                                  mode conflict resends the first span with another status
   compare -- <compare flags>      run revgate compare against the instance and keep evidence
   journeys                        run every scripted journey and print PASS or FAIL per journey
   all                             launch, journeys, cleanup
@@ -131,6 +133,7 @@ journeys() {
 	send journey-regression aaaaaaaaaa:100:0 bbbbbbbbbb:100:10 >/dev/null
 	send journey-short aaaaaaaaaa:100:0 bbbbbbbbbb:80:0 >/dev/null
 	send journey-over aaaaaaaaaa:200:0 bbbbbbbbbb:120:6 >/dev/null
+	send journey-conflict aaaaaaaaaa:100:0 bbbbbbbbbb:100:0:conflict >/dev/null
 
 	journey() {
 		id="$1"
@@ -161,6 +164,8 @@ journeys() {
 	journey compare-more-than-expected 0 '"baseline":{"revision":"aaaaaaaaaa","observed":200,"http_5xx":0},"candidate":{"revision":"bbbbbbbbbb","observed":120,"http_5xx":6},"delta_pp":5.0' \
 		--run-id journey-over --route 'GET /checkout'
 	journey spans-other-run 3 '"observed":0' --run-id journey-none --route 'GET /checkout'
+	journey failure-conflicting-rows 4 'and an earlier row of the same span has revision bbbbbbbbbb and status' \
+		--run-id journey-conflict --route 'GET /checkout'
 	journey spans-quoted-route 3 '"observed":0' --run-id journey-pass --route "GET /o'brien"
 	journey spans-backslash-route 3 '"observed":0' --run-id journey-pass --route 'GET /o\'
 
