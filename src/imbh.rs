@@ -8,10 +8,11 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 
 use crate::domain::{
     DeploymentName, HttpStatus, Namespace, Observation, Revision, Route, RunId, ServerSpan, SpanId,
-    TraceId,
+    StartTime, TimedSpan, TraceId,
 };
 
 const STATUS_CODE_ATTRIBUTE: &str = "http.response.status_code";
@@ -88,6 +89,57 @@ impl SpanQuery {
     }
 }
 
+/// Selects the SERVER spans of one Deployment, of one test run and one route when they are
+/// given.
+#[derive(Debug, Clone)]
+pub struct RevisionQuery {
+    pub namespace: Namespace,
+    pub deployment: DeploymentName,
+    pub run_id: Option<RunId>,
+    pub route: Option<Route>,
+}
+
+impl RevisionQuery {
+    pub fn sql(&self) -> String {
+        let revision = "json_get_str(resource, 'k8s.pod.label.pod-template-hash')";
+        let mut sql = format!(
+            "SELECT hex(trace_id) AS trace_id, hex(span_id) AS span_id, {revision} AS revision, \
+             json_get_num(attributes, {status}) AS http_status, \
+             arrow_cast(start_time, 'Int64') AS start_ns \
+             FROM spans \
+             WHERE kind = 'SERVER' \
+             AND json_get_str(resource, 'k8s.namespace.name') = {namespace} \
+             AND json_get_str(resource, 'k8s.deployment.name') = {deployment} \
+             AND {revision} IS NOT NULL",
+            status = sql_literal(STATUS_CODE_ATTRIBUTE),
+            namespace = sql_literal(self.namespace.as_str()),
+            deployment = sql_literal(self.deployment.as_str()),
+        );
+        if let Some(run_id) = &self.run_id {
+            sql.push_str(&format!(
+                " AND json_get_str(attributes, 'revgate.run_id') = {}",
+                sql_literal(run_id.as_str())
+            ));
+        }
+        if let Some(route) = &self.route {
+            sql.push_str(&format!(" AND name = {}", sql_literal(route.as_str())));
+        }
+        sql
+    }
+}
+
+/// Parses a `/api/query` response body of `RevisionQuery::sql` into one span per
+/// `(trace_id, span_id)`, ordered by those IDs, with the rules of `parse_spans`. Rows of one
+/// span that differ in start time are also an error.
+pub fn parse_timed_spans(body: &str) -> Result<Vec<TimedSpan>, QueryError> {
+    parse_distinct(
+        body,
+        parse_timed_row,
+        |timed| &timed.span,
+        describe_timed_span,
+    )
+}
+
 #[derive(Deserialize)]
 struct Row {
     trace_id: String,
@@ -109,6 +161,20 @@ fn http_status(value: Option<f64>) -> Result<HttpStatus, String> {
     HttpStatus::try_from(value as u16).map_err(|e| format!("{STATUS_CODE_ATTRIBUTE}: {e}"))
 }
 
+#[derive(Deserialize)]
+struct TimedRow {
+    #[serde(flatten)]
+    row: Row,
+    start_ns: i64,
+}
+
+fn parse_timed_row(timed: TimedRow) -> Result<TimedSpan, String> {
+    Ok(TimedSpan {
+        span: parse_row(timed.row)?,
+        start_time: StartTime::from_unix_nanos(timed.start_ns),
+    })
+}
+
 fn parse_row(row: Row) -> Result<ServerSpan, String> {
     Ok(ServerSpan {
         trace_id: row.trace_id.parse::<TraceId>()?,
@@ -118,36 +184,67 @@ fn parse_row(row: Row) -> Result<ServerSpan, String> {
     })
 }
 
-/// Parses a `/api/query` response body into one span per `(trace_id, span_id)`, ordered by
-/// those IDs. Rows that repeat a span with the same revision and status give one span. Rows
-/// that share the IDs and differ in revision or status are an error.
-pub fn parse_spans(body: &str) -> Result<Vec<ServerSpan>, QueryError> {
-    let rows: Vec<Row> = serde_json::from_str(body)
+fn describe_span(span: &ServerSpan) -> String {
+    format!(
+        "revision {} and status {}",
+        span.revision,
+        span.http_status.code()
+    )
+}
+
+fn describe_timed_span(timed: &TimedSpan) -> String {
+    format!(
+        "revision {}, status {}, and start time {}",
+        timed.span.revision,
+        timed.span.http_status.code(),
+        timed.start_time
+    )
+}
+
+/// Parses rows into one record per `(trace_id, span_id)`, ordered by those IDs. Rows that
+/// repeat a record give one record. Rows that share the IDs and differ are an error.
+fn parse_distinct<R: DeserializeOwned, T: PartialEq>(
+    body: &str,
+    parse: impl Fn(R) -> Result<T, String>,
+    span: impl Fn(&T) -> &ServerSpan,
+    describe: impl Fn(&T) -> String,
+) -> Result<Vec<T>, QueryError> {
+    let rows: Vec<R> = serde_json::from_str(body)
         .map_err(|e| QueryError::new(format!("IMBH response is not an array of span rows: {e}")))?;
-    let mut spans = BTreeMap::new();
+    let mut records = BTreeMap::new();
     for (index, row) in rows.into_iter().enumerate() {
-        let span = parse_row(row).map_err(|e| QueryError::new(format!("IMBH row {index}: {e}")))?;
-        match spans.entry((span.trace_id.clone(), span.span_id.clone())) {
+        let record = parse(row).map_err(|e| QueryError::new(format!("IMBH row {index}: {e}")))?;
+        let ids = (
+            span(&record).trace_id.clone(),
+            span(&record).span_id.clone(),
+        );
+        match records.entry(ids) {
             Entry::Vacant(entry) => {
-                entry.insert(span);
+                entry.insert(record);
             }
-            Entry::Occupied(entry) if entry.get() == &span => {}
+            Entry::Occupied(entry) if entry.get() == &record => {}
             Entry::Occupied(entry) => {
-                let earlier = entry.get();
+                let ((trace_id, span_id), earlier) = (entry.key(), entry.get());
                 return Err(QueryError::new(format!(
-                    "IMBH row {index}: trace_id {} span_id {} has revision {} and status {}, \
-                     and an earlier row of the same span has revision {} and status {}",
-                    span.trace_id.as_str(),
-                    span.span_id.as_str(),
-                    span.revision,
-                    span.http_status.code(),
-                    earlier.revision,
-                    earlier.http_status.code(),
+                    "IMBH row {index}: trace_id {} span_id {} has {}, \
+                     and an earlier row of the same span has {}",
+                    trace_id.as_str(),
+                    span_id.as_str(),
+                    describe(&record),
+                    describe(earlier),
                 )));
             }
         }
     }
-    Ok(spans.into_values().collect())
+    Ok(records.into_values().collect())
+}
+
+/// Parses a `/api/query` response body of `SpanQuery::sql` into one span per
+/// `(trace_id, span_id)`, ordered by those IDs. Rows that repeat a span with the same revision
+/// and status give one span. Rows that share the IDs and differ in revision or status are an
+/// error.
+pub fn parse_spans(body: &str) -> Result<Vec<ServerSpan>, QueryError> {
+    parse_distinct(body, parse_row, |span| span, describe_span)
 }
 
 pub struct Client {
@@ -172,7 +269,19 @@ impl Client {
         query: &SpanQuery,
         timeout: Duration,
     ) -> Result<Vec<ServerSpan>, QueryError> {
-        let body = serde_json::json!({ "query": query.sql() }).to_string();
+        parse_spans(&self.post(&query.sql(), timeout)?)
+    }
+
+    pub fn fetch_timed(
+        &self,
+        query: &RevisionQuery,
+        timeout: Duration,
+    ) -> Result<Vec<TimedSpan>, QueryError> {
+        parse_timed_spans(&self.post(&query.sql(), timeout)?)
+    }
+
+    fn post(&self, sql: &str, timeout: Duration) -> Result<String, QueryError> {
+        let body = serde_json::json!({ "query": sql }).to_string();
         let mut response = self
             .agent
             .post(&self.endpoint)
@@ -201,7 +310,7 @@ impl Client {
                 self.endpoint
             )));
         }
-        parse_spans(&text)
+        Ok(text)
     }
 }
 
@@ -266,8 +375,23 @@ pub fn poll(
     Ok(observation)
 }
 
+/// Queries once and returns the distinct spans. The query is cut off at `timeout` minus the
+/// closing reserve.
+pub fn query_once(
+    client: &Client,
+    query: &RevisionQuery,
+    timeout: Duration,
+) -> Result<Vec<TimedSpan>, QueryError> {
+    client.fetch_timed(query, timeout - closing_reserve(timeout))
+}
+
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
 mod tests {
     use serde_json::Value;
 
@@ -350,6 +474,57 @@ mod tests {
         }]);
         assert!(parse_spans(&body.to_string()).is_err());
     }
+
+    fn timed_body(start_ns: Value) -> String {
+        let mut row = row(&"A".repeat(32), &"1".repeat(16), "rev", Value::from(503.0));
+        row["start_ns"] = start_ns;
+        Value::Array(vec![row]).to_string()
+    }
+
+    #[test]
+    fn a_timed_row_keeps_its_span_and_its_start_time() {
+        let spans =
+            parse_timed_spans(&timed_body(Value::from(1_795_920_847_224_467_001i64))).unwrap();
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].span.trace_id.as_str(), "a".repeat(32));
+        assert_eq!(spans[0].span.http_status.code(), 503);
+        assert_eq!(
+            spans[0].start_time,
+            StartTime::from_unix_nanos(1_795_920_847_224_467_001)
+        );
+    }
+
+    #[test]
+    fn a_timed_row_without_a_whole_start_time_is_an_error() {
+        for start_ns in [
+            Value::Null,
+            Value::from(1.5),
+            Value::from("1795920847224467001"),
+        ] {
+            assert!(
+                parse_timed_spans(&timed_body(start_ns.clone())).is_err(),
+                "{start_ns}"
+            );
+        }
+        assert!(parse_timed_spans(&one_row(Value::from(200.0))).is_err());
+    }
+
+    #[test]
+    fn a_timed_row_follows_the_status_rules_of_compare() {
+        for status in [
+            Value::Null,
+            Value::from(500.5),
+            Value::from(99.0),
+            Value::from(600.0),
+        ] {
+            let mut row = row(&"a".repeat(32), &"1".repeat(16), "rev", status.clone());
+            row["start_ns"] = Value::from(1);
+            assert!(
+                parse_timed_spans(&Value::Array(vec![row]).to_string()).is_err(),
+                "{status}"
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -360,6 +535,7 @@ mod tests {
     clippy::indexing_slicing
 )]
 mod properties {
+    use std::collections::BTreeSet;
     use std::str::FromStr;
 
     use proptest::prelude::*;
@@ -627,5 +803,177 @@ mod properties {
             prop_assert_eq!(resent_keys, keys);
             prop_assert_eq!(resent_observation, observation);
         }
+
+        #[test]
+        fn the_revision_sql_outside_its_literals_depends_only_on_the_filters_given(
+            query in revision_query(),
+        ) {
+            let (skeleton, literals) = split_literals(&query.sql()).unwrap();
+            let reference = RevisionQuery {
+                run_id: query.run_id.as_ref().map(|_| "smoke-42".parse().unwrap()),
+                route: query.route.as_ref().map(|_| "GET /checkout".parse().unwrap()),
+                ..reference_revision_query()
+            };
+            let (reference_skeleton, _) = split_literals(&reference.sql()).unwrap();
+            prop_assert_eq!(skeleton, reference_skeleton);
+            let revision_key = "k8s.pod.label.pod-template-hash";
+            let mut expected = vec![
+                revision_key,
+                STATUS_CODE_ATTRIBUTE,
+                "Int64",
+                "SERVER",
+                "k8s.namespace.name",
+                query.namespace.as_str(),
+                "k8s.deployment.name",
+                query.deployment.as_str(),
+                revision_key,
+            ];
+            if let Some(run_id) = &query.run_id {
+                expected.extend(["revgate.run_id", run_id.as_str()]);
+            }
+            if let Some(route) = &query.route {
+                expected.push(route.as_str());
+            }
+            prop_assert_eq!(literals, expected.into_iter().map(str::to_owned).collect::<Vec<_>>());
+        }
+
+        #[test]
+        fn parse_timed_spans_never_panics_on_any_json(value in json_value()) {
+            let _ = parse_timed_spans(&value.to_string());
+            let _ = parse_timed_spans(&Value::Array(vec![value]).to_string());
+        }
+
+        #[test]
+        fn a_timed_row_is_accepted_only_when_parse_spans_accepts_it(
+            value in json_value(),
+            start_ns in prop_oneof![Just(Value::Null), any::<i64>().prop_map(Value::from)],
+        ) {
+            let mut value = value;
+            if let Value::Object(map) = &mut value {
+                map.insert("start_ns".to_owned(), start_ns);
+            }
+            let body = Value::Array(vec![value]).to_string();
+            if let Ok(timed) = parse_timed_spans(&body) {
+                let spans: Vec<ServerSpan> = timed.into_iter().map(|t| t.span).collect();
+                prop_assert_eq!(Ok(spans), parse_spans(&body));
+            }
+        }
+
+        #[test]
+        fn resent_and_reordered_timed_rows_give_the_same_spans(
+            (spans, resent) in timed_spans().prop_flat_map(|spans| {
+                let copies = proptest::collection::vec((1usize..4, any::<bool>()), spans.len());
+                (Just(spans.clone()), copies.prop_map(move |copies| resent_timed_rows(&spans, &copies)).prop_shuffle())
+            }),
+        ) {
+            let once: Vec<Value> = spans.iter().map(|s| timed_row(s, false)).collect();
+            let parsed = parse_timed_spans(&Value::Array(once).to_string()).unwrap();
+            prop_assert_eq!(parsed.len(), spans.len());
+            let mut want: Vec<(String, String, i64)> =
+                spans.iter().map(|s| { let (t, p) = ids(&s.0); (t, p, s.1) }).collect();
+            want.sort();
+            let got: Vec<(String, String, i64)> = parsed
+                .iter()
+                .map(|t| (t.span.trace_id.as_str().to_owned(), t.span.span_id.as_str().to_owned(), t.start_time.unix_nanos()))
+                .collect();
+            prop_assert_eq!(got, want);
+            prop_assert_eq!(parse_timed_spans(&Value::Array(resent).to_string()).unwrap(), parsed);
+        }
+
+        #[test]
+        fn timed_rows_that_share_ids_and_differ_fail_in_every_order(
+            (conflict, rows) in timed_spans()
+                .prop_filter("no span", |spans| !spans.is_empty())
+                .prop_flat_map(|spans| {
+                    let offsets = prop_oneof![
+                        (1u8..3, Just(0u16), Just(0i64)),
+                        (Just(0u8), 1u16..500, Just(0i64)),
+                        (Just(0u8), Just(0u16), prop_oneof![Just(-1i64), Just(1), 2i64..1_000_000_000]),
+                    ];
+                    let copies = proptest::collection::vec((1usize..4, any::<bool>()), spans.len());
+                    (Just(spans.clone()), 0..spans.len(), offsets, copies)
+                })
+                .prop_flat_map(|(spans, pick, (revision_offset, status_offset, start_offset), copies)| {
+                    let (span, start) = spans[pick].clone();
+                    let mut rows = resent_timed_rows(&spans, &copies);
+                    let other = (conflicting(&span, revision_offset, status_offset), start.wrapping_add(start_offset));
+                    rows.push(timed_row(&other, false));
+                    (Just(span), Just(rows).prop_shuffle())
+                }),
+        ) {
+            let error = parse_timed_spans(&Value::Array(rows).to_string()).unwrap_err().to_string();
+            let (trace_id, span_id) = ids(&conflict);
+            prop_assert!(error.contains(&trace_id) && error.contains(&span_id), "{}", error);
+        }
+    }
+
+    fn revision_query() -> impl Strategy<Value = RevisionQuery> {
+        (
+            token(),
+            token(),
+            proptest::option::of(token()),
+            proptest::option::of(route()),
+        )
+            .prop_map(|(namespace, deployment, run_id, route)| RevisionQuery {
+                namespace,
+                deployment,
+                run_id,
+                route,
+            })
+    }
+
+    fn reference_revision_query() -> RevisionQuery {
+        RevisionQuery {
+            namespace: "demo".parse().unwrap(),
+            deployment: "checkout".parse().unwrap(),
+            run_id: None,
+            route: None,
+        }
+    }
+
+    #[test]
+    fn each_filter_changes_the_revision_sql() {
+        let plain = reference_revision_query();
+        let with_run = RevisionQuery {
+            run_id: Some("smoke-42".parse().unwrap()),
+            ..plain.clone()
+        };
+        let with_route = RevisionQuery {
+            route: Some("GET /checkout".parse().unwrap()),
+            ..plain.clone()
+        };
+        let with_both = RevisionQuery {
+            route: with_route.route.clone(),
+            ..with_run.clone()
+        };
+        let skeletons: BTreeSet<String> = [plain, with_run, with_route, with_both]
+            .iter()
+            .map(|q| split_literals(&q.sql()).unwrap().0)
+            .collect();
+        assert_eq!(skeletons.len(), 4);
+    }
+
+    fn timed_spans() -> impl Strategy<Value = Vec<(Span, i64)>> {
+        spans().prop_flat_map(|spans| {
+            let starts = proptest::collection::vec(prop_oneof![0i64..4, any::<i64>()], spans.len());
+            (Just(spans), starts)
+                .prop_map(|(spans, starts)| spans.into_iter().zip(starts).collect())
+        })
+    }
+
+    fn timed_row((span, start): &(Span, i64), upper_case: bool) -> Value {
+        let mut row = row(span, upper_case);
+        row["start_ns"] = Value::from(*start);
+        row
+    }
+
+    fn resent_timed_rows(spans: &[(Span, i64)], copies: &[(usize, bool)]) -> Vec<Value> {
+        spans
+            .iter()
+            .zip(copies)
+            .flat_map(|(span, &(count, upper_case))| {
+                (0..count).map(move |copy| timed_row(span, upper_case && copy % 2 == 1))
+            })
+            .collect()
     }
 }
