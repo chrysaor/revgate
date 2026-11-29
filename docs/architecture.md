@@ -33,6 +33,7 @@ Hexagonal architecture and a functional core share one instinct, which is to kee
   │ rows.rs   rows to spans ──┼──────▶ │ verdict.rs  the decision      │
   │ imbh.rs   imbhd SQL       │        │ diagnosis.rs  span checks     │
   │ clickhouse.rs  ClickHouse │        │ report.rs   JSON, codes       │
+  │                           │        │ report/text.rs  text          │
   │ cluster.rs  Kubernetes API┼──────▶ │ trace.rs    bounded trace     │
   │ target.rs the app, threads┼──────▶ │ send.rs     response tally    │
   │ main.rs   stdout, exit    ┼──────▶ │                               │
@@ -45,6 +46,7 @@ Hexagonal architecture and a functional core share one instinct, which is to kee
 | `src/verdict.rs` | Core | `judge`, which turns two tallies into a `Verdict`, and `evidence`. |
 | `src/diagnosis.rs` | Core | `ObservedSpan`, which keeps a missing or malformed value of a span as an observation, the four rules of `Check`, and `Diagnosis::of`, which counts the spans that break each rule and names their first trace IDs. |
 | `src/report.rs` | Core | The JSON object for each status of each command and the one mapping from status to exit code. |
+| `src/report/text.rs` | Core | `render`, which turns a `Report` into the text for a person: tables with a fixed layout, the trace tree, the color codes when asked, the next commands with shell quoting, and the cleaning of every value with the rule of `src/trace.rs`. It reads the same typed outputs that `serde` serializes, and imports only `report`, `domain`, and `trace::clean`. |
 | `src/trace.rs` | Core | `TraceSpan`, `TraceView`, and the bounds of `trace`. `TraceView::from_spans` orders the spans, keeps the failing spans first when there are too many, and cuts and cleans the text that the app wrote. |
 | `src/send.rs` | Core | `Outcome`, what one request of `send` got back, and `SendTally::of`, which counts the responses of each revision with the evidence rule of `compare`. |
 | `src/cli.rs` | Shell | The clap definitions. It parses every argument into a domain type. |
@@ -108,22 +110,22 @@ arguments ─▶ SendArgs ─▶ Plan ─▶ requests ─▶ Vec<Outcome> ─▶
 
 ## The rules
 
-`scripts/check-architecture.sh` enforces the first four rules. It runs in `scripts/check.sh` and in CI.
+`scripts/check-architecture.sh` enforces the first four rules and rule 4 of `report::text`. It runs in `scripts/check.sh` and in CI.
 
-1. The core does not import the shell. `domain`, `verdict`, `diagnosis`, `report`, `trace`, and `send` never name `crate::cli`, `crate::store`, `crate::rows`, `crate::imbh`, `crate::clickhouse`, `crate::cluster`, or `crate::target`.
+1. The core does not import the shell. `domain`, `verdict`, `diagnosis`, `report`, `report::text`, `trace`, and `send` never name `crate::cli`, `crate::store`, `crate::rows`, `crate::imbh`, `crate::clickhouse`, `crate::cluster`, or `crate::target`.
 2. The core does no I/O. It uses no `clap`, no `ureq`, no `kube`, no `k8s_openapi`, no `tokio`, no clock, no thread, no file, no environment variable, and no print macro.
 3. `domain` imports no other module of the crate.
-4. `verdict`, `diagnosis`, and `trace` import only `domain`. `send` imports only `domain` and `verdict`, whose `Evidence` and bound it shares with `compare`.
+4. `verdict`, `diagnosis`, and `trace` import only `domain`. `send` imports only `domain` and `verdict`, whose `Evidence` and bound it shares with `compare`. Outside its tests, `report::text` reads only `report`, `domain`, and `trace::clean`, so the text cannot reach a value that the JSON does not have.
 5. Raw data becomes a typed value at one place per boundary. Arguments become types in `cli.rs`. The parser of `--imbh-ca-file` and `--clickhouse-ca-file` is `store::CaCertificates::read`, because the certificates it returns are a `ureq` type, and `cli.rs` calls it as the parser of the flag. `--clickhouse-url` becomes `clickhouse::Url`, whose error never repeats the value, and the two credential variables become `clickhouse::Login` in `Cli::parse_args`, only when `--store clickhouse` is chosen. The URL and the headers of `send` become `target::Url` and `target::Header` in their parsers, which `cli.rs` calls, because they hold `ureq` types. A response becomes an `Outcome` in `target.rs`. Rows become `ServerSpan` in `rows::spans`, `TimedSpan` in `rows::timed_spans`, `ObservedSpan` in `rows::observed_spans`, and `TraceSpan` in `rows::trace_spans`. The `parse_*` functions of `imbh.rs` and `clickhouse.rs` only take the rows out of the answer of their store and call these. The Deployment and its ReplicaSets become `ClusterRevision` in `cluster::replica_set_revisions`, a pure function of the `k8s-openapi` types that unit tests and properties call without a server. Code past those places trusts its types.
 6. A rule about the verdict is a pure function with a unit test. A fact about `imbhd` lives in `imbh.rs`, a fact about ClickHouse in `clickhouse.rs`, and `scripts/verify all` proves both.
-7. Every decision has one home. The mapping from status to exit code is in `report.rs` only. The SQL text for a store is in the module of that store only. What a column means is in `rows.rs` only.
+7. Every decision has one home. The mapping from status to exit code is in `report.rs` only. The text of a report is in `report/text.rs` only, and the choice between text and JSON is `OutputFormat::rendering` in `cli.rs`, from whether stdout is a terminal and whether `NO_COLOR` and `TERM` allow color, which `main.rs` reads. The SQL text for a store is in the module of that store only. What a column means is in `rows.rs` only.
 
 The polling loop is in the shell, but its question, "are there enough spans?", is `Observation::is_sufficient` in the core. The loop only asks the question, waits, and watches the clock.
 
 ## How to add things
 
 - **A new verdict rule.** Add a unit test in `src/verdict.rs`, then change `judge`. Touch no shell module.
-- **A new field in the output.** Change `report.rs`, `schema/compare.v1.json`, and `docs/design.md` together.
+- **A new field in the output.** Change `report.rs`, the schema of the command, `report/text.rs` when a person needs the value, and `docs/design.md` together.
 - **A new argument.** Add the type to `domain.rs` if the value has rules, and the flag to `cli.rs`.
 - **A new trace store.** Add a shell module that implements `TraceStore`: SQL or a request for each of the four queries that selects the columns of `rows.rs` with the same meaning, and a function that takes the rows out of its answer. Add a value to `StoreKind` and a branch to `open` in `main.rs`. Prove the meaning of each column against the real store in `scripts/verify all`, as the `clickhouse-` journeys do.
 - **A new command.** Add the subcommand to `cli.rs`, a pure function for its decision, a report function and a schema, and a branch in `main.rs`. `revisions` and `doctor` followed these steps. They read IMBH and call no Kubernetes API, so they needed no new shell module. The Kubernetes mode of `revisions` reaches a second system, so it added `cluster.rs` behind a cargo feature. `doctor` added a core module, `diagnosis.rs`, because its rules are a decision of their own. `send` reaches another outside system, the app under test, so it added a shell module, `target.rs`, next to the core module `send.rs`.

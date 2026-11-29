@@ -24,7 +24,7 @@ Light for those who want it light, and full support for MCP clients and automate
 
 `docs/architecture.md` explains the structure: a functional core and an imperative shell. `scripts/check-architecture.sh` enforces it.
 
-- The core is `src/domain.rs`, `src/verdict.rs`, `src/diagnosis.rs`, `src/report.rs`, `src/trace.rs`, and `src/send.rs`. It imports no shell module and does no I/O: no `clap`, no `ureq`, no `kube`, no `tokio`, no clock, no print macro.
+- The core is `src/domain.rs`, `src/verdict.rs`, `src/diagnosis.rs`, `src/report.rs`, `src/report/text.rs`, `src/trace.rs`, and `src/send.rs`. It imports no shell module and does no I/O: no `clap`, no `ureq`, no `kube`, no `tokio`, no clock, no print macro.
 - The shell is `src/cli.rs`, `src/store.rs`, `src/rows.rs`, `src/imbh.rs`, `src/clickhouse.rs`, `src/cluster.rs`, `src/target.rs`, and `src/main.rs`.
 - `src/cluster.rs` is the Kubernetes API boundary, built only with the `kubernetes` feature. It reads the Deployment and its ReplicaSets with two GET requests and turns them into domain types in one pure function. Without `--cluster` or `REVGATE_CLUSTER`, no code path reaches it.
 - `src/cli.rs` is the argument boundary. It parses and validates once and builds the types in `src/domain.rs`. Code past it does not validate again.
@@ -32,18 +32,18 @@ Light for those who want it light, and full support for MCP clients and automate
 - `src/imbh.rs` is the IMBH adapter. It builds the SQL for `imbhd` and calls `POST /api/query`.
 - `src/clickhouse.rs` is the ClickHouse adapter. It builds constant SQL for the exporter table, sends every value as a `param_<name>` query parameter, and sends the user and the password from `REVGATE_CLICKHOUSE_USER` and `REVGATE_CLICKHOUSE_PASSWORD` in headers. The password never appears in a flag, a URL, stdout, stderr, or an error.
 - `src/target.rs` is the boundary to the app under test. `send` sends its requests there and reads the status and the `x-revgate-revision` header of each response.
-- `src/report.rs` owns the JSON output and the one mapping from status to exit code.
+- `src/report.rs` owns the JSON output and the one mapping from status to exit code. `src/report/text.rs` renders the same report as text for a person.
 - Do not add a trait for a dependency that has one implementation. `TraceStore` is the one port, and `docs/architecture.md` says why it sits at the level of typed spans.
 - `schema/compare.v1.json`, `schema/revisions.v1.json`, `schema/doctor.v1.json`, `schema/trace.v1.json`, and `schema/send.v1.json` are the public contracts of the output. Change it with the code, and raise `schema_version` when a field or a status changes meaning.
 
 ## The output contract
 
-- stdout carries one JSON object. Progress goes to stderr.
+- stdout carries one report: one JSON object, or the same report as text with `--output text` or on a terminal. Progress goes to stderr. `docs/design.md` has the rules of the text.
 - The command never prompts and ends within `--timeout`.
 - Exit codes: 0 `pass` or `ok`, 1 `regression` or `checks_failed`, 2 argument error, 3 `inconclusive`, 4 `query_failed`, 5 report not written, 6 `not_found`, 7 `cluster_failed`, 8 `incomplete`.
 - Compare rates from the integer counts. Two rounded percentages subtracted in `f64` misjudge an increase that equals the allowance.
 - Values from arguments reach SQL. The domain types restrict their characters. Do not build SQL from a raw string. For ClickHouse, the SQL is constant text and every value is a query parameter.
-- Text that the app under test wrote in a span is untrusted. Keep it inside JSON strings, bounded and with hidden characters replaced, as `src/trace.rs` does. Never print it to stderr or put it in an error message.
+- Text that the app under test wrote in a span is untrusted. Keep it inside JSON strings, or in the text of `src/report/text.rs`, bounded and with hidden characters replaced, as `src/trace.rs` does. Never print it to stderr or put it in an error message.
 
 ## IMBH and ClickHouse facts are not guesses
 

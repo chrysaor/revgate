@@ -1,6 +1,6 @@
 # Design
 
-Design 0.1, 2026-11-28. Updated 2026-11-29 with the results of the kind test, the `revisions`, `doctor`, and `send` commands, the Kubernetes mode, and ClickHouse as a second trace store.
+Design 0.1, 2026-11-28. Updated 2026-11-29 with the results of the kind test, the `revisions`, `doctor`, and `send` commands, the Kubernetes mode, ClickHouse as a second trace store, and the text output for a person.
 
 This document covers what the CLI does. [The architecture](architecture.md) covers how the code is organized.
 
@@ -14,7 +14,7 @@ Light for those who want it light, and full support for MCP clients and automate
 
 - The default build and the default behavior stay small. `compare` reads traces from IMBH, or from ClickHouse with `--store clickhouse`, and contacts nothing else. It needs no cluster credentials. `send` is the one command that contacts the app under test, and only at the URL that the caller names.
 - A capability that costs something is opt-in: a cargo feature when it adds dependencies, a flag or a separate command when it reaches another system. The Kubernetes mode, the MCP server, and any command that changes a rollout follow this rule.
-- An agent is a first-class user. Every command prints one JSON object with a published schema, never prompts, ends within its timeout, and reports its result in the exit code. A new command must hold to the same contract.
+- An agent is a first-class user. Every command prints one JSON object with a published schema to a program, and the same report as text to a person at a terminal, never prompts, ends within its timeout, and reports its result in the exit code. A new command must hold to the same contract.
 - An opt-in capability adds context or convenience. It does not change what a verdict means.
 
 ## Commands
@@ -39,7 +39,7 @@ revgate compare \
 	--run-id smoke-42 --route 'GET /checkout' \
 	--baseline 64b8d95f77 --candidate 75bc9649b6 \
 	--expected-per-revision 100 --max-delta-pp 5 \
-	--timeout 30s --output json
+	--timeout 30s
 ```
 
 ```json
@@ -59,7 +59,7 @@ revgate compare \
 
 ## Output contract
 
-- The command writes one JSON object to stdout and progress logs to stderr.
+- The command writes one report to stdout and progress logs to stderr. The report is one JSON object, or the same report as text, as [Text for a person](#text-for-a-person) describes.
 - `schema/compare.v1.json`, `schema/revisions.v1.json`, `schema/doctor.v1.json`, `schema/trace.v1.json`, and `schema/send.v1.json` are the versioned JSON Schemas of the objects of `compare`, `revisions`, `doctor`, `trace`, and `send`. `schema_version` changes when a field or a status value changes meaning.
 - The command never prompts. It ends within `--timeout`, which is at most 24 hours. A longer value is an argument error.
 - A duration is a whole number and one unit: `ms`, `s`, `m`, or `h`, such as `500ms` or `2m`. The CLI parses it itself. The `humantime` crate that did this before has an unmaintained advisory, RUSTSEC-2026-0542.
@@ -80,6 +80,72 @@ revgate compare \
 | 6 | `not_found` | `trace` read no span of the trace from the trace store. |
 | 7 | `cluster_failed` | `revisions --cluster` could not read the Deployment or its ReplicaSets from the Kubernetes API. |
 | 8 | `incomplete` | `send` got no response to some requests, or the timeout ran out before it sent them all. |
+
+## Text for a person
+
+`--output auto|json|text`, or `REVGATE_OUTPUT`, chooses how `compare`, `revisions`, `doctor`, `trace`, and `send` write their report. `auto`, the default, writes text when stdout is a terminal and JSON otherwise, so a pipe, a file, a CI log, and an agent get JSON without a flag. `--output json` writes JSON to a terminal too. A flag wins over the variable, and a value other than the three is an argument error with exit code 2.
+
+The text is a second rendering of the same report. It shows no value that the JSON lacks, the exit code is the same, and the command still never prompts and never redraws the screen. A contract test of each command runs it on one input with `--output text` and `--output json` and checks every value that the text shows against the JSON, and the `text-` journeys of `scripts/verify` do the same against a real `imbhd` and ClickHouse.
+
+```text
+REGRESSION  the 5xx rate of the candidate rose by more than the allowance
+
+  revision    requests  5xx    rate
+  64b8d95f77       100    0   0.00%  baseline
+  75bc9649b6       100   10  10.00%  candidate
+
+  difference  +10 pp
+  allowed     5 pp
+  expected    100 spans per revision
+
+  evidence
+    4bf92f3577b34da6a3ce929d0e0e4736  HTTP 500
+
+next
+  revgate trace 4bf92f3577b34da6a3ce929d0e0e4736 --imbh-url http://imbh:4318
+```
+
+- The first line is the status in capital letters and a sentence. `compare` puts the verdict first, then the table of both revisions, the difference and the allowance, the reason of an `inconclusive` verdict in the first line, and the evidence.
+- `revisions` is a table, oldest first. With `--cluster` it adds the ReplicaSet revision and the ready and desired replicas, `gone` for a revision whose ReplicaSet is gone, and a `without spans` table.
+- `doctor` writes one line per check with `ok` or `failed`, and under a failed check what to fix and its trace IDs.
+- `trace` draws the spans as a tree by parent, each with its kind, service, duration, status, HTTP status, and revision, and its status message and exceptions under it. A span whose parent is not in the view starts a tree of its own, and a cycle of parents still draws every span once.
+- `send` writes the counts, a table of the statuses of each revision, and the evidence.
+- `query_failed`, `cluster_failed`, `not_found`, and `incomplete` are text too: the status, what failed, and the error.
+- `schema` prints the JSON Schema whatever `--output` and stdout are, and takes no `--output`. Its output is a document for a program, a JSON Schema is already readable as it is, and a text form would be a second schema to keep in step.
+
+### Next commands
+
+The text ends with `next` and the commands that follow, filled with the values of this run, so a person can copy one line. The JSON has no such field: a program builds its own next call.
+
+| After | Next |
+| --- | --- |
+| `compare` with evidence | `trace` of the first evidence trace |
+| `compare` that is `inconclusive` | `doctor` with the same filters, before `trace` |
+| `revisions` with two or more revisions | `compare` with the older of the last two as the baseline and the newer as the candidate |
+| `revisions` with no revision | `doctor` with the same filters |
+| `doctor` that passed | `revisions` with the same filters |
+| `doctor` with a failed check | `trace` of the first trace of the first failed check |
+| `send` | `revisions` with the run ID |
+
+- A next command repeats a value only when it came from the command line. A value from a `REVGATE_*` variable or a default is left out, because the shell that runs the next command has the same variables, and a variable can hold a secret. No credential is a flag: the ClickHouse user and password come only from variables, and `--header` values of `send` never reach the output.
+- An `--imbh-url` with `@`, `?`, or `#` can carry a user, a password, or a token, so the next command names the flag without its value. A `--clickhouse-url` with them is already an argument error.
+- A value that the command does not know is not written as a placeholder such as `<route>`, which a shell reads as a redirection that creates a file. The line below the command says `add --run-id and --route` instead. The `--expected-per-revision` of the `compare` after `revisions` is the smaller count of the two revisions, and only when `--run-id` and `--route` were given, because the count of another run or route is not the count of this one.
+- Each word is quoted for a POSIX shell: a word of letters, digits, and `-_./:=@%+,` as it is, and any other word in single quotes with each `'` written as `'\''`. A property test reads every quoted word back.
+
+### Argument errors
+
+A missing required value keeps the message, the usage line, the exit code 2, and the empty stdout of clap, and adds a `tip:` line that names what finds the value: `revisions` for `--baseline` and `--candidate`, `revisions` or `send` for `--expected-per-revision`, `kubectl get deployments` for `--namespace` and `--deployment`, and `compare` or `doctor` for a trace ID. Two values with the same tip get it once.
+
+### Decisions
+
+| Question | Choice | Rejected |
+| --- | --- | --- |
+| Where the text comes from | `src/report/text.rs`, in the core: a pure function of the typed `Report` that `serde` serializes, the same input as the JSON, plus the values that the next commands repeat. | Rendering from a `serde_json::Value`, where a renamed field would vanish from the text without a compile error. Rendering in `main.rs`, in the shell, away from the unit tests and properties of the core. |
+| Width | A fixed layout. Columns are two spaces apart and padded by character count, and nothing is cut. Every value in a column has ASCII characters by its rule: revisions, counts, rates, hexadecimal IDs, and timestamps. Text that the app wrote, which `trace` already bounds to 256 or 1024 bytes, comes last on its line, and the terminal wraps it. | Reading the terminal width, which needs an `ioctl` through `unsafe` code or a new crate, and makes the text differ between a terminal and `--output text \| less`. Cutting long values, which breaks a trace ID or a revision that a person copies into the next command. |
+| Color | Only when stdout is a terminal, `NO_COLOR` is unset or empty, and `TERM` is not `dumb`. `--output text` into a pipe or a file has no color. The status word, `ok` and `failed` of `doctor`, an `error` span status, and a 5xx code are bold green, red, or yellow, with codes that the renderer writes itself. Each colored item is also a word, so the meaning never depends on color, and a reader who cannot tell red from green loses nothing. | A `--color` flag, which no use asks for yet. A color crate, a dependency for six escape codes. |
+| Hidden characters | Every piece of text goes through `trace::clean` before the renderer adds a color code. A control character, which includes the escape that starts CSI and OSC sequences and the line feed, a bidirectional formatting character, or a line or paragraph separator in any value becomes U+FFFD. The only escape bytes in the output are the color codes. | Cleaning only the fields that the app wrote, which would trust every other path that a value takes, such as the error of a store that quotes its answer. |
+| Progress | stderr is unchanged. revgate writes its progress lines before the report, so on a terminal they come first and in whole lines. | Hiding progress on a terminal, which would make the two renderings differ on stderr. |
+| A report file | None. Exit code 5 means that the report was not written to stdout. A future file output, such as `--report-file`, writes JSON whatever `--output` says, because a file is read by a program. | |
 
 ## The verdict
 
