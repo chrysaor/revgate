@@ -53,7 +53,7 @@ cargo install revgate --locked
 
 [The releases](https://github.com/chrysaor/revgate/releases) have archives with a built binary for Linux on x86-64 and ARM64 and for macOS on Apple silicon. Each archive has a `.sha256` file.
 
-The build needs Rust 1.85 or later.
+The build needs Rust 1.95 or later.
 
 ## List the revisions
 

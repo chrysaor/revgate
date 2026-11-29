@@ -16,7 +16,7 @@ Run one command before you send a pull request:
 scripts/check.sh
 ```
 
-The script runs `cargo fmt --check`, the comment check, the architecture check, `cargo clippy`, and `cargo test`, for the crate and for the sample app in `examples/checkout`. It also lints the crate without its default `tls` feature and runs the test of that build. CI runs the same script on Linux and macOS, and checks that the crate builds with Rust 1.85.
+The script runs `cargo fmt --check`, the comment check, the architecture check, `cargo clippy`, and `cargo test`, for the crate and for the sample app in `examples/checkout`. It also lints the crate without its default `tls` feature and runs the test of that build. CI runs the same script on Linux and macOS, and checks that the crate builds with Rust 1.95.
 
 Start a change with a test that fails, and see it fail before you change the code. [docs/testing.md](docs/testing.md) says where the test goes.
 
