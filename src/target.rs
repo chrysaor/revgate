@@ -11,8 +11,8 @@ use ureq::AsSendBody;
 use ureq::http::{HeaderName, HeaderValue, Method, Request, Uri};
 
 use crate::domain::{HttpStatus, Revision, RunId, TraceId};
-use crate::imbh::closing_reserve;
 use crate::send::{Answer, Outcome};
+use crate::store::closing_reserve;
 
 /// The request header that carries the run ID, which the app records as `revgate.run_id`.
 pub const RUN_ID_HEADER: &str = "x-revgate-run-id";
