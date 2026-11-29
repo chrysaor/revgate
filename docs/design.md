@@ -1,18 +1,18 @@
 # Design
 
-Design 0.1, 2026-11-28. Updated 2026-11-29 with the results of the kind test, the `revisions`, `doctor`, and `send` commands, and the Kubernetes mode.
+Design 0.1, 2026-11-28. Updated 2026-11-29 with the results of the kind test, the `revisions`, `doctor`, and `send` commands, the Kubernetes mode, and ClickHouse as a second trace store.
 
 This document covers what the CLI does. [The architecture](architecture.md) covers how the code is organized.
 
 `revgate` answers one question for an agent or a CI job. Did the candidate revision of a Deployment return more HTTP 5xx responses than the baseline revision for the same test requests?
 
-A test sends the same requests to both revisions. The sample app records an OpenTelemetry trace for every request and sends it to one `imbhd` instance, the reference server of [IMBH](https://github.com/moriyoshi/imbh). The CLI reads those traces, compares the HTTP 5xx rates, and prints a verdict with the trace IDs of failed requests. The agent reads the verdict and the trace IDs to explain the result.
+A test sends the same requests to both revisions. The sample app records an OpenTelemetry trace for every request and sends it to one `imbhd` instance, the reference server of [IMBH](https://github.com/moriyoshi/imbh). With `--store clickhouse`, the CLI reads the same spans from the ClickHouse table of the OpenTelemetry Collector `clickhouse` exporter instead, as [ClickHouse](#clickhouse) describes. The CLI reads those traces, compares the HTTP 5xx rates, and prints a verdict with the trace IDs of failed requests. The agent reads the verdict and the trace IDs to explain the result.
 
 ## Direction
 
 Light for those who want it light, and full support for MCP clients and automated agents for those who want more.
 
-- The default build and the default behavior stay small. `compare` reads traces from IMBH and contacts nothing else. It needs no cluster credentials. `send` is the one command that contacts the app under test, and only at the URL that the caller names.
+- The default build and the default behavior stay small. `compare` reads traces from IMBH, or from ClickHouse with `--store clickhouse`, and contacts nothing else. It needs no cluster credentials. `send` is the one command that contacts the app under test, and only at the URL that the caller names.
 - A capability that costs something is opt-in: a cargo feature when it adds dependencies, a flag or a separate command when it reaches another system. The Kubernetes mode, the MCP server, and any command that changes a rollout follow this rule.
 - An agent is a first-class user. Every command prints one JSON object with a published schema, never prompts, ends within its timeout, and reports its result in the exit code. A new command must hold to the same contract.
 - An opt-in capability adds context or convenience. It does not change what a verdict means.
@@ -21,14 +21,14 @@ Light for those who want it light, and full support for MCP clients and automate
 
 | Command | Purpose | State |
 | --- | --- | --- |
-| `compare` | Compare two revisions for one test run and one HTTP route. | Implemented. Checked against `imbhd` 0.9.0. |
+| `compare` | Compare two revisions for one test run and one HTTP route. | Implemented. Checked against `imbhd` 0.9.0 and against ClickHouse 26.10 with the Collector contrib 0.165.0. |
 | `schema compare` | Print the JSON Schema of the `compare` output. | Implemented. |
-| `revisions` | List the revisions of a Deployment from its SERVER spans, oldest first, with the requests observed for each. | Implemented. Checked against `imbhd` 0.9.0 and on kind. |
+| `revisions` | List the revisions of a Deployment from its SERVER spans, oldest first, with the requests observed for each. | Implemented. Checked against `imbhd` 0.9.0, against ClickHouse 26.10 with the Collector contrib 0.165.0, and on kind. |
 | `revisions --cluster` | Add the ReplicaSet revision number, replicas, and ready replicas of each revision from the Kubernetes API. Needs the `kubernetes` feature. | Implemented. Checked with a fake API server and on kind. |
 | `schema revisions` | Print the JSON Schema of the `revisions` output. | Implemented. |
-| `doctor` | Check that the SERVER spans of a Deployment record what `compare` needs, and name the traces of the spans that do not. | Implemented. Checked against `imbhd` 0.9.0 and on kind. |
+| `doctor` | Check that the SERVER spans of a Deployment record what `compare` needs, and name the traces of the spans that do not. | Implemented. Checked against `imbhd` 0.9.0, against ClickHouse 26.10 with the Collector contrib 0.165.0, and on kind. |
 | `schema doctor` | Print the JSON Schema of the `doctor` output. | Implemented. |
-| `trace` | Print the spans and exception messages of one trace, such as a trace ID from `evidence`. | Implemented. Checked against `imbhd` 0.9.0 and on kind. |
+| `trace` | Print the spans and exception messages of one trace, such as a trace ID from `evidence`. | Implemented. Checked against `imbhd` 0.9.0, against ClickHouse 26.10 with the Collector contrib 0.165.0, and on kind. |
 | `schema trace` | Print the JSON Schema of the `trace` output. | Implemented. |
 | `send` | Send requests that carry a run ID to the app under test, and count the responses of each revision. | Implemented. Checked against `imbhd` 0.9.0 with a stand-in app and on kind. |
 | `schema send` | Print the JSON Schema of the `send` output. | Implemented. |
@@ -75,9 +75,9 @@ revgate compare \
 | 1 | `checks_failed` | `doctor` found no span, or a check failed. |
 | 2 | none | A required argument is missing or malformed. stdout is empty. |
 | 3 | `inconclusive` | A revision has fewer spans than `--expected-per-revision`. `reason` is `insufficient_spans`, and the object reports expected and observed counts. |
-| 4 | `query_failed` | The IMBH request failed or the response could not be read. |
+| 4 | `query_failed` | The request to the trace store failed or the response could not be read. |
 | 5 | none | revgate could not encode or write its report. |
-| 6 | `not_found` | `trace` read no span of the trace from IMBH. |
+| 6 | `not_found` | `trace` read no span of the trace from the trace store. |
 | 7 | `cluster_failed` | `revisions --cluster` could not read the Deployment or its ReplicaSets from the Kubernetes API. |
 | 8 | `incomplete` | `send` got no response to some requests, or the timeout ran out before it sent them all. |
 
@@ -293,7 +293,7 @@ The response stays small:
 
 ## The trace command
 
-`compare` names at most three failed requests in `evidence`. `trace` reads every span of one of them, so an agent can say why the request failed without a second tool. It reads IMBH only, like `compare`.
+`compare` names at most three failed requests in `evidence`. `trace` reads every span of one of them, so an agent can say why the request failed without a second tool. It reads the trace store only, like `compare`.
 
 ```sh
 revgate trace 300bf9f2e29fb2040c0d65b7a36dcad5 --timeout 30s
@@ -316,7 +316,7 @@ The output for a failed request of the sample app on kind:
 
 - The trace ID is a positional argument with the rule of a trace ID in a row: 32 hexadecimal digits in either case. Any other value is an argument error with exit code 2. The output names the ID in lowercase.
 - The command sends one query, `WHERE trace_id = X'<id>'`. The literal compares the binary column itself, so `imbhd` pushes the filter into the scan. The ID reaches the SQL only as a `TraceId`, whose characters are hexadecimal digits.
-- The command does not poll. The query is cut off at `--timeout` minus the closing reserve of `compare`. `--imbh-url`, `REVGATE_IMBH_URL`, `--imbh-ca-file`, and `REVGATE_IMBH_CA_FILE` work as in the other commands.
+- The command does not poll. The query is cut off at `--timeout` minus the closing reserve of `compare`. `--store` and the flags and variables of each store work as in the other commands.
 - A span counts once per `(trace_id, span_id)`, as in `compare`. Rows of one span that differ in any field fail the command with `query_failed`, because a resent span is identical to the first.
 - Each span keeps its span ID, parent span ID, name, kind, `service.name`, start time, duration, status code and message, `http.response.status_code`, `pod-template-hash`, and the `exception.type` and `exception.message` of each `exception` event. A field that the span lacks is null, and the key stays in the object. `start_time` has the format of `first_seen` in `revisions`. The kind and the status code are lowercase words.
 - The spans are ordered by start time and then by span ID.
@@ -336,7 +336,7 @@ The output is bounded, so an agent can read it whole whatever the app wrote.
 
 - When a trace has more than 64 spans, the command keeps the spans that explain a failure first: status `Error`, an exception, or an HTTP status from 500 to 599. The earliest of them come first, and the earliest of the rest fill the remaining places. A trace from `evidence` failed, so its failure stays in view however large the trace is.
 - A text is cut at a character boundary. `truncated` is true when a span, an exception, or a part of a text was left out, and `span_count` is the count of distinct spans before the bound.
-- The stack trace, `exception.stacktrace`, is left out. It is often several kilobytes of file paths and source lines, which spend the reader's context and expose the layout of the app, and the type and the message already name the failure. An agent that needs it reads it from IMBH.
+- The stack trace, `exception.stacktrace`, is left out. It is often several kilobytes of file paths and source lines, which spend the reader's context and expose the layout of the app, and the type and the message already name the failure. An agent that needs it reads it from the trace store.
 - The bounds are constants in `src/trace.rs` and in the schema. No flag changes them, so the schema states the largest object that the command writes. With every text at its bound and made of characters that JSON escapes, 64 spans take 880317 bytes.
 
 ### Text that the app wrote
@@ -527,16 +527,123 @@ Queries sent by hand with `curl` to `imbhd` 0.9.0 on 2026-11-29, and the `trace`
 - `imbhd` stores a resent span as a second row with the same events. `trace` counts it once.
 - A trace of 81 spans gives 64 spans with `truncated` true, and both failing spans stay in view, one of them the last to start.
 
+## ClickHouse
+
+`compare`, `revisions`, `doctor`, and `trace` can read the spans from ClickHouse in place of `imbhd`: the table that the `clickhouse` exporter of the OpenTelemetry Collector contrib distribution writes. The four commands keep their output, their schemas, their verdicts, and their exit codes. Only the store changes.
+
+```sh
+export REVGATE_CLICKHOUSE_USER=revgate_reader
+export REVGATE_CLICKHOUSE_PASSWORD='...'
+revgate compare --store clickhouse --clickhouse-url http://clickhouse:8123 \
+	--namespace demo --deployment checkout --run-id smoke-42 --route 'GET /checkout' \
+	--baseline 64b8d95f77 --candidate 75bc9649b6 --expected-per-revision 100
+```
+
+| Flag | Variable | Default | Meaning |
+| --- | --- | --- | --- |
+| `--store` | `REVGATE_STORE` | `imbh` | `imbh` or `clickhouse`. |
+| `--clickhouse-url` | `REVGATE_CLICKHOUSE_URL` | `http://127.0.0.1:8123` | The HTTP interface, `http://` or `https://`. |
+| `--clickhouse-ca-file` | `REVGATE_CLICKHOUSE_CA_FILE` | none | The CA file for an `https://` ClickHouse, with the rules of `--imbh-ca-file`. |
+| `--clickhouse-database` | `REVGATE_CLICKHOUSE_DATABASE` | `otel` | The `database` setting of the exporter. |
+| `--clickhouse-table` | `REVGATE_CLICKHOUSE_TABLE` | `otel_traces` | The `traces_table_name` setting of the exporter. |
+| none | `REVGATE_CLICKHOUSE_USER` | none | The user. |
+| none | `REVGATE_CLICKHOUSE_PASSWORD` | none | The password. |
+
+What a ClickHouse needs for `revgate`:
+
+- The HTTP interface, port 8123 by default, reachable from where `revgate` runs. The exporter writes over the native protocol on port 9000. `revgate` only reads, and reads over HTTP with the `ureq` client it already has.
+- A user that can read the span table and nothing else. `readonly = 1` is enough, because every query is a `SELECT` sent in the body of a POST:
+
+```sql
+CREATE USER revgate_reader IDENTIFIED BY '...' SETTINGS readonly = 1;
+GRANT SELECT ON otel.otel_traces TO revgate_reader;
+```
+
+- The schema that the exporter creates with `create_schema: true`, whose attributes are `Map(LowCardinality(String), String)` columns. The exporter has an option for a schema with the `JSON` type, and `revgate` does not read it.
+
+### Decisions
+
+- **HTTP, not the native protocol.** The exporter writes over the native protocol, and the `clickhouse` crate reads it, but that crate and its async runtime would be new dependencies for four queries. The HTTP interface answers the same SQL with JSON, which `ureq` and `serde_json` already read. ClickHouse support adds no dependency and no cargo feature. Without `--store clickhouse`, no code path reaches it.
+- **One port at the level of rows.** `src/store.rs` holds the four queries and the `TraceStore` trait. Each store selects the same columns with the same meaning, so `src/rows.rs` turns the rows of both stores into spans with one set of rules, including the rule that counts each `(trace_id, span_id)` once and fails on rows of one span that differ. Only the SQL, the request, and the shape of the answer differ. [The architecture](architecture.md#when-a-port-arrives) has the reason for a trait over an enum.
+- **Constant SQL and query parameters.** The SQL for ClickHouse is built from constant text alone. Every value, the database and the table included, reaches ClickHouse as a `param_<name>` field of the URL that the SQL names as `{name:String}` or `{name:Identifier}`. A value cannot change the SQL, whatever its characters. The domain types still restrict the characters of every value, as for `imbhd`.
+- **A backslash is doubled.** ClickHouse reads the value of a query parameter in its escaped text format, where a backslash starts an escape sequence. A route that ends in a backslash fails with `CANNOT_PARSE_ESCAPE_SEQUENCE`, and `\N` reads as the empty string. `clickhouse::param_value` doubles each backslash, so the value arrives as it is. A route of `GET /o'brien\N\` selects its spans in `scripts/verify all`.
+- **The database and the table are identifiers.** `--clickhouse-database` and `--clickhouse-table` take 1 to 255 ASCII letters, digits, and underscores, the `Identifier` domain type. ClickHouse quotes an `Identifier` parameter itself.
+- **Credentials only from the environment and only in headers.** The user and the password come from `REVGATE_CLICKHOUSE_USER` and `REVGATE_CLICKHOUSE_PASSWORD`. No flag takes them, so they never show in the process list. They travel in the `X-ClickHouse-User` and `X-ClickHouse-Key` headers, never in the URL, which a proxy or an error could log. A `--clickhouse-url` with a user, a password, a query, or a fragment is an argument error, and the message does not repeat the URL. A value that is not UTF-8 or holds a control character is an argument error that names the variable and not the value. An unset or empty variable sends no header. The variables are read only with `--store clickhouse`. A contract test sends a password through every failure path, a refused connection, a 403, a 500, a body that is not JSON, and conflicting rows, and finds it in neither stdout nor stderr. `scripts/verify all` searches every file of its evidence for the password.
+- **`FORMAT JSON`, not `JSONEachRow`.** The answer is one object, so an answer that is cut off does not parse, and the command fails with `query_failed`. The rows are its `data` array.
+- **POST, not GET.** The SQL is the body of the request and stays out of the URL.
+
+### The query
+
+The SQL for each store selects the same columns. For every command, a row is the one that `src/rows.rs` reads.
+
+| Column or filter | `imbhd` 0.9.0 | The table of the `clickhouse` exporter |
+| --- | --- | --- |
+| SERVER spans | `kind = 'SERVER'` | `SpanKind = 'Server'` |
+| `trace_id`, `span_id` | `hex(trace_id)`, `hex(span_id)` | `TraceId`, `SpanId` |
+| `--route`, `name` | `name` | `SpanName` |
+| `--namespace` | `json_get_str(resource, 'k8s.namespace.name')` | `ResourceAttributes['k8s.namespace.name']` |
+| `--deployment` | `json_get_str(resource, 'k8s.deployment.name')` | `ResourceAttributes['k8s.deployment.name']` |
+| `revision`, `--baseline`, `--candidate` | `json_get_str(resource, 'k8s.pod.label.pod-template-hash')` | `ResourceAttributes['k8s.pod.label.pod-template-hash']` |
+| A span with a revision, in `revisions` | `... IS NOT NULL` | `mapContains(ResourceAttributes, 'k8s.pod.label.pod-template-hash')` |
+| `--run-id` | `json_get_str(attributes, 'revgate.run_id')` | `SpanAttributes['revgate.run_id']` |
+| `has_run_id`, in `doctor` | `CASE WHEN ... IS NULL THEN 0 ELSE 1 END` | `mapContains(SpanAttributes, 'revgate.run_id')` |
+| `http_status` | `json_get_num(attributes, 'http.response.status_code')`, a number or null | `SpanAttributes['http.response.status_code']`, the text of the attribute, empty when it is missing |
+| `start_ns` | `arrow_cast(start_time, 'Int64')` | `toUnixTimestamp64Nano(Timestamp)` |
+| `name` and `revision`, in `doctor` | `left(..., 513)`, `left(..., 64)` | `leftUTF8(..., 513)`, `leftUTF8(..., 64)` |
+| The latest spans, in `doctor` | `ORDER BY start_time DESC LIMIT 10001` | `ORDER BY Timestamp DESC LIMIT 10001` |
+| One trace | `trace_id = X'<id>'` | `TraceId = {trace_id:String}` |
+| `parent_span_id` | `hex(parent_span_id)`, null for a root | `nullIf(ParentSpanId, '')` |
+| `kind`, `status_code` | `kind`, `status_code` | `upper(SpanKind)`, `upper(StatusCode)` |
+| `service` | `service` | `ResourceAttributes['service.name']`, null when the key is missing |
+| `duration_ns` | `duration_ns`, 0 for a span that ends before it starts | `Duration`, 0 when it is 2^63 or more |
+| `status_message` | `status_message`, null when the span sent none | `nullIf(StatusMessage, '')` |
+| `events` | `events`, JSON text | `arrayZip(Events.Name, Events.Attributes)` |
+
+The status column of ClickHouse is text, so `src/rows.rs` reads a text with the `f64` parser of Rust, and a text that does not parse as null. That parser agrees with `json_get_num` on every string that the facts about `imbhd` list: `"500"`, `"0500"`, `"+500"`, `"500.0"`, and `"5e2"` give 500, and `""`, `"abc"`, `" 500"`, and `"500 "` give null. `"NaN"` and `"inf"` parse, and the rule of a status rejects them, as it rejects them from `imbhd`.
+
+### Where the stores differ
+
+- **Every attribute is text in ClickHouse.** The exporter stores an integer attribute 42 as `"42"` and a double 42.5 as `"42.5"`. `json_get_str` of `imbhd` is null for a number. A run ID or a `pod-template-hash` recorded as a number is therefore missing in `imbhd` and present in ClickHouse. `doctor` on `imbhd` counts such a span as one without a run ID. On ClickHouse the span belongs to run `42`. An app that records the run ID as a string sees no difference.
+- **Errors name the store and its row.** A row that breaks a rule fails the command on both stores, and the message starts with `IMBH row` or `ClickHouse row`. The stores return rows in different orders, so the row number differs, and for rows of one span that differ, the two stores can name them in the other order.
+- **A ClickHouse error carries the start of the SQL.** ClickHouse puts the query in the text of some errors, and the command keeps the first 200 characters of the body, as for `imbhd`. The SQL is constant text, and it holds no value and no credential.
+
+### What `scripts/verify all` confirms against a real ClickHouse
+
+The script starts `clickhouse/clickhouse-server:26.10.12.13-alpine` and `otel/opentelemetry-collector-contrib:0.165.0` with the `clickhouse` exporter, `create_schema: true`, database `otel`, and table `otel_traces`. It sends every span over OTLP/HTTP to both `imbhd` and the Collector, waits until ClickHouse holds as many rows as `imbhd`, and runs each journey of `compare`, `revisions`, `doctor`, and `trace` against both. A `clickhouse-` journey passes when the exit code and the stdout of ClickHouse are byte for byte those of `imbhd`. When `imbhd` fails the query, the ClickHouse error must start with `ClickHouse` and hold the text that the journey wants, with `IMBH` replaced. It confirmed these facts on 2026-11-29, and queries sent by hand with `curl` to the same images showed the rest:
+
+- The exporter creates `otel.otel_traces`, `otel.otel_traces_trace_id_ts`, and the materialized view `otel.otel_traces_trace_id_ts_mv`. The engine of `otel_traces` is `MergeTree`, partitioned by `toDate(Timestamp)` and ordered by `(ServiceName, SpanName, toDateTime(Timestamp))`.
+- `DESCRIBE otel.otel_traces` lists `Timestamp` as `DateTime64(9)`, `TraceId`, `SpanId`, `ParentSpanId`, and `StatusMessage` as `String`, `SpanName`, `SpanKind`, `ServiceName`, and `StatusCode` as `LowCardinality(String)`, `ResourceAttributes` and `SpanAttributes` as `Map(LowCardinality(String), String)`, `Duration` as `UInt64`, `Events.Name` as `Array(LowCardinality(String))`, and `Events.Attributes` as `Array(Map(LowCardinality(String), String))`.
+- `SpanKind` holds `Server`, `Client`, `Internal`, or `Unspecified`, and `StatusCode` holds `Unset`, `Ok`, or `Error`. `upper` gives the words that `imbhd` stores.
+- `TraceId` and `SpanId` are lowercase hexadecimal digits. `ParentSpanId` of a root span and `StatusMessage` of a span without a message are the empty string.
+- An integer attribute 200 is `"200"`, a double 500.0 is `"500"`, a double 42.5 is `"42.5"`, and the string `"500.0"` stays `"500.0"`. A missing key reads as the empty string from `Map[...]`, and `mapContains` tells it apart. Without `service.name`, `ServiceName` is the empty string and the key is missing.
+- The exporter stores a resent span as a second row, and a span sent again with another status as a second row that differs. `compare` counts the first once and fails on the second, as for `imbhd`.
+- A span that ends 5 ns before it starts has `Duration` 18446744073709551611. `if(Duration < 9223372036854775808, Duration, 0)` gives 0, as `imbhd` does.
+- `toUnixTimestamp64Nano(Timestamp)` keeps the nanoseconds that the span sent.
+- With the default settings, a `FORMAT JSON` answer is an object with `meta`, `data`, `rows`, and `statistics`. An `Int64` or `UInt64` is a bare JSON number, because `output_format_json_quote_64bit_integers` is 0. `mapContains` is a `UInt8`, 0 or 1. `if(..., ..., NULL)` and `nullIf` give null.
+- `arrayZip(Events.Name, Events.Attributes)` is an array of `[name, {attributes}]` pairs, and `[]` for a span without events.
+- `{database:Identifier}.{table:Identifier}` names the table, and ClickHouse quotes the name. A table that does not exist answers 404 with `Code: 60`.
+- `leftUTF8` counts code points, as `left` of `imbhd` counts characters. `left` of ClickHouse counts bytes.
+- A wrong password answers 403 with `Code: 516`. The message names the user and not the password.
+- A user with `readonly = 1` and `SELECT` on the table runs every query, its parameters included.
+- `GET /o'brien\N\` as a route, with its backslashes doubled, selects the spans of that name.
+- The `https://` journeys go through an nginx proxy in front of ClickHouse with a private CA. `--clickhouse-ca-file` passes, no CA file fails with `UnknownIssuer`, and `--imbh-ca-file` does not make ClickHouse trusted.
+
+### Limits
+
+- The queries have no time range, as for `imbhd`. On a large table, `compare`, `revisions`, and `doctor` read every span that matches their filters. The TTL of the exporter bounds the table.
+- A server whose profile sets `output_format_json_quote_64bit_integers` to 1 sends `start_ns` and `duration_ns` as strings. A `readonly = 1` user cannot change that setting per query, so the command fails with `query_failed` and does not guess.
+- The schema with the `JSON` type, and tables that the exporter did not create, are not read.
+
 ## TLS
 
-`--imbh-url` accepts `https://` in the default build, because `imbhd` has no TLS of its own and is often reached through a proxy that terminates TLS. The default feature `tls` turns on the `rustls` feature of ureq 3.5.2: rustls 0.23 with the ring cryptography provider and the Mozilla root certificates of `webpki-roots` 1.0, compiled into the binary.
+`--imbh-url` and `--clickhouse-url` accept `https://` in the default build, because `imbhd` has no TLS of its own and is often reached through a proxy that terminates TLS. The default feature `tls` turns on the `rustls` feature of ureq 3.5.2: rustls 0.23 with the ring cryptography provider and the Mozilla root certificates of `webpki-roots` 1.0, compiled into the binary.
 
 - The CLI verifies the certificate chain and the host name. There is no option to turn the check off.
-- `--imbh-ca-file` names a PEM file of CA certificates, at most 1 MiB, that replaces the built-in roots. `imbh::CaCertificates::read` reads it while the arguments are parsed, so a file that cannot be read, is larger, does not parse as PEM, or holds no certificate is an argument error with exit code 2. The limit keeps a path such as `/dev/zero` from filling memory.
+- `--imbh-ca-file` and `--clickhouse-ca-file` name a PEM file of CA certificates, at most 1 MiB, that replaces the built-in roots for that store. `store::CaCertificates::read` reads it while the arguments are parsed, so a file that cannot be read, is larger, does not parse as PEM, or holds no certificate is an argument error with exit code 2. The limit keeps a path such as `/dev/zero` from filling memory.
 - ureq 3.5.2 takes one `RootCerts` value per agent: specific certificates, the platform verifier, or the Mozilla roots. It cannot add certificates to the Mozilla roots or to the platform verifier. The CLI could merge the two only by building the Mozilla certificates from the `webpki-root-certs` crate into one specific list. It does not, because one proxy in front of one `imbhd` has one issuer. `curl --cacert` also replaces its roots.
 - `timeout_global` of ureq covers the TCP connect and the TLS handshake. A contract test holds a server that accepts the connection and never answers the handshake, and `compare --timeout 1s` ends with exit code 4 within 1.8 seconds.
 - A failed check is `query_failed` with exit code 4. `error` carries the message of rustls, such as `invalid peer certificate: UnknownIssuer`, `invalid peer certificate: BadSignature`, or a message with `not valid for name`.
-- A build with `--no-default-features` has no TLS crate in its dependency tree. It rejects `https://` and `--imbh-ca-file` with exit code 2, and the message says that the build has no TLS support.
+- A build with `--no-default-features` has no TLS crate in its dependency tree. It rejects `https://` and both CA files with exit code 2, and the message says that the build has no TLS support.
 
 ### Why rustls with ring
 

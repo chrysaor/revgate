@@ -1,11 +1,11 @@
 ---
 name: verify-revgate
-description: "Prove behavior of the revgate CLI by running the built binary against a real imbhd, either in a container that holds spans a script sends or in a kind cluster where a real app on a real Deployment sends them. Use after changing the SQL, row parsing, verdict rules, arguments, the JSON output, the sample app, or the kind manifests, and before claiming that a change works."
+description: "Prove behavior of the revgate CLI by running the built binary against a real imbhd and a real ClickHouse behind the OpenTelemetry Collector, either in containers that holds spans a script sends or in a kind cluster where a real app on a real Deployment sends them. Use after changing the SQL, row parsing, verdict rules, arguments, the JSON output, the sample app, or the kind manifests, and before claiming that a change works."
 ---
 
 # Verify revgate
 
-`revgate` is a command-line tool. Its user is an agent or a CI job that runs `revgate send`, `revgate revisions`, `revgate compare`, `revgate doctor`, and `revgate trace` and reads one JSON object and an exit code. This skill runs the built binary against a real `imbhd` and keeps what it printed. Unit tests and the fake `imbhd` in `tests/` do not prove that the SQL runs on IMBH. A journey against the real server does.
+`revgate` is a command-line tool. Its user is an agent or a CI job that runs `revgate send`, `revgate revisions`, `revgate compare`, `revgate doctor`, and `revgate trace` and reads one JSON object and an exit code. This skill runs the built binary against a real `imbhd` and a real ClickHouse and keeps what it printed. Unit tests and the fakes in `tests/` do not prove that the SQL runs on IMBH or ClickHouse. A journey against the real server does.
 
 There are two paths, each behind one helper:
 
@@ -26,6 +26,8 @@ Launch builds `target/debug/revgate` and starts `ghcr.io/moriyoshi/imbh:0.9.0` a
 
 Launch also creates a CA and a server certificate for `localhost` with `openssl` in `.verify/revgate-verify-tls/`, and starts `nginx:1.31.10-alpine-slim` as the container `revgate-verify-tls`, which terminates TLS at `https://localhost:14320` and passes requests to `imbhd`. Both containers join the Docker network `revgate-verify-net`. Ready means that `curl --cacert` reached `/health` through the proxy, and the command prints `launch: nginx:... terminates TLS at ...`. The TLS port is the `imbhd` port plus one unless `REVGATE_VERIFY_TLS_PORT` sets it.
 
+Launch also starts `clickhouse/clickhouse-server:26.10.12.13-alpine` as `revgate-verify-ch`, published at `http://127.0.0.1:14322`, and `otel/opentelemetry-collector-contrib:0.165.0` as `revgate-verify-otel`, which takes OTLP/HTTP at `http://127.0.0.1:14323` and exports to ClickHouse with the `clickhouse` exporter, `create_schema: true`, database `otel`, and table `otel_traces`. Ready means that the exporter created the table. Launch then creates the read-only user `revgate_reader` with `SELECT` on that table and a random password in `.verify/revgate-verify-ch/reader-password`, and prints `launch: ClickHouse (...) answers at ...` and `launch: the Collector (...) exports to it from ...`. The proxy also terminates TLS in front of ClickHouse at `https://localhost:14324`. The ports are the `imbhd` port plus three, four, and five unless `REVGATE_VERIFY_CLICKHOUSE_PORT`, `REVGATE_VERIFY_COLLECTOR_PORT`, and `REVGATE_VERIFY_CLICKHOUSE_TLS_PORT` set them.
+
 Requirements: `cargo`, a running Docker daemon, `curl`, `openssl`, and `python3`.
 
 Two instances can run side by side. Give each its own name and port:
@@ -34,7 +36,7 @@ Two instances can run side by side. Give each its own name and port:
 REVGATE_VERIFY_NAME=revgate-verify-2 REVGATE_VERIFY_PORT=14321 scripts/verify launch
 ```
 
-Pass the same variables to every later command. `IMBH_IMAGE` selects another `imbhd` version.
+Pass the same variables to every later command. `IMBH_IMAGE` selects another `imbhd` version, and `REVGATE_VERIFY_CLICKHOUSE_IMAGE` and `REVGATE_VERIFY_COLLECTOR_IMAGE` other ClickHouse and Collector versions.
 
 ### On kind
 
@@ -58,7 +60,7 @@ REVGATE_KIND_NAME=revgate-kind-2 REVGATE_KIND_IMBH_PORT=14339 REVGATE_KIND_APP_P
 scripts/verify doctor
 ```
 
-Doctor is read-only. It checks that Docker answers, that both containers carry the label that `launch` sets, that `imbhd` is healthy and answers a query, that `imbhd` answers through the TLS proxy, and that the binary is built. It exits 0 only when every line reads `ok`. Run it first whenever a result looks wrong. A `FAIL` on the label line means that another process owns the container name. Do not drive that container.
+Doctor is read-only. It checks that Docker answers, that both containers carry the label that `launch` sets, that `imbhd` is healthy and answers a query, that `imbhd` and ClickHouse answer through the TLS proxy, that the ClickHouse and Collector containers carry the label, that ClickHouse answers a query, and that the binary is built. It exits 0 only when every line reads `ok`. Run it first whenever a result looks wrong. A `FAIL` on the label line means that another process owns the container name. Do not drive that container.
 
 `scripts/verify-kind doctor` checks Docker, kind v0.33.0, that the cluster exists and its node carries the label `revgate.verify=kind` that `launch` sets, that the node runs the requested Kubernetes version, that `imbhd` and checkout answer through the mapped ports, and that the binary is built. The checkout line names the revision that answered.
 
@@ -70,7 +72,7 @@ Send spans for one test run. Each item is `<revision>:<span count>:<5xx count>`:
 scripts/verify send smoke-1 aaaaaaaaaa:100:0 bbbbbbbbbb:100:10
 ```
 
-`send` writes SERVER spans named `GET /checkout` for namespace `demo` and Deployment `checkout`. It also sends a CLIENT span, a span on another route, and a span of another run, all with status 500, and it sends the first 20 spans a second time. A correct `compare` ignores all of them. An item may end in a mode. `:text` records every status as a string such as `"500"`. `:not-a-number` records the first status as the word `"five hundred"`. `:nan-status` records the first status as the string `"NaN"`. `:no-status` leaves out the first status, `:no-run-id` the run ID of the first span, and `:no-route` names the first span `GET`. `:no-hash` leaves out the `pod-template-hash` of every span of the item. `send --deployment <name> <run-id> ...` writes the spans for another Deployment, so the `doctor` journeys do not mix with the others. `:conflict`, as in `bbbbbbbbbb:100:0:conflict`, resends the first span of that revision with the other of the statuses 200 and 500, so `imbhd` holds two rows of one span that differ. Span IDs depend only on the run ID, the revision, and the index, so sending the same run again adds no new spans to the count.
+`send` writes SERVER spans named `GET /checkout` for namespace `demo` and Deployment `checkout`. It also sends a CLIENT span, a span on another route, and a span of another run, all with status 500, and it sends the first 20 spans a second time. A correct `compare` ignores all of them. An item may end in a mode. `:text` records every status as a string such as `"500"`. `:not-a-number` records the first status as the word `"five hundred"`. `:nan-status` records the first status as the string `"NaN"`. `:no-status` leaves out the first status, `:no-run-id` the run ID of the first span, and `:no-route` names the first span `GET`. `:no-hash` leaves out the `pod-template-hash` of every span of the item. `send --deployment <name> <run-id> ...` writes the spans for another Deployment, so the `doctor` journeys do not mix with the others. `:conflict`, as in `bbbbbbbbbb:100:0:conflict`, resends the first span of that revision with the other of the statuses 200 and 500, so `imbhd` holds two rows of one span that differ. Span IDs depend only on the run ID, the revision, and the index, so sending the same run again adds no new spans to the count. `send` posts every span to `imbhd` and to the Collector, which writes it to ClickHouse a few seconds later.
 
 Run `compare` the way a user does. The helper adds `--imbh-url`:
 
@@ -94,7 +96,7 @@ Run every scripted journey:
 scripts/verify journeys
 ```
 
-It prints `PASS` or `FAIL` per journey and ends with `journeys: 51, failed: 0, image: ...`. The journeys are the features in `features/`. `scripts/verify all` runs `launch`, `journeys`, and `cleanup` in one step, and CI runs it on every pull request.
+It prints `PASS` or `FAIL` per journey and ends with `journeys: <n>, failed: 0, image: ...` with the three images. Each journey of `compare`, `revisions`, `doctor`, and `trace` runs on both stores, and its twin `clickhouse-<journey>` passes when ClickHouse gives the same exit code and stdout as `imbhd`. The journeys are the features in `features/`. `scripts/verify all` runs `launch`, `journeys`, and `cleanup` in one step, and CI runs it on every pull request.
 
 ### On kind
 
@@ -118,7 +120,7 @@ Each `compare` and each `journeys` run writes to `.verify/<UTC timestamp>-<comma
 | `exit-code.txt` | the exit code |
 | `summary.txt` | one line per journey and the totals (`journeys` only) |
 
-A `journeys` run has one directory per journey with the first four files.
+A `journeys` run has one directory per journey with the first four files, and a `clickhouse/` directory with the same four files from the run against ClickHouse.
 
 A `scripts/verify-kind journeys` run writes to `.verify/<UTC timestamp>-kind-journeys/`. It holds `summary.txt`, `cluster.txt` with the node and its image, and `rollouts.txt` with the output of every `rollout status` and the ReplicaSets and Pods after each step. Each journey directory adds these files to the four above:
 
@@ -137,7 +139,7 @@ Proof standards:
 
 - Quote `summary.txt` or `stdout.json` and the evidence path. Do not paraphrase a result that you did not run.
 - A claim about a verdict needs the status, both tallies, and the exit code. The status alone is not proof.
-- A claim about the SQL or about row parsing needs a run against the real `imbhd`. A passing `cargo test` proves the output contract only.
+- A claim about the SQL or about row parsing needs a run against the real `imbhd`, and against the real ClickHouse when it touches that store. A passing `cargo test` proves the output contract only.
 - A claim about which spans count needs a tally that excludes the noise that `send` adds.
 - Drive the built binary. Do not call library functions to prove what the CLI does.
 - The spans of `scripts/verify` come from `scripts/send-spans.py`, not from an app in a cluster. Those journeys prove nothing about the Downward API, the OpenTelemetry SDK, or a rolling update. A claim about those needs `scripts/verify-kind`.
@@ -150,7 +152,7 @@ Proof standards:
 scripts/verify cleanup
 ```
 
-Cleanup removes the two containers and the network that `launch` started. It refuses to remove a container or a network without the launch label. It keeps `.verify/`. The image stays cached. Remove it with `docker image rm ghcr.io/moriyoshi/imbh:0.9.0` if you need the space.
+Cleanup removes the four containers and the network that `launch` started. It refuses to remove a container or a network without the launch label. It keeps `.verify/`. The image stays cached. Remove the images with `docker image rm` if you need the space.
 
 `scripts/verify-kind cleanup` deletes the kind cluster only when its node carries the label `revgate.verify=kind`, and it leaves any other cluster alone. Confirm with `kind get clusters`. The images `revgate-checkout:0.1.0` and `kindest/node` stay cached.
 
@@ -165,5 +167,6 @@ Cleanup removes the two containers and the network that `launch` started. It ref
 ## Rules that bound verification
 
 - The IMBH documentation is not the source of truth. It does not list `json_get_num`, and `imbhd` 0.9.0 has it. Ask the server with `curl http://127.0.0.1:14319/api/query --data "<SQL>"`.
-- When a run confirms or refutes a fact about IMBH, update the list in `docs/design.md` in the same change.
+- The ClickHouse documentation is not the source of truth either. Ask the server with `curl` and the writer headers in `.verify/revgate-verify-ch/`.
+- When a run confirms or refutes a fact about IMBH or ClickHouse, update the list in `docs/design.md` in the same change.
 - The feature map in `features/` lists what a user can do. A proof that drives one convenient journey is incomplete when the map lists other entry points for the behavior that you changed.

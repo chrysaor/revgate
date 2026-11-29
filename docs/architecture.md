@@ -15,13 +15,13 @@ This document explains how the code of `revgate` is organized and why. [The desi
 | Candidate | What it asks for | Verdict |
 | --- | --- | --- |
 | Clean architecture and onion architecture | Four layers, a use-case object per action, and an interface for every dependency that points outward. | Rejected. One command and one data source do not fill four layers. Each layer would hold one type that forwards to the next. |
-| Hexagonal architecture, also named ports and adapters | A trait for every outside system, and a struct that implements the trait for each technology. | Deferred. A trait with one implementation adds a name and removes nothing. See [When a port arrives](#when-a-port-arrives). |
+| Hexagonal architecture, also named ports and adapters | A trait for every outside system, and a struct that implements the trait for each technology. | Adopted for the trace store only, once it had two implementations. A trait with one implementation adds a name and removes nothing. See [When a port arrives](#when-a-port-arrives). |
 | Functional core, imperative shell | Pure functions take data and return data. A thin shell does the I/O and calls them. | Adopted. The verdict is a function of counts, so the split is natural. |
 | Thin `main` and a library crate | `main` parses, calls the library, and exits. Tests reach the logic through the library. | Adopted. The Rust book recommends this for every binary. |
 | Parse, don't validate | A boundary turns raw input into a type that cannot hold a bad value. Code past the boundary does not check again. | Adopted. Argument values reach SQL, so the types are also the injection defense. |
 | Command Line Interface Guidelines | Data on stdout, logs on stderr, documented exit codes, no prompt. | Adopted for the outside contract. |
 
-Hexagonal architecture and a functional core share one instinct, which is to keep the domain apart from I/O. The functional core gets there with plain functions and data. Hexagonal architecture adds traits so that an adapter can be swapped. `revgate` has nothing to swap yet.
+Hexagonal architecture and a functional core share one instinct, which is to keep the domain apart from I/O. The functional core gets there with plain functions and data. Hexagonal architecture adds traits so that an adapter can be swapped. In `revgate` the only thing to swap is the store of spans, imbhd or ClickHouse, so it is the only trait.
 
 ## The map
 
@@ -29,41 +29,47 @@ Hexagonal architecture and a functional core share one instinct, which is to kee
               shell                                core
   ┌───────────────────────────┐        ┌───────────────────────────────┐
   │ cli.rs    arguments  ─────┼──────▶ │ domain.rs   typed values,     │
-  │                           │        │             revision summary  │
-  │ imbh.rs   HTTP, SQL, time ┼──────▶ │ verdict.rs  the decision      │
-  │ cluster.rs  Kubernetes API┼──────▶ │ diagnosis.rs  span checks     │
-  │ target.rs the app, threads┼──────▶ │ report.rs   JSON, codes       │
-  │ main.rs   stdout, exit    ┼──────▶ │ trace.rs    bounded trace     │
-  │                           │        │ send.rs     response tally    │
+  │ store.rs  the port, poll  │        │             revision summary  │
+  │ rows.rs   rows to spans ──┼──────▶ │ verdict.rs  the decision      │
+  │ imbh.rs   imbhd SQL       │        │ diagnosis.rs  span checks     │
+  │ clickhouse.rs  ClickHouse │        │ report.rs   JSON, codes       │
+  │ cluster.rs  Kubernetes API┼──────▶ │ trace.rs    bounded trace     │
+  │ target.rs the app, threads┼──────▶ │ send.rs     response tally    │
+  │ main.rs   stdout, exit    ┼──────▶ │                               │
   └───────────────────────────┘        └───────────────────────────────┘
 ```
 
 | Module | Side | Owns |
 | --- | --- | --- |
-| `src/domain.rs` | Core | The types: `Revision`, `RunId`, `Route`, `ServerSpan`, `RevisionTally`, `Observation`, `StartTime`, `TimedSpan`, `RevisionSummary`, `ReplicaSetState`, `ClusterRevision`, `ClusterView`. Their constructors reject bad values. `RevisionSummary::from_spans` tallies spans per revision and orders the revisions. `ClusterView::join` gives each summary its ReplicaSet and lists the ReplicaSets that no span names. |
+| `src/domain.rs` | Core | The types: `Revision`, `RunId`, `Route`, `Identifier`, `ServerSpan`, `RevisionTally`, `Observation`, `StartTime`, `TimedSpan`, `RevisionSummary`, `ReplicaSetState`, `ClusterRevision`, `ClusterView`. Their constructors reject bad values. `RevisionSummary::from_spans` tallies spans per revision and orders the revisions. `ClusterView::join` gives each summary its ReplicaSet and lists the ReplicaSets that no span names. |
 | `src/verdict.rs` | Core | `judge`, which turns two tallies into a `Verdict`, and `evidence`. |
 | `src/diagnosis.rs` | Core | `ObservedSpan`, which keeps a missing or malformed value of a span as an observation, the four rules of `Check`, and `Diagnosis::of`, which counts the spans that break each rule and names their first trace IDs. |
 | `src/report.rs` | Core | The JSON object for each status of each command and the one mapping from status to exit code. |
 | `src/trace.rs` | Core | `TraceSpan`, `TraceView`, and the bounds of `trace`. `TraceView::from_spans` orders the spans, keeps the failing spans first when there are too many, and cuts and cleans the text that the app wrote. |
 | `src/send.rs` | Core | `Outcome`, what one request of `send` got back, and `SendTally::of`, which counts the responses of each revision with the evidence rule of `compare`. |
 | `src/cli.rs` | Shell | The clap definitions. It parses every argument into a domain type. |
-| `src/imbh.rs` | Shell | The SQL text of every command, the HTTP call and its TLS settings, the CA file of `--imbh-ca-file`, the row parsers that keep one row per span, the polling loop, the single queries of `revisions` and `doctor`, and the clock. |
+| `src/store.rs` | Shell | The port: the four queries, `SpanQuery`, `RevisionQuery`, `DoctorQuery`, and `TraceQuery`, and the `TraceStore` trait that answers them with typed spans. Also what both stores share: the HTTP agent and its TLS settings, the CA file of `--imbh-ca-file` and `--clickhouse-ca-file`, the call that reads a 2xx body up to 256 MiB, the polling loop, the single queries of `revisions`, `doctor`, and `trace`, and the clock. |
+| `src/rows.rs` | Shell | The rows that every store answers with and the parsers that turn them into `ServerSpan`, `TimedSpan`, `ObservedSpan`, and `TraceSpan`, keeping one row per `(trace_id, span_id)`. |
+| `src/imbh.rs` | Shell | The imbhd adapter: the SQL text of every query for `imbhd`, `POST /api/query`, and its JSON array of rows. |
+| `src/clickhouse.rs` | Shell | The ClickHouse adapter: the SQL text of every query for the table of the Collector `clickhouse` exporter, the query parameters that carry every value, the `--clickhouse-url` rule, the user and password from the environment, and the `FORMAT JSON` answer. |
 | `src/cluster.rs` | Shell | Built only with the `kubernetes` feature. The kubeconfig or in-cluster configuration, the two GET requests of `revisions --cluster`, their timeout, and `replica_set_revisions`, which turns the Deployment and its ReplicaSets into `ClusterRevision` values. |
 | `src/target.rs` | Shell | The boundary to the app under test: the URL and header parsers of `send`, the `traceparent` of each request, the worker threads, the HTTP call, and the reading of the status and the `x-revgate-revision` header. |
-| `src/main.rs` | Shell | The wiring: parse, poll or query or send, judge or summarize, report, write, exit. |
+| `src/main.rs` | Shell | The wiring: parse, open the store that `--store` names, poll or query or send, judge or summarize, report, write, exit. |
 
 One run moves data in one direction. `compare`:
 
 ```text
 arguments ─▶ CompareArgs ─▶ SpanQuery ─▶ rows ─▶ Vec<ServerSpan> ─▶ Observation ─▶ Verdict ─▶ Report ─▶ stdout, exit code
-  cli.rs       cli.rs        imbh.rs    imbhd      imbh.rs          domain.rs     verdict.rs  report.rs    main.rs
+  cli.rs       cli.rs        store.rs   a store     rows.rs          domain.rs     verdict.rs  report.rs    main.rs
 ```
+
+The store is `imbh.rs` or `clickhouse.rs`. Each turns the query into its own SQL, sends it, and hands the rows of its answer to the parsers in `rows.rs`. The other commands follow the same path.
 
 `revisions`:
 
 ```text
 arguments ─▶ RevisionsArgs ─▶ RevisionQuery ─▶ rows ─▶ Vec<TimedSpan> ─▶ Vec<RevisionSummary> ─▶ Report ─▶ stdout, exit code
-  cli.rs        cli.rs           imbh.rs       imbhd      imbh.rs             domain.rs           report.rs    main.rs
+  cli.rs        cli.rs           store.rs     a store     rows.rs             domain.rs           report.rs    main.rs
 ```
 
 `revisions --cluster` adds a second read after the query. A failed query stops the command before the cluster is read:
@@ -77,18 +83,18 @@ RevisionsArgs ─▶ Deployment, ReplicaSetList ─▶ Vec<ClusterRevision> ─�
 
 ```text
 arguments ─▶ DoctorArgs ─▶ DoctorQuery ─▶ rows ─▶ ObservedSpans ─▶ Diagnosis ─▶ Report ─▶ stdout, exit code
-  cli.rs       cli.rs        imbh.rs     imbhd     imbh.rs        diagnosis.rs  report.rs    main.rs
+  cli.rs       cli.rs        store.rs   a store    rows.rs        diagnosis.rs  report.rs    main.rs
 ```
 
 `doctor` reads values that `compare` rejects, so its rows do not become `ServerSpan`. `ObservedSpan` holds a `Revision` and an `HttpStatus` when the row has a valid one and `None` when it does not, and the rules in `diagnosis.rs` read those options. The rules are the same domain types that the arguments and the rows of `compare` parse into, so the two commands cannot disagree about what a valid revision or status is.
 
-The parsers in `imbh.rs` share one function that keeps one row per `(trace_id, span_id)` and fails on rows of one span that differ. Dropping a resent row and rejecting a conflicting one are part of reading untrusted rows, so they stay at the boundary, once for both commands. Grouping, counting, and ordering are decisions about typed spans, so they are in the core.
+The parsers in `rows.rs` share one function that keeps one row per `(trace_id, span_id)` and fails on rows of one span that differ. Dropping a resent row and rejecting a conflicting one are part of reading untrusted rows, so they stay at the boundary, once for every command and every store. Grouping, counting, and ordering are decisions about typed spans, so they are in the core.
 
 `trace`:
 
 ```text
 arguments ─▶ TraceArgs ─▶ TraceQuery ─▶ rows ─▶ Vec<TraceSpan> ─▶ TraceView ─▶ Report ─▶ stdout, exit code
-  cli.rs       cli.rs       imbh.rs     imbhd      imbh.rs         trace.rs    report.rs    main.rs
+  cli.rs       cli.rs       store.rs   a store     rows.rs         trace.rs    report.rs    main.rs
 ```
 
 `send`:
@@ -98,19 +104,19 @@ arguments ─▶ SendArgs ─▶ Plan ─▶ requests ─▶ Vec<Outcome> ─▶
   cli.rs      cli.rs   target.rs   the app     target.rs      send.rs    report.rs    main.rs
 ```
 
-`send` reads the app under test, not IMBH, so it has its own boundary module. A response becomes an `Outcome` in `target.rs`: an `Answer` with a status that `HttpStatus` accepts and a revision that `Revision` accepts, or the error that stopped it. The workers each keep their own list of outcomes, and `target::send` merges them in sending order, so the core never sees a thread.
+`send` reads the app under test, not a trace store, so it has its own boundary module. A response becomes an `Outcome` in `target.rs`: an `Answer` with a status that `HttpStatus` accepts and a revision that `Revision` accepts, or the error that stopped it. The workers each keep their own list of outcomes, and `target::send` merges them in sending order, so the core never sees a thread.
 
 ## The rules
 
 `scripts/check-architecture.sh` enforces the first four rules. It runs in `scripts/check.sh` and in CI.
 
-1. The core does not import the shell. `domain`, `verdict`, `diagnosis`, `report`, `trace`, and `send` never name `crate::cli`, `crate::imbh`, `crate::cluster`, or `crate::target`.
+1. The core does not import the shell. `domain`, `verdict`, `diagnosis`, `report`, `trace`, and `send` never name `crate::cli`, `crate::store`, `crate::rows`, `crate::imbh`, `crate::clickhouse`, `crate::cluster`, or `crate::target`.
 2. The core does no I/O. It uses no `clap`, no `ureq`, no `kube`, no `k8s_openapi`, no `tokio`, no clock, no thread, no file, no environment variable, and no print macro.
 3. `domain` imports no other module of the crate.
 4. `verdict`, `diagnosis`, and `trace` import only `domain`. `send` imports only `domain` and `verdict`, whose `Evidence` and bound it shares with `compare`.
-5. Raw data becomes a typed value at one place per boundary. Arguments become types in `cli.rs`. The parser of `--imbh-ca-file` is `imbh::CaCertificates::read`, because the certificates it returns are a `ureq` type, and `cli.rs` calls it as the parser of the flag. The URL and the headers of `send` become `target::Url` and `target::Header` in their parsers, which `cli.rs` calls, because they hold `ureq` types. A response becomes an `Outcome` in `target.rs`. Rows become `ServerSpan` in `imbh::parse_spans`, `TimedSpan` in `imbh::parse_timed_spans`, `ObservedSpan` in `imbh::parse_observed_spans`, and `TraceSpan` in `imbh::parse_trace_spans`. The Deployment and its ReplicaSets become `ClusterRevision` in `cluster::replica_set_revisions`, a pure function of the `k8s-openapi` types that unit tests and properties call without a server. Code past those places trusts its types.
-6. A rule about the verdict is a pure function with a unit test. A fact about `imbhd` lives in `imbh.rs` and is proven by `scripts/verify all`.
-7. Every decision has one home. The mapping from status to exit code is in `report.rs` only. The SQL text is in `imbh.rs` only.
+5. Raw data becomes a typed value at one place per boundary. Arguments become types in `cli.rs`. The parser of `--imbh-ca-file` and `--clickhouse-ca-file` is `store::CaCertificates::read`, because the certificates it returns are a `ureq` type, and `cli.rs` calls it as the parser of the flag. `--clickhouse-url` becomes `clickhouse::Url`, whose error never repeats the value, and the two credential variables become `clickhouse::Login` in `Cli::parse_args`, only when `--store clickhouse` is chosen. The URL and the headers of `send` become `target::Url` and `target::Header` in their parsers, which `cli.rs` calls, because they hold `ureq` types. A response becomes an `Outcome` in `target.rs`. Rows become `ServerSpan` in `rows::spans`, `TimedSpan` in `rows::timed_spans`, `ObservedSpan` in `rows::observed_spans`, and `TraceSpan` in `rows::trace_spans`. The `parse_*` functions of `imbh.rs` and `clickhouse.rs` only take the rows out of the answer of their store and call these. The Deployment and its ReplicaSets become `ClusterRevision` in `cluster::replica_set_revisions`, a pure function of the `k8s-openapi` types that unit tests and properties call without a server. Code past those places trusts its types.
+6. A rule about the verdict is a pure function with a unit test. A fact about `imbhd` lives in `imbh.rs`, a fact about ClickHouse in `clickhouse.rs`, and `scripts/verify all` proves both.
+7. Every decision has one home. The mapping from status to exit code is in `report.rs` only. The SQL text for a store is in the module of that store only. What a column means is in `rows.rs` only.
 
 The polling loop is in the shell, but its question, "are there enough spans?", is `Observation::is_sufficient` in the core. The loop only asks the question, waits, and watches the clock.
 
@@ -119,13 +125,16 @@ The polling loop is in the shell, but its question, "are there enough spans?", i
 - **A new verdict rule.** Add a unit test in `src/verdict.rs`, then change `judge`. Touch no shell module.
 - **A new field in the output.** Change `report.rs`, `schema/compare.v1.json`, and `docs/design.md` together.
 - **A new argument.** Add the type to `domain.rs` if the value has rules, and the flag to `cli.rs`.
+- **A new trace store.** Add a shell module that implements `TraceStore`: SQL or a request for each of the four queries that selects the columns of `rows.rs` with the same meaning, and a function that takes the rows out of its answer. Add a value to `StoreKind` and a branch to `open` in `main.rs`. Prove the meaning of each column against the real store in `scripts/verify all`, as the `clickhouse-` journeys do.
 - **A new command.** Add the subcommand to `cli.rs`, a pure function for its decision, a report function and a schema, and a branch in `main.rs`. `revisions` and `doctor` followed these steps. They read IMBH and call no Kubernetes API, so they needed no new shell module. The Kubernetes mode of `revisions` reaches a second system, so it added `cluster.rs` behind a cargo feature. `doctor` added a core module, `diagnosis.rs`, because its rules are a decision of their own. `send` reaches another outside system, the app under test, so it added a shell module, `target.rs`, next to the core module `send.rs`.
 
 ## When a port arrives
 
-The design notes that a production collector often drops successful traces. The 5xx rate must then come from HTTP request metrics, with traces as evidence only. That is a second source for the same `Observation`.
+The first port arrived with ClickHouse, a second store of the same spans. It is `store::TraceStore`, and `imbh::Client` and `clickhouse::Client` are its two implementations.
 
-On the day that second source exists, introduce one trait that returns an `Observation`, and make the IMBH span reader and the metrics reader its two implementations. `Observation` is already the data that crosses that line, so `judge` and `report` do not change. Until then, `main.rs` calls `imbh::poll` directly.
+The port sits at the level of typed spans, not of `Observation`, because the second source serves all four commands, not only `compare`. A trait that returned an `Observation` would leave `revisions`, `doctor`, and `trace` without a store. The line between the stores is the rows: each store selects the same columns with the same meaning, so `rows.rs` turns them into spans once, and the rule for resent and conflicting rows cannot drift between stores. What differs is only the SQL, how a request carries it, and the shape of the answer. An enum of the two clients was the alternative. It would put a `match` in each of the four queries and in `main.rs`, where the trait puts one `match` in `open`.
+
+The design also notes that a production collector often drops successful traces. The 5xx rate must then come from HTTP request metrics, with traces as evidence only. That is a different port: a second source for the same `Observation` of `compare`. On the day it exists, introduce one trait that returns an `Observation`, with `store::poll` over a `TraceStore` as one implementation and the metrics reader as the other. `judge` and `report` do not change.
 
 The Kubernetes API is not that second source. It says which ReplicaSets exist and how many of their Pods are ready, not how many requests failed, so it adds context to an `Observation` and never replaces one. `main.rs` calls `cluster::read_revisions` directly, and there is no trait for it.
 
