@@ -101,7 +101,7 @@ The same script starts `clickhouse/clickhouse-server:26.10.12.13-alpine` and `ot
 
 ### Reproduction on kind
 
-`scripts/verify-kind all` deploys the sample app and `imbhd` on a kind cluster and runs the CLI during real rollouts. It proves that the spans of a real Deployment carry the revision and that the tallies match what a client sent. [The design](design.md#reproduction-test) describes the journeys.
+`scripts/verify-kind all` deploys the sample app and `imbhd` on a kind cluster and runs the CLI during real rollouts. It proves that the spans of a real Deployment carry the revision and that the tallies match what a client sent. It also deploys the Collector and the Spring Boot app of `deploy/kind/collector.yaml`, and the journey `kind-collector` proves that the `k8s_attributes` and `transform` processors give an app with no OpenTelemetry code every attribute that `compare` and `doctor` read. [The design](design.md#reproduction-test) describes the journeys.
 
 ## What CI runs
 
@@ -130,7 +130,8 @@ While the repository is private, the macOS check runs only on a push to `main`, 
 | The requests of `send` | A contract test in `tests/send.rs` with the fake app, and a journey in `scripts/verify`. |
 | The text of a report | A unit test or a property in `src/report/text.rs`, and a test in `mod text` of the file of the command in `tests/`. |
 | A rule of the tally of `send` | A unit test or a property in `src/send.rs`. |
-| Rollouts, the sample app, or `deploy/kind/` | A journey in `scripts/verify-kind`. |
+| An attribute flag | A contract test in `tests/compare.rs` and in the test file of each command, a property of the SQL in `src/imbh.rs` and `src/clickhouse.rs`, and a journey of the `renamed` Deployment in `scripts/verify`. |
+| Rollouts, the sample app, the Collector, or `deploy/kind/` | A journey in `scripts/verify-kind`. |
 
 ## Start with a failing test
 
