@@ -8,7 +8,7 @@ You send the same test requests to both revisions. `revgate` reads the OpenTelem
 
 The tool stays small by default: it reads traces and needs no cluster access. What costs more, such as a Kubernetes mode or an MCP server for agents, is opt-in. See [the direction](docs/design.md#direction).
 
-The project is at an early stage. `compare` passes its tests against a fake `imbhd`, against a real `imbhd` 0.9.0 with spans that a script sends, and on kind clusters with Kubernetes 1.37.0 and 1.35.8, where a sample app on a real Deployment records the spans during rolling updates. See [the design](docs/design.md), [the architecture](docs/architecture.md), and [the tests](docs/testing.md).
+The project is at an early stage. `compare` and `revisions` pass their tests against a fake `imbhd`, against a real `imbhd` 0.9.0 with spans that a script sends, and on kind clusters with Kubernetes 1.37.0 and 1.35.8, where a sample app on a real Deployment records the spans during rolling updates. See [the design](docs/design.md), [the architecture](docs/architecture.md), and [the tests](docs/testing.md).
 
 ## Why
 
@@ -31,8 +31,9 @@ A rollout that finishes is not a rollout that works. `kubectl rollout status` re
 
 1. Pause the rollout while both revisions serve, or keep the old revision next to the new one.
 2. Send test requests with a run ID that no other run uses. The app copies the ID to the span attribute `revgate.run_id`.
-3. Run `revgate compare` with the two revisions and the fewest spans you expect from each.
-4. Act on the exit code. Continue the rollout on 0, roll back on 1, and treat every other code as no answer.
+3. Run `revgate revisions` to read the two revisions that served the run.
+4. Run `revgate compare` with the two revisions and the fewest spans you expect from each.
+5. Act on the exit code. Continue the rollout on 0, roll back on 1, and treat every other code as no answer.
 
 `revgate` polls IMBH until both revisions report at least `--expected-per-revision` spans or `--timeout` is near. It then compares the 5xx rates:
 
@@ -54,9 +55,37 @@ cargo install revgate --locked
 
 The build needs Rust 1.85 or later.
 
-## Compare two revisions
+## List the revisions
 
-A revision is the `pod-template-hash` of its ReplicaSet. Read the two hashes with `kubectl get replicasets`.
+A revision is the `pod-template-hash` of its ReplicaSet. `revgate revisions` reads the hashes from the same SERVER spans that `compare` counts, so it needs no access to the Kubernetes API. `kubectl get replicasets` shows the same hashes.
+
+```sh
+revgate revisions \
+	--imbh-url http://127.0.0.1:4318 \
+	--namespace demo --deployment checkout \
+	--run-id smoke-42 --route 'GET /checkout' \
+	--timeout 30s
+```
+
+```json
+{
+	"schema_version": 1,
+	"status": "ok",
+	"revisions": [
+		{"revision": "64b8d95f77", "observed": 100, "http_5xx": 0, "first_seen": "2026-11-29T02:54:07.224467000Z", "last_seen": "2026-11-29T02:54:09.731052000Z"},
+		{"revision": "75bc9649b6", "observed": 100, "http_5xx": 10, "first_seen": "2026-11-29T02:55:12.008113000Z", "last_seen": "2026-11-29T02:55:14.940267000Z"}
+	]
+}
+```
+
+- The list is ordered by `first_seen`, the start of the earliest span of each revision, so the revision that served the run first comes first. During a paused rollout that is the baseline when the run started before the candidate served.
+- `observed` and `http_5xx` count each span once, by the rules of `compare`. `first_seen` and `last_seen` are RFC 3339 in UTC with nine fraction digits.
+- `--run-id` and `--route` are optional. Without them the command reads every SERVER span of the Deployment.
+- The command sends one query and does not poll. It exits with 0 and an empty list when no span matches, with 4 and the `query_failed` object of `compare` when the query fails, and with 2 on an argument error.
+
+Print the JSON Schema of the output with `revgate schema revisions`. The same schema is in [`schema/revisions.v1.json`](schema/revisions.v1.json).
+
+## Compare two revisions
 
 ```sh
 revgate compare \

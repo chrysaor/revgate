@@ -10,7 +10,7 @@ This document explains how `revgate` is tested: what each layer proves, what it 
 | Dependency checks | `deny.toml` | `cargo deny check` | cargo-deny 0.20.2, network |
 | Unit tests | `mod tests` in `src/*.rs` | `cargo test --lib` | Rust |
 | Property tests | `mod properties` in `src/*.rs` | `cargo test --lib` | Rust |
-| Contract tests | `tests/compare.rs` | `cargo test --test compare` | Rust |
+| Contract tests | `tests/compare.rs`, `tests/revisions.rs`, `tests/common/mod.rs` | `cargo test --tests` | Rust |
 | Mutation tests | `.cargo/mutants.toml` | `scripts/mutants.sh` | cargo-mutants 27.1.0 |
 | Real `imbhd` | `scripts/verify` | `scripts/verify all` | Docker, Python 3 |
 | Reproduction on kind | `scripts/verify-kind` | `scripts/verify-kind all` | Docker, Python 3, kind v0.33.0 |
@@ -37,28 +37,28 @@ A property test states a rule for every value that a strategy generates, with [p
 
 | Module | Properties |
 | --- | --- |
-| `domain` | Each constructor accepts exactly the documented characters and lengths and never panics. Trace and span IDs are stored in lowercase, and parsing is idempotent. An allowance is accepted exactly when it is a plain decimal with at most 9 fraction digits that fits in a `u64` without the point, and it keeps its exact digits. An HTTP status is accepted exactly from 100 to 599. Tallies count the spans of each revision. |
+| `domain` | Each constructor accepts exactly the documented characters and lengths and never panics. Trace and span IDs are stored in lowercase, and parsing is idempotent. An allowance is accepted exactly when it is a plain decimal with at most 9 fraction digits that fits in a `u64` without the point, and it keeps its exact digits. An HTTP status is accepted exactly from 100 to 599. Tallies count the spans of each revision. A start time prints as RFC 3339 that reads back as the same instant, and start times sort as their text sorts. Revision summaries count every span once and do not depend on the order of the spans. |
 | `verdict` | `judge` agrees with exact rational arithmetic for any `u64` counts and any accepted allowance, also at the smallest allowance that passes, and the sign of `delta_pp` is the sign of the increase. A revision with fewer spans than expected is inconclusive. An increase equal to the allowance passes. One more candidate failure never improves the verdict, and one more baseline failure never worsens it. `evidence` holds at most three failures, ordered by trace ID, taken from the input, whatever the input order. |
-| `report` | Every report matches `schema/compare.v1.json`, and its status and exit code follow the table in [the design](design.md#output-contract). |
-| `imbh` | `sql_literal` gives one SQL string literal that reads back as its input. The text of `SpanQuery::sql` outside its literals does not depend on the arguments. `parse_spans` never panics on any text or JSON, resent or reordered rows give the same spans and tallies, and rows that share a trace ID and a span ID and differ in revision or status fail in every order. |
+| `report` | Every report matches `schema/compare.v1.json` or `schema/revisions.v1.json`, a `revisions` report keeps each summary in order, and its status and exit code follow the table in [the design](design.md#output-contract). |
+| `imbh` | `sql_literal` gives one SQL string literal that reads back as its input. The text of `SpanQuery::sql` outside its literals does not depend on the arguments. `parse_spans` never panics on any text or JSON, resent or reordered rows give the same spans and tallies, and rows that share a trace ID and a span ID and differ in revision or status fail in every order. The same holds for `parse_timed_spans`, which accepts a row exactly when `parse_spans` accepts it and also fails on rows of one span that differ in start time. The text of `RevisionQuery::sql` outside its literals depends only on the filters given. |
 
 The exact arithmetic in the `judge` property covers counts up to 100000 per revision and allowances in hundredths of a point. In that range one `f64` division and one comparison give the exact answer. Beyond it the comparison can be wrong. See [Limits](#limits).
 
-A property does not prove that the SQL runs on IMBH, or that the lexer in the test reads SQL the way `imbhd` does. Failure persistence is off, so a failing case prints its input and writes no file. Set `PROPTEST_RNG_SEED` to repeat a run.
+A property does not prove that the SQL runs on IMBH, or that the lexer in the test reads SQL the way `imbhd` does. Failure persistence is off, so a failing case prints its input and writes no file. The properties in `src/imbh.rs` stop shrinking after 128 steps. Their inputs are nested `prop_flat_map` strategies with shuffled rows, and each step past that point costs more: a mutant that breaks every revision spent 190 seconds shrinking one failure, longer than cargo-mutants allows on a loaded machine. A failure still fails at once, and its printed input is less small. Set `PROPTEST_RNG_SEED` to repeat a run.
 
 ### Contract tests
 
-`tests/compare.rs` runs the built binary against a fake `imbhd` in the test process. It proves the contract of the CLI: the stdout object, the exit code, the time limit, and the request that `imbhd` receives. Every stdout object is validated against `schema/compare.v1.json` with the [jsonschema](https://docs.rs/jsonschema/0.63.2/jsonschema/) crate, and the schema itself is validated against the draft 2020-12 meta-schema.
+`tests/compare.rs` and `tests/revisions.rs` run the built binary against a fake `imbhd` in the test process. `tests/common/mod.rs` holds the fake and the helpers that both use. They prove the contract of the CLI: the stdout object, the exit code, the time limit, and the request that `imbhd` receives. Every stdout object is validated against `schema/compare.v1.json` or `schema/revisions.v1.json` with the [jsonschema](https://docs.rs/jsonschema/0.63.2/jsonschema/) crate, and the schema itself is validated against the draft 2020-12 meta-schema.
 
 The fake answers what the test tells it to. It does not prove that the SQL runs on IMBH or that IMBH returns rows in that shape.
 
-Five tests measure wall time, because the contract says the command ends within `--timeout`. They are the only tests that depend on the speed of the machine. Prefer a request count or the stdout object to a clock in a new test.
+Six tests measure wall time, because the contract says the command ends within `--timeout`. They are the only tests that depend on the speed of the machine. Prefer a request count or the stdout object to a clock in a new test.
 
 ### Mutation tests
 
 [cargo-mutants](https://mutants.rs/) changes the code one small edit at a time, such as `<=` to `<` or a function body to `Ok(Default::default())`, and runs every unit, property, and contract test against each change. A change that no test notices is a missed mutant. It marks code whose behavior no test pins down.
 
-`scripts/mutants.sh` checks the cargo-mutants version, fixes `PROPTEST_RNG_SEED` so that two runs test the same cases, and runs `cargo mutants`. It exits with 0 when every viable mutant is caught, 2 when a mutant is missed, and 3 when a test timed out. A mutant gets at least 240 seconds of test time. A mutant that breaks polling makes each contract test wait for its own `--timeout` of 10 seconds, and on a runner with two cores the 23 tests then take longer than the 30 seconds that cargo-mutants allows by default. Extra arguments go to `cargo mutants`, such as `--file src/verdict.rs` or `--in-diff git.diff`. The results are in `mutants.out/`.
+`scripts/mutants.sh` checks the cargo-mutants version, fixes `PROPTEST_RNG_SEED` so that two runs test the same cases, and runs `cargo mutants`. It exits with 0 when every viable mutant is caught, 2 when a mutant is missed, and 3 when a test timed out. A mutant gets at least 240 seconds of test time. A mutant that breaks polling makes each contract test wait for its own `--timeout` of 10 seconds, and on a runner with two cores the 23 tests of `tests/compare.rs` then take longer than the 30 seconds that cargo-mutants allows by default. Extra arguments go to `cargo mutants`, such as `--file src/verdict.rs` or `--in-diff git.diff`. The results are in `mutants.out/`.
 
 The rule is zero missed mutants. A missed mutant is fixed by a test that fails on it. Only an equivalent mutant, which behaves like the original code, is excluded, in `.cargo/mutants.toml` and in [the list below](#excluded-mutants).
 
@@ -90,8 +90,8 @@ While the repository is private, the macOS check runs only on a push to `main`, 
 | --- | --- |
 | A verdict rule | A unit test in `src/verdict.rs`, and a property if the rule holds for a range of counts. |
 | A rule of a domain type | A property in `src/domain.rs`. |
-| A field or a status in the output | A property in `src/report.rs`, a contract test in `tests/compare.rs`, and `schema/compare.v1.json`. |
-| An argument | A contract test in `tests/compare.rs` that runs the binary with it. |
+| A field or a status in the output | A property in `src/report.rs`, a contract test in `tests/compare.rs` or `tests/revisions.rs`, and the schema of the command. |
+| An argument | A contract test in `tests/compare.rs` or `tests/revisions.rs` that runs the binary with it. |
 | Polling, the timeout, or the HTTP call | A contract test in `tests/compare.rs` with a fake `imbhd`. |
 | The SQL or row parsing | A property in `src/imbh.rs`, and a journey in `scripts/verify`. |
 | Rollouts, the sample app, or `deploy/kind/` | A journey in `scripts/verify-kind`. |

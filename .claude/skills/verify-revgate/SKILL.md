@@ -5,7 +5,7 @@ description: "Prove behavior of the revgate CLI by running the built binary agai
 
 # Verify revgate
 
-`revgate` is a command-line tool. Its user is an agent or a CI job that runs `revgate compare` and reads one JSON object and an exit code. This skill runs the built binary against a real `imbhd` and keeps what it printed. Unit tests and the fake `imbhd` in `tests/` do not prove that the SQL runs on IMBH. A journey against the real server does.
+`revgate` is a command-line tool. Its user is an agent or a CI job that runs `revgate revisions` and `revgate compare` and reads one JSON object and an exit code. This skill runs the built binary against a real `imbhd` and keeps what it printed. Unit tests and the fake `imbhd` in `tests/` do not prove that the SQL runs on IMBH. A journey against the real server does.
 
 There are two paths, each behind one helper:
 
@@ -79,7 +79,12 @@ scripts/verify compare -- --namespace demo --deployment checkout \
 	--expected-per-revision 100 --max-delta-pp 5 --timeout 3s
 ```
 
-The helper prints the JSON object and exits with the exit code of `revgate`.
+The helper prints the JSON object and exits with the exit code of `revgate`. `scripts/verify revisions --` runs `revgate revisions` the same way:
+
+```sh
+scripts/verify revisions -- --namespace demo --deployment checkout \
+	--run-id smoke-1 --route 'GET /checkout'
+```
 
 Run every scripted journey:
 
@@ -87,7 +92,7 @@ Run every scripted journey:
 scripts/verify journeys
 ```
 
-It prints `PASS` or `FAIL` per journey and ends with `journeys: 13, failed: 0, image: ...`. The journeys are the features in `features/`. `scripts/verify all` runs `launch`, `journeys`, and `cleanup` in one step, and CI runs it on every pull request.
+It prints `PASS` or `FAIL` per journey and ends with `journeys: 21, failed: 0, image: ...`. The journeys are the features in `features/`. `scripts/verify all` runs `launch`, `journeys`, and `cleanup` in one step, and CI runs it on every pull request.
 
 ### On kind
 
@@ -97,7 +102,7 @@ scripts/verify-kind journeys
 
 The kind journeys drive the cluster the way a release does. Each step sets `FAIL_PERCENT` and `ROLLOUT` on the checkout Deployment with `kubectl set env`, waits for `kubectl rollout status` and for the Pods of every other revision to be deleted, and reads the new revision from the `pod-template-hash` label of the ReplicaSet. `scripts/kind-traffic.py send` then sends `GET /checkout?i=<n>` with the run ID and a `traceparent`, and logs the real status, the `x-revgate-revision` response header, and the trace ID of every request. After `compare`, `scripts/kind-traffic.py check` compares the tallies, the status, the exit code, `delta_pp`, and every `evidence` trace ID with that log. A difference is a `FAIL`.
 
-It ends with `journeys: 5, failed: 0, kubernetes: v1.37.0, node image: ...`. `scripts/verify-kind all` runs `launch`, `journeys`, and `cleanup`, and exits with the first failure. CI runs it for Kubernetes 1.37.0 and 1.35.8.
+It ends with `journeys: 6, failed: 0, kubernetes: v1.37.0, node image: ...`. `scripts/verify-kind all` runs `launch`, `journeys`, and `cleanup`, and exits with the first failure. CI runs it for Kubernetes 1.37.0 and 1.35.8.
 
 ## Evidence
 
@@ -121,7 +126,9 @@ A `scripts/verify-kind journeys` run writes to `.verify/<UTC timestamp>-kind-jou
 | `sender.txt` | the requests and 5xx responses per revision as the sender saw them |
 | `elapsed-ms.txt` | the wall time of `compare` |
 | `check.txt` | one `ok` or `FAIL` line per comparison with the sender |
-| `stored.txt` | the span counts in `imbhd` before and after the resend (`kind-concurrent` only) |
+| `stored.txt` | the span counts in `imbhd` before and after the resend (`kind-concurrent`), or of the run (`kind-revisions`) |
+| `replicasets.txt` | the hash, the `deployment.kubernetes.io/revision`, and the ready Pods of every ReplicaSet (`kind-revisions` only) |
+| `before.jsonl`, `during.jsonl` | the requests of `kind-revisions` before the rollout and during the pause |
 
 Proof standards:
 
@@ -149,7 +156,7 @@ Cleanup removes the container that `launch` started. It refuses to remove a cont
 - `scripts/verify` is the entry point of the container path. With no argument it prints its usage.
 - `scripts/send-spans.py <url> <run-id> <rev:count:5xx>...` encodes the OTLP protobuf request by hand and posts it to `/v1/traces`. `scripts/verify send` calls it.
 - `scripts/verify-kind` is the entry point of the kind path. With no argument it prints its usage.
-- `scripts/kind-traffic.py` sends requests to the sample app (`send`), waits for spans in `imbhd` (`wait`), posts stored spans again with their IDs (`resend`, which reuses the encoder of `send-spans.py`), times a command (`timed`), and compares a report or the stored spans with the sender log (`check`, `attributes`).
+- `scripts/kind-traffic.py` sends requests to the sample app (`send`), waits for spans in `imbhd` (`wait`), posts stored spans again with their IDs (`resend`, which reuses the encoder of `send-spans.py`), times a command (`timed`), and compares a report or the stored spans with the sender log (`check`, `attributes`). `revisions` compares a `revisions` report with the counts and start times that `imbhd` computes itself, and optionally with a sender log and a ReplicaSet list. `scripts/verify` uses it too.
 - `scripts/check.sh` runs formatting, the comment check, clippy, and the tests. It needs no Docker.
 
 ## Rules that bound verification
