@@ -24,10 +24,16 @@ usage: scripts/verify <command>
   launch                          build revgate, start imbhd at $url, and start a TLS proxy
                                   in front of it at $tls_url with a CA in $tls_dir/ca.pem
   doctor                          check that the instance is ours and answers
-  send <run-id> <rev:count:5xx[:mode]>
-                                  send SERVER spans for one run, one item per revision;
+  send [--deployment <name>] <run-id> <rev:count:5xx[:mode]>
+                                  send SERVER spans for one run, one item per revision,
+                                  of Deployment checkout unless --deployment names another;
                                   mode text records every status as a string,
                                   mode not-a-number records the first status as a word,
+                                  mode nan-status records the first status as the string NaN,
+                                  mode no-status leaves out the first status,
+                                  mode no-run-id leaves out the run ID of the first span,
+                                  mode no-route names the first span GET,
+                                  mode no-hash leaves out the pod-template-hash of every span,
                                   mode conflict resends the first span with another status
   compare -- <compare flags>      run revgate compare against the instance and keep evidence
   revisions -- <revisions flags>  run revgate revisions against the instance and keep evidence
@@ -227,6 +233,22 @@ run_revisions() {
 	return 0
 }
 
+run_doctor() {
+	dir="$1"
+	shift
+	printf 'revgate doctor --imbh-url %s' "$target" >"$dir/command.txt"
+	for arg in "$@"; do
+		printf " '%s'" "$arg" >>"$dir/command.txt"
+	done
+	echo >>"$dir/command.txt"
+	set +e
+	"$bin" doctor --imbh-url "$target" "$@" >"$dir/stdout.json" 2>"$dir/stderr.txt"
+	code=$?
+	set -e
+	echo "$code" >"$dir/exit-code.txt"
+	return 0
+}
+
 revisions() {
 	if [ "${1:-}" = "--" ]; then
 		shift
@@ -267,6 +289,13 @@ journeys() {
 	send journey-revisions bbbbbbbbbb:100:0 >/dev/null
 	sleep 1
 	send journey-revisions aaaaaaaaaa:100:7 >/dev/null
+	send --deployment doctor-full journey-doctor aaaaaaaaaa:100:5 bbbbbbbbbb:100:0 >/dev/null
+	send --deployment doctor-no-hash journey-doctor aaaaaaaaaa:50:0 bbbbbbbbbb:50:0:no-hash >/dev/null
+	send --deployment doctor-no-run-id journey-doctor aaaaaaaaaa:50:0:no-run-id >/dev/null
+	send --deployment doctor-no-status journey-doctor aaaaaaaaaa:50:0:no-status \
+		bbbbbbbbbb:50:0:not-a-number cccccccccc:50:0:nan-status >/dev/null
+	send --deployment doctor-no-route journey-doctor aaaaaaaaaa:50:0:no-route >/dev/null
+	send --deployment doctor-many journey-doctor aaaaaaaaaa:10100:0 >/dev/null
 
 	journey() {
 		id="$1"
@@ -364,6 +393,80 @@ journeys() {
 	revisions_journey tls-revisions-untrusted-ca 4 'invalid peer certificate: UnknownIssuer' --deployment checkout \
 		--run-id journey-pass --route 'GET /checkout'
 	target="$url"
+
+	doctor_journey() {
+		id="$1"
+		deployment="$2"
+		status="$3"
+		want_checks="$4"
+		shift 4
+		count=$((count + 1))
+		dir="$root/$id"
+		mkdir -p "$dir"
+		run_doctor "$dir" --namespace demo --deployment "$deployment" --timeout 3s "$@"
+		set --
+		old_ifs="$IFS"
+		IFS=,
+		for check in $want_checks; do
+			set -- "$@" --check "$check"
+		done
+		IFS="$old_ifs"
+		if [ "$deployment" = doctor-many ]; then
+			set -- "$@" --truncated
+		fi
+		python3 -I scripts/kind-traffic.py doctor "$url" --report "$dir/stdout.json" --exit-code "$dir/exit-code.txt" \
+			--deployment "$deployment" --status "$status" "$@" >"$dir/check.txt" && checked=0 || checked=$?
+		if [ "$checked" -eq 0 ]; then
+			echo "PASS  $id" | tee -a "$summary"
+		else
+			echo "FAIL  $id (see $dir/check.txt)" | tee -a "$summary"
+			grep '^FAIL' "$dir/check.txt" || true
+			failed=$((failed + 1))
+		fi
+	}
+
+	all_ok="revision_hash=ok:0,run_id=ok:0,status_code=ok:0,span_name=ok:0"
+	doctor_journey doctor-every-check-ok doctor-full ok "spans_found=ok:202,$all_ok" --run-id journey-doctor
+	doctor_journey doctor-route doctor-full ok "spans_found=ok:200,$all_ok" --run-id journey-doctor --route 'GET /checkout'
+	doctor_journey doctor-every-run doctor-full ok "spans_found=ok:204,revision_hash=ok:0,status_code=ok:0,span_name=ok:0"
+	doctor_journey doctor-no-hash doctor-no-hash checks_failed \
+		"spans_found=ok:102,revision_hash=failed:51,run_id=ok:0,status_code=ok:0,span_name=ok:0" --run-id journey-doctor
+	doctor_journey doctor-no-run-id doctor-no-run-id checks_failed \
+		"spans_found=ok:51,revision_hash=ok:0,run_id=failed:1,status_code=ok:0,span_name=ok:0" --run-id journey-doctor
+	doctor_journey doctor-no-run-id-unnamed doctor-no-run-id ok "spans_found=ok:52,revision_hash=ok:0,status_code=ok:0,span_name=ok:0"
+	doctor_journey doctor-no-status doctor-no-status checks_failed \
+		"spans_found=ok:153,revision_hash=ok:0,run_id=ok:0,status_code=failed:3,span_name=ok:0" --run-id journey-doctor
+	doctor_journey doctor-no-route doctor-no-route checks_failed \
+		"spans_found=ok:51,revision_hash=ok:0,run_id=ok:0,status_code=ok:0,span_name=failed:1" --run-id journey-doctor
+	doctor_journey doctor-no-spans doctor-none checks_failed "spans_found=failed:0" --run-id journey-doctor
+	doctor_journey doctor-other-run doctor-full checks_failed "spans_found=failed:0" --run-id journey-none
+	doctor_journey doctor-truncated doctor-many ok "spans_found=ok:10000,$all_ok" --run-id journey-doctor
+	target="$tls_url"
+	doctor_journey tls-doctor-private-ca doctor-full ok "spans_found=ok:202,$all_ok" --run-id journey-doctor \
+		--imbh-ca-file "$tls_dir/ca.pem"
+	target="$url"
+
+	count=$((count + 1))
+	dir="$root/doctor-reject-injected-run-id"
+	mkdir -p "$dir"
+	run_doctor "$dir" --namespace demo --deployment checkout --run-id "x' OR '1'='1"
+	if [ "$(cat "$dir/exit-code.txt")" -eq 2 ] && [ ! -s "$dir/stdout.json" ]; then
+		echo "PASS  doctor-reject-injected-run-id" | tee -a "$summary"
+	else
+		echo "FAIL  doctor-reject-injected-run-id (want exit 2 and empty stdout)" | tee -a "$summary"
+		failed=$((failed + 1))
+	fi
+
+	count=$((count + 1))
+	dir="$root/schema-doctor"
+	mkdir -p "$dir"
+	"$bin" schema doctor >"$dir/stdout.json"
+	if python3 -I -c 'import json, sys; json.load(open(sys.argv[1]))' "$dir/stdout.json" && cmp -s "$dir/stdout.json" schema/doctor.v1.json; then
+		echo "PASS  schema-doctor" | tee -a "$summary"
+	else
+		echo "FAIL  schema-doctor (want the bytes of schema/doctor.v1.json)" | tee -a "$summary"
+		failed=$((failed + 1))
+	fi
 
 	count=$((count + 1))
 	dir="$root/reject-injected-run-id"

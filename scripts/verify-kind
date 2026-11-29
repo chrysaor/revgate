@@ -298,6 +298,18 @@ journeys() {
 		>"$root/kind-span-attributes/check.txt" && verdict_status=0 || verdict_status=$?
 	record kind-span-attributes "$verdict_status" "$root/kind-span-attributes"
 
+	dir="$root/kind-doctor"
+	mkdir -p "$dir"
+	printf "revgate doctor --imbh-url %s --namespace demo --deployment checkout --run-id '%s' --route 'GET /checkout' --timeout 30s\n" \
+		"$imbh_url" "$run" >"$dir/command.txt"
+	"$bin" doctor --imbh-url "$imbh_url" --namespace demo --deployment checkout --run-id "$run" \
+		--route 'GET /checkout' --timeout 30s >"$dir/stdout.json" 2>"$dir/stderr.txt" && doctor_status=0 || doctor_status=$?
+	echo "$doctor_status" >"$dir/exit-code.txt"
+	$traffic doctor "$imbh_url" --report "$dir/stdout.json" --exit-code "$dir/exit-code.txt" --deployment checkout \
+		--status ok --check spans_found=ok:200 --check revision_hash=ok:0 --check run_id=ok:0 \
+		--check status_code=ok:0 --check span_name=ok:0 >"$dir/check.txt" && verdict_status=0 || verdict_status=$?
+	record kind-doctor "$verdict_status" "$dir"
+
 	id=kind-regression
 	run="$id-$suffix"
 	mkdir -p "$root/$id"
