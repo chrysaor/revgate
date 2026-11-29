@@ -21,6 +21,7 @@ usage: scripts/verify <command>
                                   mode not-a-number records the first status as a word,
                                   mode conflict resends the first span with another status
   compare -- <compare flags>      run revgate compare against the instance and keep evidence
+  revisions -- <revisions flags>  run revgate revisions against the instance and keep evidence
   journeys                        run every scripted journey and print PASS or FAIL per journey
   all                             launch, journeys, cleanup
   cleanup                         remove the imbhd container that launch started
@@ -112,6 +113,33 @@ run_compare() {
 	return 0
 }
 
+run_revisions() {
+	dir="$1"
+	shift
+	printf 'revgate revisions --imbh-url %s' "$url" >"$dir/command.txt"
+	for arg in "$@"; do
+		printf " '%s'" "$arg" >>"$dir/command.txt"
+	done
+	echo >>"$dir/command.txt"
+	set +e
+	"$bin" revisions --imbh-url "$url" "$@" >"$dir/stdout.json" 2>"$dir/stderr.txt"
+	code=$?
+	set -e
+	echo "$code" >"$dir/exit-code.txt"
+	return 0
+}
+
+revisions() {
+	if [ "${1:-}" = "--" ]; then
+		shift
+	fi
+	dir="$(evidence_dir revisions)"
+	run_revisions "$dir" "$@"
+	cat "$dir/stdout.json"
+	echo "exit code $(cat "$dir/exit-code.txt"), evidence in $dir" >&2
+	exit "$(cat "$dir/exit-code.txt")"
+}
+
 compare() {
 	if [ "${1:-}" = "--" ]; then
 		shift
@@ -138,6 +166,9 @@ journeys() {
 	send journey-conflict aaaaaaaaaa:100:0 bbbbbbbbbb:100:0:conflict >/dev/null
 	send journey-text aaaaaaaaaa:100:0:text bbbbbbbbbb:100:6:text >/dev/null
 	send journey-word aaaaaaaaaa:100:0 bbbbbbbbbb:100:0:not-a-number >/dev/null
+	send journey-revisions bbbbbbbbbb:100:0 >/dev/null
+	sleep 1
+	send journey-revisions aaaaaaaaaa:100:7 >/dev/null
 
 	journey() {
 		id="$1"
@@ -177,6 +208,55 @@ journeys() {
 	journey spans-quoted-route 3 '"observed":0' --run-id journey-pass --route "GET /o'brien"
 	journey spans-backslash-route 3 '"observed":0' --run-id journey-pass --route 'GET /o\'
 
+	revisions_journey() {
+		id="$1"
+		want_code="$2"
+		want_text="$3"
+		shift 3
+		count=$((count + 1))
+		dir="$root/$id"
+		mkdir -p "$dir"
+		run_revisions "$dir" --namespace demo --timeout 3s "$@"
+		code="$(cat "$dir/exit-code.txt")"
+		if [ "$code" -eq "$want_code" ] && grep --quiet --fixed-strings -- "$want_text" "$dir/stdout.json"; then
+			echo "PASS  $id" | tee -a "$summary"
+		else
+			echo "FAIL  $id (exit $code, want exit $want_code and $want_text)" | tee -a "$summary"
+			failed=$((failed + 1))
+		fi
+	}
+
+	checked_revisions() {
+		id="$1"
+		shift
+		count=$((count + 1))
+		dir="$root/$id"
+		python3 -I scripts/kind-traffic.py revisions "$url" journey-revisions \
+			--report "$dir/stdout.json" --exit-code "$dir/exit-code.txt" "$@" >"$dir/check.txt" && checked=0 || checked=$?
+		if [ "$checked" -eq 0 ]; then
+			echo "PASS  $id" | tee -a "$summary"
+		else
+			echo "FAIL  $id (see $dir/check.txt)" | tee -a "$summary"
+			grep '^FAIL' "$dir/check.txt" || true
+			failed=$((failed + 1))
+		fi
+	}
+
+	mkdir -p "$root/revisions-oldest-first"
+	run_revisions "$root/revisions-oldest-first" --namespace demo --deployment checkout --timeout 3s \
+		--run-id journey-revisions --route 'GET /checkout'
+	checked_revisions revisions-oldest-first --route 'GET /checkout' --order bbbbbbbbbb,aaaaaaaaaa \
+		--expect bbbbbbbbbb=100:0 --expect aaaaaaaaaa=100:7 --resent 20
+	mkdir -p "$root/revisions-every-route"
+	run_revisions "$root/revisions-every-route" --namespace demo --deployment checkout --timeout 3s \
+		--run-id journey-revisions
+	checked_revisions revisions-every-route --order bbbbbbbbbb,aaaaaaaaaa \
+		--expect bbbbbbbbbb=101:1 --expect aaaaaaaaaa=101:8
+	revisions_journey revisions-every-run 0 '"revision":"aaaaaaaaaa","observed":' --deployment checkout --route 'GET /health'
+	revisions_journey revisions-none 0 '{"schema_version":1,"status":"ok","revisions":[]}' --deployment checkout --run-id journey-none
+	revisions_journey revisions-failure-any-bad-row 4 '"status":"query_failed"' --deployment checkout
+	revisions_journey revisions-other-deployment 0 '{"schema_version":1,"status":"ok","revisions":[]}' --deployment payments
+
 	count=$((count + 1))
 	dir="$root/reject-injected-run-id"
 	mkdir -p "$dir"
@@ -197,6 +277,28 @@ journeys() {
 		echo "PASS  schema-compare" | tee -a "$summary"
 	else
 		echo "FAIL  schema-compare (want the bytes of schema/compare.v1.json)" | tee -a "$summary"
+		failed=$((failed + 1))
+	fi
+
+	count=$((count + 1))
+	dir="$root/revisions-reject-injected-run-id"
+	mkdir -p "$dir"
+	run_revisions "$dir" --namespace demo --deployment checkout --run-id "x' OR '1'='1"
+	if [ "$(cat "$dir/exit-code.txt")" -eq 2 ] && [ ! -s "$dir/stdout.json" ]; then
+		echo "PASS  revisions-reject-injected-run-id" | tee -a "$summary"
+	else
+		echo "FAIL  revisions-reject-injected-run-id (want exit 2 and empty stdout)" | tee -a "$summary"
+		failed=$((failed + 1))
+	fi
+
+	count=$((count + 1))
+	dir="$root/schema-revisions"
+	mkdir -p "$dir"
+	"$bin" schema revisions >"$dir/stdout.json"
+	if python3 -I -c 'import json, sys; json.load(open(sys.argv[1]))' "$dir/stdout.json" && cmp -s "$dir/stdout.json" schema/revisions.v1.json; then
+		echo "PASS  schema-revisions" | tee -a "$summary"
+	else
+		echo "FAIL  schema-revisions (want the bytes of schema/revisions.v1.json)" | tee -a "$summary"
 		failed=$((failed + 1))
 	fi
 
@@ -226,6 +328,7 @@ launch) launch ;;
 doctor) doctor ;;
 send) send "$@" ;;
 compare) compare "$@" ;;
+revisions) revisions "$@" ;;
 journeys) journeys ;;
 all)
 	launch
