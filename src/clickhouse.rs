@@ -806,6 +806,13 @@ mod properties {
         ]
     }
 
+    fn login_value() -> impl Strategy<Value = String> {
+        prop_oneof![
+            any::<String>(),
+            "\\PC{0,12}[\\x00-\\x1f\\x7f-\\x9f]\\PC{0,12}"
+        ]
+    }
+
     fn placeholders(sql: &str) -> BTreeSet<String> {
         sql.split('{')
             .skip(1)
@@ -944,7 +951,7 @@ mod properties {
         }
 
         #[test]
-        fn a_login_error_never_repeats_the_value(user in any::<String>(), password in any::<String>()) {
+        fn a_login_error_never_repeats_the_value(user in login_value(), password in login_value()) {
             if let Err(error) = Login::new(Some(user.clone().into()), Some(password.clone().into())) {
                 for value in [&user, &password] {
                     if value.chars().count() > 3 {
