@@ -107,7 +107,8 @@ pub struct CompareArgs {
     /// Fewest spans each revision must report before the comparison is conclusive.
     #[arg(long)]
     pub expected_per_revision: NonZeroU64,
-    /// Largest allowed increase of the 5xx rate, in percentage points.
+    /// Largest allowed increase of the 5xx rate, in percentage points, such as `5` or `0.25`,
+    /// with at most 9 digits after the point.
     #[arg(long, default_value = "5")]
     pub max_delta_pp: MaxDeltaPp,
     /// Time limit for the whole command, such as `30s` or `2m`, at most `24h`.

@@ -136,7 +136,7 @@ pub fn verdict(
             baseline: tally_output(baseline),
             candidate: tally_output(candidate),
             delta_pp,
-            max_delta_pp: max_delta_pp.get(),
+            max_delta_pp: max_delta_pp.nearest_f64(),
             evidence: evidence_output(evidence),
         }),
     }
@@ -167,7 +167,7 @@ mod properties {
     use serde_json::Value;
 
     use super::*;
-    use crate::domain::ServerSpan;
+    use crate::domain::{ServerSpan, allowances};
     use crate::verdict::evidence;
 
     const STATUS_TABLE: [(&str, u8); 4] = [
@@ -266,7 +266,7 @@ mod properties {
             candidate in tally(),
             failures in failures(),
             expected in 1u64..,
-            max_delta_pp in prop_oneof![0.0f64..=100.0, 0.0f64..=f64::MAX],
+            allowance in allowances::valid(),
         ) {
             let want_status = match verdict {
                 Verdict::Pass { .. } => "pass",
@@ -279,11 +279,12 @@ mod properties {
                 &candidate,
                 &evidence(failures),
                 NonZeroU64::new(expected).unwrap(),
-                max_delta_pp.to_string().parse().unwrap(),
+                allowances::text(allowance).parse().unwrap(),
             );
             check(&report, want_status)?;
             let output = serde_json::to_value(&report.output).unwrap();
             prop_assert_eq!(&output["expected_per_revision"], &Value::from(expected));
+            let max_delta_pp = allowances::text(allowance).parse::<f64>().unwrap();
             prop_assert_eq!(&output["max_delta_pp"], &Value::from(max_delta_pp));
             prop_assert_eq!(&output["baseline"]["observed"], &Value::from(baseline.observed));
             prop_assert_eq!(&output["candidate"]["http_5xx"], &Value::from(candidate.http_5xx));
