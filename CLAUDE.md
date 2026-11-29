@@ -2,6 +2,10 @@
 
 A Rust CLI for agents. It compares the HTTP 5xx rate of two revisions of a Kubernetes Deployment from OpenTelemetry traces stored in IMBH, and prints one JSON verdict. Public, dual-licensed `MIT OR Apache-2.0`. The design is in `docs/design.md`.
 
+## Direction
+
+Light for those who want it light, and full support for MCP clients and automated agents for those who want more. The default build and the default behavior stay small. A capability that adds dependencies or reaches another system is opt-in. `docs/design.md` has the rules.
+
 ## Language
 
 - Everything committed to this repository is English: code, comments, docs, commit messages, PR text.

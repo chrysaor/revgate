@@ -8,6 +8,15 @@ This document covers what the CLI does. [The architecture](architecture.md) cove
 
 A test sends the same requests to both revisions. The sample app records an OpenTelemetry trace for every request and sends it to one `imbhd` instance, the reference server of [IMBH](https://github.com/moriyoshi/imbh). The CLI reads those traces, compares the HTTP 5xx rates, and prints a verdict with the trace IDs of failed requests. The agent reads the verdict and the trace IDs to explain the result.
 
+## Direction
+
+Light for those who want it light, and full support for MCP clients and automated agents for those who want more.
+
+- The default build and the default behavior stay small. `compare` reads traces from IMBH and contacts nothing else. It needs no cluster credentials.
+- A capability that costs something is opt-in: a cargo feature when it adds dependencies, a flag or a separate command when it reaches another system. The Kubernetes mode, the MCP server, and any command that changes a rollout follow this rule.
+- An agent is a first-class user. Every command prints one JSON object with a published schema, never prompts, ends within its timeout, and reports its result in the exit code. A new command must hold to the same contract.
+- An opt-in capability adds context or convenience. It does not change what a verdict means.
+
 ## Commands
 
 | Command | Purpose | State |
