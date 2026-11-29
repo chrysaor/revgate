@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
+use crate::diagnosis::{ObservedSpan, ObservedSpans};
 use crate::domain::{
     DeploymentName, HttpStatus, Namespace, Observation, Revision, Route, RunId, ServerSpan, SpanId,
     StartTime, TimedSpan, TraceId,
@@ -215,16 +216,27 @@ fn parse_distinct<R: DeserializeOwned, T: PartialEq>(
     span: impl Fn(&T) -> &ServerSpan,
     describe: impl Fn(&T) -> String,
 ) -> Result<Vec<T>, QueryError> {
-    let rows: Vec<R> = serde_json::from_str(body)
-        .map_err(|e| QueryError::new(format!("IMBH response is not an array of span rows: {e}")))?;
+    let ids = |record: &T| (span(record).trace_id.clone(), span(record).span_id.clone());
+    distinct(decode_rows(body)?, parse, ids, describe)
+}
+
+fn decode_rows<R: DeserializeOwned>(body: &str) -> Result<Vec<R>, QueryError> {
+    serde_json::from_str(body)
+        .map_err(|e| QueryError::new(format!("IMBH response is not an array of span rows: {e}")))
+}
+
+/// Parses decoded rows into one record per `(trace_id, span_id)`, with the rules of
+/// `parse_distinct`.
+fn distinct<R, T: PartialEq>(
+    rows: Vec<R>,
+    parse: impl Fn(R) -> Result<T, String>,
+    ids: impl Fn(&T) -> (TraceId, SpanId),
+    describe: impl Fn(&T) -> String,
+) -> Result<Vec<T>, QueryError> {
     let mut records = BTreeMap::new();
     for (index, row) in rows.into_iter().enumerate() {
         let record = parse(row).map_err(|e| QueryError::new(format!("IMBH row {index}: {e}")))?;
-        let ids = (
-            span(&record).trace_id.clone(),
-            span(&record).span_id.clone(),
-        );
-        match records.entry(ids) {
+        match records.entry(ids(&record)) {
             Entry::Vacant(entry) => {
                 entry.insert(record);
             }
@@ -452,6 +464,135 @@ pub fn query_once(
     client.fetch_timed(query, timeout - closing_reserve(timeout))
 }
 
+/// The most rows that `doctor` reads. The query asks for one more row, to tell whether IMBH
+/// holds more.
+pub const DOCTOR_ROW_LIMIT: usize = 10_000;
+/// One character more than the longest route, so a longer name that `left` cuts still fails
+/// the span name check.
+const NAME_CHARS: usize = 513;
+/// One character more than the longest revision, so a longer hash that `left` cuts still
+/// fails the revision check.
+const REVISION_CHARS: usize = 64;
+
+/// Selects the latest SERVER spans of one Deployment for `doctor`, of one route when it is
+/// given. When a run is given, it selects the spans of that run and the spans that have no
+/// run ID.
+#[derive(Debug, Clone)]
+pub struct DoctorQuery {
+    pub namespace: Namespace,
+    pub deployment: DeploymentName,
+    pub run_id: Option<RunId>,
+    pub route: Option<Route>,
+}
+
+impl DoctorQuery {
+    pub fn sql(&self) -> String {
+        let revision = "json_get_str(resource, 'k8s.pod.label.pod-template-hash')";
+        let run_id = "json_get_str(attributes, 'revgate.run_id')";
+        let status = format!(
+            "json_get_num(attributes, {})",
+            sql_literal(STATUS_CODE_ATTRIBUTE)
+        );
+        let mut sql = format!(
+            "SELECT hex(trace_id) AS trace_id, hex(span_id) AS span_id, \
+             left(name, {NAME_CHARS}) AS name, \
+             left({revision}, {REVISION_CHARS}) AS revision, \
+             CASE WHEN {run_id} IS NULL THEN 0 ELSE 1 END AS has_run_id, \
+             CASE WHEN abs({status}) < 1e300 THEN {status} END AS http_status \
+             FROM spans \
+             WHERE kind = 'SERVER' \
+             AND json_get_str(resource, 'k8s.namespace.name') = {namespace} \
+             AND json_get_str(resource, 'k8s.deployment.name') = {deployment}",
+            namespace = sql_literal(self.namespace.as_str()),
+            deployment = sql_literal(self.deployment.as_str()),
+        );
+        if let Some(route) = &self.route {
+            sql.push_str(&format!(" AND name = {}", sql_literal(route.as_str())));
+        }
+        if let Some(wanted) = &self.run_id {
+            sql.push_str(&format!(
+                " AND ({run_id} IS NULL OR {run_id} = {})",
+                sql_literal(wanted.as_str())
+            ));
+        }
+        sql.push_str(&format!(
+            " ORDER BY start_time DESC LIMIT {}",
+            DOCTOR_ROW_LIMIT + 1
+        ));
+        sql
+    }
+}
+
+#[derive(Deserialize)]
+struct ObservedRow {
+    trace_id: String,
+    span_id: String,
+    name: String,
+    revision: Option<String>,
+    has_run_id: i64,
+    http_status: Option<f64>,
+}
+
+/// Parses a `/api/query` response body of `DoctorQuery::sql` into one span per
+/// `(trace_id, span_id)`, ordered by those IDs. A missing or malformed revision, run ID, or
+/// status is an observation. Rows past `DOCTOR_ROW_LIMIT` are dropped and mark the result
+/// truncated. Rows of one span that differ are an error.
+pub fn parse_observed_spans(body: &str) -> Result<ObservedSpans, QueryError> {
+    let mut rows: Vec<ObservedRow> = decode_rows(body)?;
+    let truncated = rows.len() > DOCTOR_ROW_LIMIT;
+    rows.truncate(DOCTOR_ROW_LIMIT);
+    let ids = |span: &ObservedSpan| (span.trace_id.clone(), span.span_id.clone());
+    let spans = distinct(rows, parse_observed_row, ids, describe_observed_span)?;
+    Ok(ObservedSpans { spans, truncated })
+}
+
+fn parse_observed_row(row: ObservedRow) -> Result<ObservedSpan, String> {
+    Ok(ObservedSpan {
+        trace_id: row.trace_id.parse::<TraceId>()?,
+        span_id: row.span_id.parse::<SpanId>()?,
+        name: row.name,
+        revision: row.revision.and_then(|r| r.parse::<Revision>().ok()),
+        has_run_id: match row.has_run_id {
+            0 => false,
+            1 => true,
+            other => return Err(format!("has_run_id must be 0 or 1, got {other}")),
+        },
+        http_status: http_status(row.http_status).ok(),
+    })
+}
+
+fn describe_observed_span(span: &ObservedSpan) -> String {
+    format!(
+        "revision {}, {} run ID, status {}, and name {:?}",
+        span.revision
+            .as_ref()
+            .map_or_else(|| "none".to_owned(), Revision::to_string),
+        if span.has_run_id { "a" } else { "no" },
+        span.http_status
+            .map_or_else(|| "none".to_owned(), |s| s.code().to_string()),
+        span.name
+    )
+}
+
+impl Client {
+    pub fn fetch_observed(
+        &self,
+        query: &DoctorQuery,
+        timeout: Duration,
+    ) -> Result<ObservedSpans, QueryError> {
+        parse_observed_spans(&self.post(&query.sql(), timeout)?)
+    }
+}
+
+/// Queries once for `doctor`. The query is cut off at `timeout` minus the closing reserve.
+pub fn observe_once(
+    client: &Client,
+    query: &DoctorQuery,
+    timeout: Duration,
+) -> Result<ObservedSpans, QueryError> {
+    client.fetch_observed(query, timeout - closing_reserve(timeout))
+}
+
 #[cfg(test)]
 #[allow(
     clippy::unwrap_used,
@@ -662,7 +803,7 @@ mod properties {
         }
     }
 
-    fn split_literals(sql: &str) -> Option<(String, Vec<String>)> {
+    pub(super) fn split_literals(sql: &str) -> Option<(String, Vec<String>)> {
         let mut skeleton = String::new();
         let mut literals = Vec::new();
         let mut chars = sql.chars().peekable();
@@ -688,11 +829,11 @@ mod properties {
         Some((skeleton, literals))
     }
 
-    fn token<T: FromStr<Err = String> + fmt::Debug>() -> impl Strategy<Value = T> {
+    pub(super) fn token<T: FromStr<Err = String> + fmt::Debug>() -> impl Strategy<Value = T> {
         "[A-Za-z0-9._-]{1,63}".prop_map(|s| s.parse().unwrap())
     }
 
-    fn route() -> impl Strategy<Value = Route> {
+    pub(super) fn route() -> impl Strategy<Value = Route> {
         prop_oneof![any::<String>(), "[ -~]{1,40}", "('|[a-z /]){1,20}"]
             .prop_filter_map("not a route", |s| s.parse().ok())
     }
@@ -805,7 +946,7 @@ mod properties {
         }
     }
 
-    fn json_value() -> impl Strategy<Value = Value> {
+    pub(super) fn json_value() -> impl Strategy<Value = Value> {
         let leaf = prop_oneof![
             Just(Value::Null),
             any::<bool>().prop_map(Value::from),
@@ -1086,5 +1227,388 @@ mod properties {
                 (0..count).map(move |copy| timed_row(span, upper_case && copy % 2 == 1))
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+mod doctor_tests {
+    use serde_json::{Value, json};
+
+    use super::*;
+
+    fn row(trace: &str, span: &str) -> Value {
+        json!({
+            "trace_id": trace,
+            "span_id": span,
+            "name": "GET /checkout",
+            "revision": "aaaaaaaaaa",
+            "has_run_id": 1,
+            "http_status": 503.0,
+        })
+    }
+
+    fn one(change: impl Fn(&mut Value)) -> Result<ObservedSpans, QueryError> {
+        let mut row = row(&"A".repeat(32), &"1".repeat(16));
+        change(&mut row);
+        parse_observed_spans(&Value::Array(vec![row]).to_string())
+    }
+
+    fn only(change: impl Fn(&mut Value)) -> ObservedSpan {
+        let observed = one(change).unwrap();
+        assert_eq!(observed.spans.len(), 1);
+        observed.spans[0].clone()
+    }
+
+    #[test]
+    fn a_full_row_keeps_every_value() {
+        assert_eq!(
+            one(|_| {}).unwrap(),
+            ObservedSpans {
+                spans: vec![ObservedSpan {
+                    trace_id: "a".repeat(32).parse().unwrap(),
+                    span_id: "1".repeat(16).parse().unwrap(),
+                    name: "GET /checkout".to_owned(),
+                    revision: Some("aaaaaaaaaa".parse().unwrap()),
+                    has_run_id: true,
+                    http_status: Some(HttpStatus::try_from(503).unwrap()),
+                }],
+                truncated: false,
+            }
+        );
+    }
+
+    #[test]
+    fn a_missing_or_malformed_revision_is_no_revision() {
+        for revision in [
+            json!(null),
+            json!("a/b c"),
+            json!(""),
+            json!("h".repeat(64)),
+        ] {
+            assert_eq!(
+                only(|r| r["revision"] = revision.clone()).revision,
+                None,
+                "{revision}"
+            );
+        }
+        assert!(
+            only(|r| r["revision"] = json!("h".repeat(63)))
+                .revision
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn a_status_that_compare_rejects_is_no_status() {
+        for status in [
+            json!(null),
+            json!(500.5),
+            json!(99.0),
+            json!(700.0),
+            json!(-1.0),
+        ] {
+            assert_eq!(
+                only(|r| r["http_status"] = status.clone()).http_status,
+                None,
+                "{status}"
+            );
+        }
+        assert_eq!(
+            only(|r| r["http_status"] = json!(200.0)).http_status,
+            Some(HttpStatus::try_from(200).unwrap())
+        );
+    }
+
+    #[test]
+    fn the_run_id_flag_is_0_or_1() {
+        assert!(!only(|r| r["has_run_id"] = json!(0)).has_run_id);
+        assert!(only(|r| r["has_run_id"] = json!(1)).has_run_id);
+        for flag in [json!(2), json!(-1), json!("true"), json!(null)] {
+            assert!(one(|r| r["has_run_id"] = flag.clone()).is_err(), "{flag}");
+        }
+    }
+
+    #[test]
+    fn a_row_without_ids_or_a_name_is_an_error() {
+        assert!(one(|r| r["trace_id"] = json!("xyz")).is_err());
+        assert!(one(|r| r["span_id"] = json!(null)).is_err());
+        assert!(one(|r| r["name"] = json!(null)).is_err());
+        assert!(
+            one(|r| {
+                r.as_object_mut().unwrap().remove("http_status");
+            })
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn resent_rows_give_one_span_and_rows_that_differ_fail() {
+        let resent = Value::Array(vec![
+            row(&"a".repeat(32), &"1".repeat(16)),
+            row(&"A".repeat(32), &"1".repeat(16)),
+        ]);
+        assert_eq!(
+            parse_observed_spans(&resent.to_string())
+                .unwrap()
+                .spans
+                .len(),
+            1
+        );
+        let mut other = row(&"a".repeat(32), &"1".repeat(16));
+        other["http_status"] = json!(null);
+        other["has_run_id"] = json!(0);
+        other["revision"] = json!(null);
+        other["name"] = json!("GET");
+        let conflict = Value::Array(vec![row(&"a".repeat(32), &"1".repeat(16)), other]);
+        assert_eq!(
+            parse_observed_spans(&conflict.to_string())
+                .unwrap_err()
+                .to_string(),
+            format!(
+                "IMBH row 1: trace_id {} span_id {} has revision none, no run ID, status none, \
+                 and name \"GET\", and an earlier row of the same span has revision aaaaaaaaaa, \
+                 a run ID, status 503, and name \"GET /checkout\"",
+                "a".repeat(32),
+                "1".repeat(16)
+            )
+        );
+    }
+
+    fn rows(count: usize) -> String {
+        Value::Array(
+            (0..count)
+                .map(|i| row(&format!("{i:032x}"), &"1".repeat(16)))
+                .collect(),
+        )
+        .to_string()
+    }
+
+    #[test]
+    fn rows_past_the_limit_are_dropped_and_mark_the_result_truncated() {
+        let at_limit = parse_observed_spans(&rows(DOCTOR_ROW_LIMIT)).unwrap();
+        assert_eq!(at_limit.spans.len(), DOCTOR_ROW_LIMIT);
+        assert!(!at_limit.truncated);
+        let over = parse_observed_spans(&rows(DOCTOR_ROW_LIMIT + 1)).unwrap();
+        assert!(over.truncated);
+        assert_eq!(over.spans.len(), DOCTOR_ROW_LIMIT);
+        let last: TraceId = format!("{DOCTOR_ROW_LIMIT:032x}").parse().unwrap();
+        assert!(over.spans.iter().all(|s| s.trace_id != last));
+    }
+
+    #[test]
+    fn the_sql_reads_the_latest_rows_and_one_more_than_the_limit() {
+        let query = DoctorQuery {
+            namespace: "demo".parse().unwrap(),
+            deployment: "checkout".parse().unwrap(),
+            run_id: Some("smoke-42".parse().unwrap()),
+            route: Some("GET /checkout".parse().unwrap()),
+        };
+        assert_eq!(
+            query.sql(),
+            "SELECT hex(trace_id) AS trace_id, hex(span_id) AS span_id, \
+             left(name, 513) AS name, \
+             left(json_get_str(resource, 'k8s.pod.label.pod-template-hash'), 64) AS revision, \
+             CASE WHEN json_get_str(attributes, 'revgate.run_id') IS NULL THEN 0 ELSE 1 END AS has_run_id, \
+             CASE WHEN abs(json_get_num(attributes, 'http.response.status_code')) < 1e300 \
+             THEN json_get_num(attributes, 'http.response.status_code') END AS http_status \
+             FROM spans \
+             WHERE kind = 'SERVER' \
+             AND json_get_str(resource, 'k8s.namespace.name') = 'demo' \
+             AND json_get_str(resource, 'k8s.deployment.name') = 'checkout' \
+             AND name = 'GET /checkout' \
+             AND (json_get_str(attributes, 'revgate.run_id') IS NULL \
+             OR json_get_str(attributes, 'revgate.run_id') = 'smoke-42') \
+             ORDER BY start_time DESC LIMIT 10001"
+        );
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+mod doctor_properties {
+    use proptest::prelude::*;
+    use proptest::test_runner::Config;
+    use serde_json::{Value, json};
+
+    use super::properties::{json_value, route, split_literals, token};
+    use super::*;
+
+    fn config() -> Config {
+        Config {
+            failure_persistence: None,
+            max_shrink_iters: 128,
+            ..Config::default()
+        }
+    }
+
+    fn doctor_query() -> impl Strategy<Value = DoctorQuery> {
+        (
+            token(),
+            token(),
+            proptest::option::of(token()),
+            proptest::option::of(route()),
+        )
+            .prop_map(|(namespace, deployment, run_id, route)| DoctorQuery {
+                namespace,
+                deployment,
+                run_id,
+                route,
+            })
+    }
+
+    fn observed_row() -> impl Strategy<Value = Value> {
+        (
+            0u8..6,
+            0u8..3,
+            prop_oneof![Just("GET /checkout".to_owned()), "[ -~]{0,12}"],
+            prop_oneof![
+                Just(Value::Null),
+                "[a-c]{1,3}".prop_map(Value::from),
+                Just(json!("a/b"))
+            ],
+            0i64..2,
+            prop_oneof![
+                Just(Value::Null),
+                (90u16..610).prop_map(|s| json!(f64::from(s))),
+                Just(json!(500.5))
+            ],
+        )
+            .prop_map(|(trace, span, name, revision, has_run_id, http_status)| {
+                json!({
+                    "trace_id": format!("{trace:032x}"),
+                    "span_id": format!("{span:016x}"),
+                    "name": name,
+                    "revision": revision,
+                    "has_run_id": has_run_id,
+                    "http_status": http_status,
+                })
+            })
+    }
+
+    fn distinct_rows() -> impl Strategy<Value = Vec<Value>> {
+        proptest::collection::vec(observed_row(), 0..20).prop_map(|rows| {
+            let mut seen = std::collections::BTreeSet::new();
+            rows.into_iter()
+                .filter(|r| seen.insert((r["trace_id"].to_string(), r["span_id"].to_string())))
+                .collect()
+        })
+    }
+
+    proptest! {
+        #![proptest_config(config())]
+
+        #[test]
+        fn the_doctor_sql_outside_its_literals_depends_only_on_the_filters_given(query in doctor_query()) {
+            let (skeleton, literals) = split_literals(&query.sql()).unwrap();
+            let reference = DoctorQuery {
+                namespace: "demo".parse().unwrap(),
+                deployment: "checkout".parse().unwrap(),
+                run_id: query.run_id.as_ref().map(|_| "smoke-42".parse().unwrap()),
+                route: query.route.as_ref().map(|_| "GET /checkout".parse().unwrap()),
+            };
+            prop_assert_eq!(skeleton, split_literals(&reference.sql()).unwrap().0);
+            let revision_key = "k8s.pod.label.pod-template-hash";
+            let mut expected = vec![
+                revision_key,
+                "revgate.run_id",
+                STATUS_CODE_ATTRIBUTE,
+                STATUS_CODE_ATTRIBUTE,
+                "SERVER",
+                "k8s.namespace.name",
+                query.namespace.as_str(),
+                "k8s.deployment.name",
+                query.deployment.as_str(),
+            ];
+            if let Some(route) = &query.route {
+                expected.push(route.as_str());
+            }
+            if let Some(run_id) = &query.run_id {
+                expected.extend(["revgate.run_id", "revgate.run_id", run_id.as_str()]);
+            }
+            prop_assert_eq!(literals, expected.into_iter().map(str::to_owned).collect::<Vec<_>>());
+        }
+
+        #[test]
+        fn parse_observed_spans_never_panics_on_any_json(value in json_value()) {
+            let _ = parse_observed_spans(&value.to_string());
+            let _ = parse_observed_spans(&Value::Array(vec![value]).to_string());
+        }
+
+        #[test]
+        fn a_row_that_parse_spans_accepts_keeps_its_revision_and_status(
+            value in json_value(),
+            name in "[ -~]{0,12}",
+            has_run_id in 0i64..2,
+        ) {
+            let mut value = value;
+            if let Value::Object(map) = &mut value {
+                map.insert("name".to_owned(), Value::from(name));
+                map.insert("has_run_id".to_owned(), Value::from(has_run_id));
+            }
+            let body = Value::Array(vec![value]).to_string();
+            if let Ok(spans) = parse_spans(&body) {
+                let observed = parse_observed_spans(&body).unwrap();
+                let kept: Vec<(TraceId, SpanId, Option<Revision>, Option<HttpStatus>)> = observed
+                    .spans
+                    .into_iter()
+                    .map(|s| (s.trace_id, s.span_id, s.revision, s.http_status))
+                    .collect();
+                let want: Vec<(TraceId, SpanId, Option<Revision>, Option<HttpStatus>)> = spans
+                    .into_iter()
+                    .map(|s| (s.trace_id, s.span_id, Some(s.revision), Some(s.http_status)))
+                    .collect();
+                prop_assert_eq!(kept, want);
+            }
+        }
+
+        #[test]
+        fn resent_and_reordered_rows_give_the_same_observed_spans(
+            (rows, resent) in distinct_rows().prop_flat_map(|rows| {
+                let copies = proptest::collection::vec(1usize..4, rows.len());
+                (Just(rows.clone()), copies.prop_map(move |copies| {
+                    rows.iter().zip(copies).flat_map(|(r, n)| std::iter::repeat_n(r.clone(), n)).collect::<Vec<_>>()
+                }).prop_shuffle())
+            }),
+        ) {
+            let once = parse_observed_spans(&Value::Array(rows.clone()).to_string()).unwrap();
+            prop_assert_eq!(once.spans.len(), rows.len());
+            prop_assert!(!once.truncated);
+            prop_assert_eq!(parse_observed_spans(&Value::Array(resent).to_string()).unwrap(), once);
+        }
+
+        #[test]
+        fn observed_rows_that_share_ids_and_differ_fail_in_every_order(
+            (pick, rows) in distinct_rows()
+                .prop_filter("no row", |rows| !rows.is_empty())
+                .prop_flat_map(|rows| (Just(rows.clone()), 0..rows.len(), 0usize..4))
+                .prop_flat_map(|(mut rows, pick, field)| {
+                    let mut other = rows[pick].clone();
+                    match field {
+                        0 => other["name"] = json!(format!("{}x", other["name"].as_str().unwrap())),
+                        1 => other["has_run_id"] = json!(1 - other["has_run_id"].as_i64().unwrap()),
+                        2 => other["revision"] = if other["revision"] == json!("zzz") { json!("yyy") } else { json!("zzz") },
+                        _ => other["http_status"] = if other["http_status"] == json!(201.0) { json!(202.0) } else { json!(201.0) },
+                    }
+                    let picked = rows[pick].clone();
+                    rows.push(other);
+                    (Just(picked), Just(rows).prop_shuffle())
+                }),
+        ) {
+            let error = parse_observed_spans(&Value::Array(rows).to_string()).unwrap_err().to_string();
+            let trace = pick["trace_id"].as_str().unwrap();
+            let span = pick["span_id"].as_str().unwrap();
+            prop_assert!(error.contains(trace) && error.contains(span), "{}", error);
+        }
     }
 }
