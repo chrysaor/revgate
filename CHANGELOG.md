@@ -28,4 +28,5 @@ This file lists the notable changes in each release. The format follows [Keep a 
 
 ### Fixed
 
+- The verdict compares the counts with the allowance in exact integer arithmetic. It used to compare an `f64` division, so with tens of millions of spans an increase slightly above `--max-delta-pp` could pass, and counts near 2^60 overflowed.
 - `compare` ends within `--timeout`. It used to poll for the whole timeout, so starting and exiting the process came on top of it. Polling now stops a tenth of the timeout, at most 250 ms, before the end.

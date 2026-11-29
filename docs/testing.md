@@ -38,7 +38,7 @@ A property test states a rule for every value that a strategy generates, with [p
 | Module | Properties |
 | --- | --- |
 | `domain` | Each constructor accepts exactly the documented characters and lengths and never panics. Trace and span IDs are stored in lowercase, and parsing is idempotent. An allowance is accepted exactly when it is a plain decimal with at most 9 fraction digits that fits in a `u64` without the point, and it keeps its exact digits. Tallies count the spans of each revision. |
-| `verdict` | `judge` agrees with exact integer arithmetic. A revision with fewer spans than expected is inconclusive. An increase equal to the allowance passes. One more candidate failure never improves the verdict, and one more baseline failure never worsens it. `evidence` holds at most three failures, ordered by trace ID, taken from the input, whatever the input order. |
+| `verdict` | `judge` agrees with exact rational arithmetic for any `u64` counts and any accepted allowance, also at the smallest allowance that passes, and the sign of `delta_pp` is the sign of the increase. A revision with fewer spans than expected is inconclusive. An increase equal to the allowance passes. One more candidate failure never improves the verdict, and one more baseline failure never worsens it. `evidence` holds at most three failures, ordered by trace ID, taken from the input, whatever the input order. |
 | `report` | Every report matches `schema/compare.v1.json`, and its status and exit code follow the table in [the design](design.md#output-contract). |
 | `imbh` | `sql_literal` gives one SQL string literal that reads back as its input. The text of `SpanQuery::sql` outside its literals does not depend on the arguments. `parse_spans` never panics on any text or JSON, and resent or reordered rows give the same spans and tallies. |
 
@@ -115,6 +115,5 @@ While the repository is private, the macOS check runs only on a push to `main`, 
 
 These are known gaps. The tests do not cover them, and the code does not handle them.
 
-- `judge` compares one `f64` division with the allowance. With tens of millions of spans per revision, an exact `delta_pp` slightly above the allowance can round to it and pass. A baseline of 29273374 spans with 41739 failures, a candidate of 29070819 spans with 28821561 failures, and `--max-delta-pp 99` pass, although the exact increase is 7e-15 points above 99. For up to 100000 spans per revision and an allowance in hundredths of a point, the property test shows that the comparison is exact.
-- The products of the counts in `judge` use `i128`. Counts near 2^60 overflow them. No run holds that many spans.
+- `delta_pp` in the report is an `f64`. The property tests show that it is exact for a whole number of points with up to 100000 spans per revision, and that its sign is right for any `u64` counts. They do not bound its rounding error for larger counts. [The design](design.md#the-verdict) explains why the verdict does not depend on it.
 - The tests do not cover a production collector that samples traces. [The design](design.md#production-sampling) explains why the counts are then wrong.

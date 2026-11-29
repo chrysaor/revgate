@@ -22,15 +22,21 @@ pub enum Verdict {
     Inconclusive { reason: InconclusiveReason },
 }
 
-fn delta_pp(baseline: &RevisionTally, candidate: &RevisionTally) -> f64 {
-    let (b5, bn) = (i128::from(baseline.http_5xx), i128::from(baseline.observed));
-    let (c5, cn) = (
-        i128::from(candidate.http_5xx),
-        i128::from(candidate.observed),
-    );
-    ((c5 * bn - b5 * cn) * 100) as f64 / (bn * cn) as f64
+/// `a * b` as `(high, low)` with `a * b = high * 2^64 + low`. Tuples of this form compare
+/// in the order of the products.
+fn widening_mul(a: u128, b: u64) -> (u128, u64) {
+    let b = u128::from(b);
+    let low = u128::from(a as u64) * b;
+    let high = (a >> 64) * b + (low >> 64);
+    (high, low as u64)
 }
 
+fn percent(numerator: u128, denominator: u128) -> f64 {
+    numerator as f64 * 100.0 / denominator as f64
+}
+
+/// The candidate rate minus the baseline rate is `(rise - fall) / common_denominator`. The
+/// verdict compares integers. Only `delta_pp` in the report is rounded to `f64`.
 pub fn judge(
     baseline: &RevisionTally,
     candidate: &RevisionTally,
@@ -44,8 +50,23 @@ pub fn judge(
             reason: InconclusiveReason::InsufficientSpans,
         };
     }
-    let delta_pp = delta_pp(baseline, candidate);
-    if delta_pp <= max_delta_pp.nearest_f64() {
+    let (b5, bn) = (u128::from(baseline.http_5xx), u128::from(baseline.observed));
+    let (c5, cn) = (
+        u128::from(candidate.http_5xx),
+        u128::from(candidate.observed),
+    );
+    let (rise, fall, common_denominator) = (c5 * bn, b5 * cn, bn * cn);
+    let increase = rise.checked_sub(fall);
+    let delta_pp = match increase {
+        Some(increase) => percent(increase, common_denominator),
+        None => -percent(fall - rise, common_denominator),
+    };
+    let allowance_scale = 10u64.pow(max_delta_pp.fraction_digits() + 2);
+    let within_allowance = increase.is_none_or(|increase| {
+        widening_mul(increase, allowance_scale)
+            <= widening_mul(common_denominator, max_delta_pp.mantissa())
+    });
+    if within_allowance {
         Verdict::Pass { delta_pp }
     } else {
         Verdict::Regression { delta_pp }
@@ -120,6 +141,71 @@ mod tests {
     }
 
     #[test]
+    fn an_increase_equal_to_an_allowance_that_is_not_exact_in_binary_passes() {
+        let verdict = judge(
+            &tally("base", 1000, 0),
+            &tally("cand", 1000, 3),
+            NonZeroU64::new(1000).unwrap(),
+            "0.3".parse().unwrap(),
+        );
+        assert_eq!(verdict, Verdict::Pass { delta_pp: 0.3 });
+    }
+
+    #[test]
+    fn an_allowance_is_exact_to_its_ninth_fraction_digit() {
+        let baseline = tally("base", 1_000_000_000, 0);
+        let candidate = tally("cand", 1_000_000_000, 1);
+        let expected = NonZeroU64::new(1).unwrap();
+        let at = judge(
+            &baseline,
+            &candidate,
+            expected,
+            "0.000000100".parse().unwrap(),
+        );
+        let below = judge(
+            &baseline,
+            &candidate,
+            expected,
+            "0.000000099".parse().unwrap(),
+        );
+        assert_eq!(at, Verdict::Pass { delta_pp: 1e-7 });
+        assert_eq!(below, Verdict::Regression { delta_pp: 1e-7 });
+    }
+
+    #[test]
+    fn an_increase_slightly_above_the_allowance_with_tens_of_millions_of_spans_is_a_regression() {
+        let verdict = judge(
+            &tally("base", 29_273_374, 41_739),
+            &tally("cand", 29_070_819, 28_821_561),
+            NonZeroU64::new(100).unwrap(),
+            "99".parse().unwrap(),
+        );
+        assert!(matches!(verdict, Verdict::Regression { .. }), "{verdict:?}");
+    }
+
+    #[test]
+    fn the_largest_counts_are_judged_without_overflow() {
+        let baseline = tally("base", u64::MAX, 0);
+        let candidate = tally("cand", u64::MAX, u64::MAX);
+        let expected = NonZeroU64::new(u64::MAX).unwrap();
+        let at = judge(&baseline, &candidate, expected, "100".parse().unwrap());
+        let below = judge(
+            &baseline,
+            &candidate,
+            expected,
+            "99.999999999".parse().unwrap(),
+        );
+        assert_eq!(at, Verdict::Pass { delta_pp: 100.0 });
+        assert_eq!(below, Verdict::Regression { delta_pp: 100.0 });
+    }
+
+    #[test]
+    fn a_decrease_is_a_negative_delta_and_passes() {
+        let verdict = run(tally("base", 100, 8), tally("cand", 100, 4));
+        assert_eq!(verdict, Verdict::Pass { delta_pp: -4.0 });
+    }
+
+    #[test]
     fn baseline_failures_are_subtracted() {
         let verdict = run(tally("base", 100, 8), tally("cand", 100, 12));
         assert_eq!(verdict, Verdict::Pass { delta_pp: 4.0 });
@@ -191,6 +277,7 @@ mod properties {
     use proptest::test_runner::Config;
 
     use super::*;
+    use crate::domain::allowances;
 
     const MAX_COUNT: u64 = 100_000;
     const DIVISORS_OF_10000: [u64; 25] = [
@@ -218,29 +305,84 @@ mod properties {
     }
 
     fn hundredths(value: u64) -> MaxDeltaPp {
-        format!("{}.{:02}", value / 100, value % 100)
-            .parse()
-            .unwrap()
+        allowances::text((value, 2)).parse().unwrap()
+    }
+
+    fn at_most(a: u128, b: u128, c: u128, d: u128) -> bool {
+        let (a_whole, a_rest) = (a / b, a % b);
+        let (c_whole, c_rest) = (c / d, c % d);
+        if a_whole != c_whole {
+            return a_whole < c_whole;
+        }
+        if a_rest == 0 {
+            return true;
+        }
+        if c_rest == 0 {
+            return false;
+        }
+        at_most(d, c_rest, b, a_rest)
+    }
+
+    fn within_allowance(
+        (bn, b5): (u64, u64),
+        (cn, c5): (u64, u64),
+        (mantissa, fraction_digits): (u64, u32),
+    ) -> bool {
+        let rise = u128::from(c5) * u128::from(bn);
+        let fall = u128::from(b5) * u128::from(cn);
+        if rise <= fall {
+            return true;
+        }
+        at_most(
+            rise - fall,
+            u128::from(bn) * u128::from(cn),
+            u128::from(mantissa),
+            10u128.pow(fraction_digits + 2),
+        )
     }
 
     fn exact_judge(
-        (bn, b5): (u64, u64),
-        (cn, c5): (u64, u64),
+        baseline: (u64, u64),
+        candidate: (u64, u64),
         expected: u64,
-        allowance_hundredths: u64,
+        allowance: (u64, u32),
     ) -> &'static str {
-        if bn < expected || cn < expected {
-            return "inconclusive";
-        }
-        let delta_times_den =
-            (i128::from(c5) * i128::from(bn) - i128::from(b5) * i128::from(cn)) * 100 * 100;
-        let allowance_times_den =
-            i128::from(allowance_hundredths) * i128::from(bn) * i128::from(cn);
-        if delta_times_den <= allowance_times_den {
+        if baseline.0 < expected || candidate.0 < expected {
+            "inconclusive"
+        } else if within_allowance(baseline, candidate, allowance) {
             "pass"
         } else {
             "regression"
         }
+    }
+
+    fn smallest_passing_mantissa(
+        baseline: (u64, u64),
+        candidate: (u64, u64),
+        fraction_digits: u32,
+    ) -> Option<u64> {
+        let passes = |mantissa| within_allowance(baseline, candidate, (mantissa, fraction_digits));
+        if !passes(u64::MAX) {
+            return None;
+        }
+        let (mut low, mut high) = (0u64, u64::MAX);
+        while low < high {
+            let middle = low + (high - low) / 2;
+            if passes(middle) {
+                high = middle;
+            } else {
+                low = middle + 1;
+            }
+        }
+        Some(low)
+    }
+
+    fn any_counts() -> impl Strategy<Value = (u64, u64)> {
+        prop_oneof![
+            counts(MAX_COUNT),
+            counts(u64::MAX),
+            (1..=u64::MAX, any::<u64>()),
+        ]
     }
 
     fn kind(verdict: &Verdict) -> &'static str {
@@ -302,34 +444,37 @@ mod properties {
 
         #[test]
         fn judge_agrees_with_exact_rational_arithmetic(
-            baseline in counts(MAX_COUNT),
-            candidate in counts(MAX_COUNT),
-            expected in 1..=MAX_COUNT,
-            allowance in 0u64..=10_000,
+            baseline in any_counts(),
+            candidate in any_counts(),
+            expected in prop_oneof![1..=MAX_COUNT, 1..=u64::MAX],
+            allowance in allowances::valid(),
         ) {
-            let verdict = run(baseline, candidate, expected, hundredths(allowance));
+            let verdict = run(baseline, candidate, expected, allowances::text(allowance).parse().unwrap());
             prop_assert_eq!(kind(&verdict), exact_judge(baseline, candidate, expected, allowance));
+            if let Some(delta) = delta(&verdict) {
+                let ((bn, b5), (cn, c5)) = (baseline, candidate);
+                let (bn, b5, cn, c5) = (u128::from(bn), u128::from(b5), u128::from(cn), u128::from(c5));
+                prop_assert!(delta.is_finite(), "delta {delta}");
+                prop_assert_eq!(delta > 0.0, !at_most(c5, cn, b5, bn), "delta {}", delta);
+                prop_assert_eq!(delta < 0.0, !at_most(b5, bn, c5, cn), "delta {}", delta);
+            }
         }
 
         #[test]
         fn judge_agrees_with_exact_rational_arithmetic_near_the_allowance(
-            baseline in counts(MAX_COUNT),
-            candidate in counts(MAX_COUNT),
-            expected in 1..=MAX_COUNT,
-            offset in -3i128..=3,
+            baseline in prop_oneof![counts(MAX_COUNT), counts(u64::MAX)],
+            candidate in prop_oneof![counts(MAX_COUNT), counts(u64::MAX)],
+            fraction_digits in 0u32..=9,
+            offset in -2i64..=2,
         ) {
-            let (bn, b5) = baseline;
-            let (cn, c5) = candidate;
-            let delta_hundredths = (i128::from(c5) * i128::from(bn)
-                - i128::from(b5) * i128::from(cn))
-                * 10_000
-                / (i128::from(bn) * i128::from(cn));
-            let allowance = u64::try_from((delta_hundredths + offset).max(0)).unwrap();
-            let verdict = run(baseline, candidate, expected.min(bn).min(cn), hundredths(allowance));
-            prop_assert_eq!(
-                kind(&verdict),
-                exact_judge(baseline, candidate, expected.min(bn).min(cn), allowance)
-            );
+            let smallest = smallest_passing_mantissa(baseline, candidate, fraction_digits);
+            prop_assume!(smallest.is_some());
+            let Some(mantissa) = smallest.and_then(|m| m.checked_add_signed(offset)) else {
+                return Ok(());
+            };
+            let allowance = (mantissa, fraction_digits);
+            let verdict = run(baseline, candidate, 1, allowances::text(allowance).parse().unwrap());
+            prop_assert_eq!(kind(&verdict), exact_judge(baseline, candidate, 1, allowance));
         }
 
         #[test]

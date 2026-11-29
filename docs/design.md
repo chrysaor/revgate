@@ -59,7 +59,13 @@ revgate compare \
 
 ## The verdict
 
-The 5xx rate of a revision is `http_5xx / observed * 100`. `delta_pp` is the candidate rate minus the baseline rate. A `delta_pp` equal to `--max-delta-pp` passes. The CLI computes `delta_pp` from the integer counts with one division, so an increase of exactly 10 points is `10.0` and not `10.000000000000004`.
+The 5xx rate of a revision is `http_5xx / observed * 100`. `delta_pp` is the candidate rate minus the baseline rate. A `delta_pp` equal to `--max-delta-pp` passes.
+
+`--max-delta-pp` is an exact decimal `m / 10^s`. It is written as digits, optionally followed by a point and 1 to 9 digits, such as `5`, `0.3`, or `2.125`. The digits without the point must fit in a `u64`. `1e2`, `+5`, `.5`, `5.`, `-0`, `NaN`, and `inf` are argument errors. The CLI does not read the allowance through `f64`: the `f64` nearest to 0.3 is below 0.3, so an increase of exactly 0.3 points would compare as above it.
+
+The verdict uses no floating point. With `b5` failures of `bn` baseline spans and `c5` failures of `cn` candidate spans, the increase as a fraction of spans is `(c5*bn - b5*cn) / (bn*cn)`. Each product of two `u64` counts fits in `u128`. The verdict is `pass` when `c5*bn <= b5*cn`, and otherwise when `(c5*bn - b5*cn) * 10^(s+2) <= m * bn*cn`. Both sides of that comparison can need 192 bits, so `judge` multiplies a `u128` by a `u64` into a high and a low half and compares the pairs. The verdict equals exact arithmetic for every pair of `u64` counts and every allowance that the CLI accepts.
+
+`delta_pp` and `max_delta_pp` in the report are JSON numbers, so they are `f64` values. `max_delta_pp` is the `f64` nearest to the argument. `delta_pp` is `f64(c5*bn - b5*cn) * 100 / f64(bn*cn)`. While `(c5*bn - b5*cn) * 100` and `bn*cn` are below 2^53, which holds up to about 9 million spans per revision, it is rounded once, so an increase of exactly 10 points is `10.0` and not `10.000000000000004`. The two numbers are for reading, and the verdict does not use them. An increase that is closer to the allowance than `f64` can show reports the two as equal: a baseline of 29273374 spans with 41739 failures, a candidate of 29070819 spans with 28821561 failures, and `--max-delta-pp 99` give `regression` with `delta_pp` 99.0, because the exact increase is 99 + 1/141833492845551 points.
 
 The CLI polls until both revisions reach `--expected-per-revision` spans or the timeout expires. It never judges a revision on a partial sample, because a missing span could be a missing failure.
 

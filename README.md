@@ -40,7 +40,7 @@ delta_pp = candidate rate - baseline rate
 pass       when delta_pp <= --max-delta-pp
 ```
 
-A baseline of 100 spans with 2 failures and a candidate of 100 spans with 6 failures give a `delta_pp` of 4. That passes with `--max-delta-pp 5` and is a regression with `--max-delta-pp 3`. Failures that the baseline already has do not count against the candidate.
+`--max-delta-pp` is a plain decimal with at most 9 digits after the point, such as `5` or `0.25`, and the comparison is exact. A baseline of 100 spans with 2 failures and a candidate of 100 spans with 6 failures give a `delta_pp` of 4. That passes with `--max-delta-pp 5` and is a regression with `--max-delta-pp 3`. Failures that the baseline already has do not count against the candidate.
 
 ## Install
 
