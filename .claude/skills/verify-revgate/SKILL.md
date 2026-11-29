@@ -46,7 +46,9 @@ scripts/verify-kind launch
 
 Launch builds `target/debug/revgate` and the image `revgate-checkout:0.1.0`, creates the kind cluster `revgate-kind` from the pinned node image of `REVGATE_KIND_K8S` (`1.37.0`, the default, or `1.35.8`), loads the image, and applies `deploy/kind/demo.yaml`. It confirms both Deployments with `kubectl rollout status`. Ready means that `imbhd` answers a query at `http://127.0.0.1:14329` and checkout answers `/healthz` at `http://127.0.0.1:14330`, and the command prints `launch: kind cluster revgate-kind (Kubernetes v1.37.0) serves ...`. The two ports reach NodePort Services through kind `extraPortMappings`, so no port-forward runs in the background. A second `launch` reuses the cluster.
 
-Requirements: `cargo`, a running Docker daemon, kind v0.33.0, `curl`, and `python3`. A host `kubectl` is not used. The helper runs the `kubectl` inside the node container with `docker exec`, so the client always matches the server, and kind writes its kubeconfig to a temporary file instead of `~/.kube/config`.
+Launch also builds the image `revgate-judge:local` from `examples/rollout/argo-rollouts/Dockerfile`, installs Argo Rollouts v1.10.2 from its release manifest after it checks the SHA-256, and applies `examples/rollout/argo-rollouts/analysis-template.yaml` and `deploy/kind/argo-rollouts.yaml`.
+
+Requirements: `cargo`, a running Docker daemon, kind v0.33.0, `curl`, `python3`, `kubectl`, and `jq`. The helper runs its own checks with the `kubectl` inside the node container through `docker exec`, so that client always matches the server. The journeys `kind-example-*` run `examples/rollout/deployment.sh` with the host `kubectl` and `jq`, as a user would, against the kubeconfig that kind writes to a temporary file instead of `~/.kube/config`.
 
 Two clusters can run side by side:
 

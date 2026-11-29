@@ -13,6 +13,10 @@
 - `kind-revisions` lists the two revisions of the paused rollout with `revgate revisions`. See [List revisions](./list-revisions.md).
 - `kind-trace` reads the first `evidence` trace of `kind-regression`. See [Read a trace](./read-a-trace.md).
 - `kind-send` sends the requests of a run on the paused rollout with `revgate send` alone, and `compare` reports `regression` with the counts and the evidence of `send`. See [Send the test requests](./send-requests.md).
+- `kind-example-continued` runs `examples/rollout/deployment.sh` as it is written on a change of `ROLLOUT`. It exits 0 with `pass`, and the Deployment runs the candidate on 2 of 2 Pods, not paused, with `minReadySeconds` 0 and `progressDeadlineSeconds` 600.
+- `kind-example-undone` runs the script on a change that fails every request of the route. It exits 1 with `regression`, and the Deployment runs the baseline on 2 of 2 Pods.
+- `kind-example-held` runs the script with `REVGATE_IMBH_URL` at a closed port. It exits 3 with `query_failed`, and the Deployment stays paused with the baseline and a ready candidate Pod.
+- `kind-argo-rollouts-promoted`, `kind-argo-rollouts-aborted`, and `kind-argo-rollouts-no-verdict` run `examples/rollout/argo-rollouts/analysis-template.yaml` as the analysis step of the Rollout `checkout-canary`. The AnalysisRun is `Successful` with `pass` and the canary becomes stable, or it is `Failed` with `regression` or `query_failed` and the Rollout aborts and keeps the stable revision. See [Gate a rollout](../../../../docs/rollouts.md).
 
 ## How to get to it (user POV)
 
@@ -25,7 +29,7 @@ Preconditions:
 - `scripts/verify-kind launch` printed `launch: kind cluster revgate-kind (Kubernetes v1.37.0) serves ...`.
 - `scripts/verify-kind doctor` exits 0.
 
-- **Every kind journey.** Run `scripts/verify-kind journeys`. The lines `PASS  kind-pass`, `PASS  kind-span-attributes`, `PASS  kind-doctor`, `PASS  kind-regression`, `PASS  kind-trace`, `PASS  kind-inconclusive`, `PASS  kind-concurrent`, `PASS  kind-revisions`, `PASS  kind-revisions-cluster`, `PASS  kind-send`, and `PASS  kind-collector` appear, in that order, and the last line reads `journeys: 11, failed: 0, kubernetes: v1.37.0, ...`.
+- **Every kind journey.** Run `scripts/verify-kind journeys`. The lines `PASS  kind-pass`, `PASS  kind-span-attributes`, `PASS  kind-doctor`, `PASS  kind-regression`, `PASS  kind-trace`, `PASS  kind-inconclusive`, `PASS  kind-concurrent`, `PASS  kind-revisions`, `PASS  kind-revisions-cluster`, `PASS  kind-send`, `PASS  kind-example-continued`, `PASS  kind-example-undone`, `PASS  kind-example-held`, `PASS  kind-collector`, `PASS  kind-argo-rollouts-promoted`, `PASS  kind-argo-rollouts-aborted`, and `PASS  kind-argo-rollouts-no-verdict` appear, in that order, and the last line reads `journeys: 17, failed: 0, kubernetes: v1.37.0, ...`.
 - **Both Kubernetes versions from scratch.** Run `REVGATE_KIND_K8S=1.37.0 scripts/verify-kind all; echo $?`, then the same with `1.35.8`. Each prints exit code 0, and `kind get clusters` lists no `revgate-kind` afterwards.
 - **One request by hand.** Run `curl -si 'http://127.0.0.1:14330/checkout?i=3' -H 'x-revgate-run-id: by-hand'`. The response has status 200 and an `x-revgate-revision` header. After about 5 seconds, `curl -s http://127.0.0.1:14329/api/query --data "SELECT resource, attributes FROM spans WHERE json_get_str(attributes, 'revgate.run_id') = 'by-hand'"` returns one row with that revision.
 - **The revision behind the hash.** Read `rollouts.txt` in the evidence directory. Each step lists the ReplicaSets with their hash, image, and the first two environment variables. Two hashes of one image differ only in `FAIL_PERCENT` or `ROLLOUT`.
@@ -37,4 +41,6 @@ Preconditions:
 - The rollout of `kind-concurrent` is held by `minReadySeconds: 3600` and `kubectl rollout pause`. A Deployment rejects a `minReadySeconds` that is not smaller than `progressDeadlineSeconds`, so the journey raises both and restores both afterwards.
 - `launch` on an existing cluster loads a rebuilt image, but running Pods keep the old one. Run `scripts/verify-kind cleanup` first after a change to `examples/checkout`.
 - Each `journeys` run uses run IDs with a timestamp, so a second run on the same cluster does not count the spans of the first.
+- `journeys` on a cluster where it ran before fails `kind-collector`, because `checkout-java` already has `FAIL_PERCENT=100` and the change creates no new revision. Run `scripts/verify-kind cleanup` and `launch` first.
+- Do not edit `examples/rollout/deployment.sh` while a journey runs it. `sh` reads a script as it runs, so an edit in the middle runs a mix of the two versions.
 - The batch span processor of the sample app exports every 5 seconds. `compare` polls until the spans arrive, so `kind-pass` takes about 4 seconds.

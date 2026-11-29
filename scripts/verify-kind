@@ -22,6 +22,11 @@ app_version="$(sed -n 's/^version = "\(.*\)"$/\1/p' examples/checkout/Cargo.toml
 bin=target/debug/revgate
 cluster_bin=target/kubernetes/debug/revgate
 traffic="python3 -I scripts/kind-traffic.py"
+analysis_template=examples/rollout/argo-rollouts/analysis-template.yaml
+judge_image="$(sed -n 's/^ *image: \(revgate-judge:.*\)$/\1/p' "$analysis_template")"
+argo_rollouts_manifest=deploy/kind/argo-rollouts.yaml
+argo_rollouts_url=https://github.com/argoproj/argo-rollouts/releases/download/v1.10.2/install.yaml
+argo_rollouts_sha256=b8280994791eaee7eb91c8b84450efcc6e0292fca5aafc18c1b0ebc5d18dbefe
 
 case "$k8s" in
 1.37.0) node_image=kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5 ;;
@@ -39,12 +44,17 @@ usage: scripts/verify-kind <command>
   launch     build revgate, the checkout image, and the Spring Boot image, create kind cluster
              $name (Kubernetes $k8s), deploy imbhd at $imbh_url and checkout at $app_url, and
              deploy an OpenTelemetry Collector with the k8sattributes and transform processors
-             and the unchanged Spring Boot app checkout-java at $java_url
+             and the unchanged Spring Boot app checkout-java at $java_url, build the image of the
+             analysis Job of examples/rollout/argo-rollouts, and install Argo Rollouts v1.10.2 with
+             the Rollout checkout-canary
   doctor     check that the cluster is ours and that both services answer
   journeys   roll out revisions of checkout, send requests, judge them with revgate, read
              the exception of a failed request with revgate trace, and send the requests of
-             a paused rollout with revgate send alone, and judge two revisions of checkout-java
-             from the attributes that the Collector adds
+             a paused rollout with revgate send alone, run examples/rollout/deployment.sh with the
+             kubectl and jq of the host for a rollout that continues, one that it undoes, and one
+             that it holds, judge two revisions of checkout-java from the attributes that the
+             Collector adds, and run the analysis step of checkout-canary for a canary that is
+             promoted, one that is aborted on a regression, and one that is aborted without a verdict
   all        launch, journeys, cleanup
   cleanup    delete the kind cluster that launch created
 
@@ -122,11 +132,40 @@ evidence_dir() {
 	echo "$dir"
 }
 
+canary_state() {
+	node_kubectl --namespace demo get rollout checkout-canary \
+		--output jsonpath='{.status.phase}|{.status.stableRS}|{.status.currentPodHash}|{.status.replicas}|{.status.readyReplicas}|{.status.updatedReplicas}' 2>/dev/null
+}
+
+read_canary_state() {
+	IFS='|' read -r phase stable current replicas ready updated <<EOF
+$(canary_state)
+EOF
+}
+
+wait_for_canary() {
+	tries=0
+	while :; do
+		read_canary_state
+		case "$1" in
+		promoted) [ "$phase" = Healthy ] && [ "$stable" = "$current" ] && [ "$current" != "$2" ] && [ "$replicas" = 2 ] && [ "$ready" = 2 ] && [ "$updated" = 2 ] && return 0 ;;
+		aborted) [ "$phase" = Degraded ] && [ "$current" != "$2" ] && [ "$replicas" = 2 ] && [ "$ready" = 2 ] && [ "${updated:-0}" = 0 ] && return 0 ;;
+		esac
+		tries=$((tries + 1))
+		if [ "$tries" -gt 300 ]; then
+			echo "the Rollout checkout-canary was not $1 within 300 s: $(canary_state)"
+			return 1
+		fi
+		sleep 1
+	done
+}
+
 launch() {
 	cargo build --quiet --locked
 	cargo build --quiet --locked --features kubernetes --target-dir target/kubernetes
 	docker build --quiet --tag "$app_image" examples/checkout >/dev/null
 	docker build --quiet --tag "$java_image" examples/spring-boot >/dev/null
+	docker build --quiet --tag "$judge_image" --file examples/rollout/argo-rollouts/Dockerfile . >/dev/null
 	if cluster_exists; then
 		if ! ours; then
 			echo "a kind cluster named $name exists and launch did not create it"
@@ -160,13 +199,27 @@ EOF
 			--kubeconfig "$kubeconfig" --wait 180s
 		rm -f "$cluster_config"
 	fi
-	kind load docker-image "$app_image" "$java_image" --name "$name"
+	kind load docker-image "$app_image" "$java_image" "$judge_image" --name "$name"
 	node_kubectl apply --filename - <"$manifest"
 	node_kubectl apply --filename - <"$collector_manifest"
+	argo_rollouts_install="$(mktemp)"
+	curl --fail --silent --show-error --location --output "$argo_rollouts_install" "$argo_rollouts_url"
+	if [ "$(python3 -I -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$argo_rollouts_install")" != "$argo_rollouts_sha256" ]; then
+		echo "the Argo Rollouts manifest at $argo_rollouts_url does not have the SHA-256 $argo_rollouts_sha256"
+		exit 1
+	fi
+	node_kubectl create namespace argo-rollouts --dry-run=client --output yaml | node_kubectl apply --filename - >/dev/null
+	node_kubectl apply --server-side --namespace argo-rollouts --filename - <"$argo_rollouts_install" >/dev/null
+	rm -f "$argo_rollouts_install"
+	node_kubectl wait --for condition=established crd/rollouts.argoproj.io crd/analysistemplates.argoproj.io --timeout=60s >/dev/null
+	node_kubectl --namespace argo-rollouts rollout status deployment/argo-rollouts --timeout=180s
+	node_kubectl apply --namespace demo --filename - <"$analysis_template"
+	node_kubectl apply --filename - <"$argo_rollouts_manifest"
 	node_kubectl --namespace demo rollout status deployment/imbhd --timeout=180s
 	node_kubectl --namespace demo rollout status deployment/checkout --timeout=180s
 	node_kubectl --namespace demo rollout status deployment/otel-collector --timeout=180s
 	node_kubectl --namespace demo rollout status deployment/checkout-java --timeout=180s
+	wait_for_canary promoted ""
 	wait_for "imbhd at $imbh_url" imbh_answers
 	wait_for "checkout at $app_url" app_answers
 	wait_for "checkout-java at $java_url" java_answers
@@ -203,6 +256,8 @@ doctor() {
 	line "checkout answers at $app_url: revision ${revision:-no answer}" "$line_status"
 	[ -x "$bin" ] && version="$("$bin" --version 2>/dev/null)" && line_status=0 || line_status=$?
 	line "revgate is built: ${version:-run scripts/verify-kind launch}" "$line_status"
+	command -v kubectl >/dev/null && command -v jq >/dev/null && line_status=0 || line_status=1
+	line "kubectl and jq are on PATH for examples/rollout/deployment.sh" "$line_status"
 	return "$doctor_failed"
 }
 
@@ -360,6 +415,163 @@ expect(code == 0 and [r["revision"] for r in revisions["revisions"]] == [baselin
 sys.exit(1 if failures else 0)
 PY
 	record "$id" "$collector_status" "$dir"
+}
+
+example_journey() {
+	id="$1"
+	want="$2"
+	store_url="$3"
+	rollout_value="$4"
+	shift 4
+	dir="$root/$id"
+	mkdir -p "$dir"
+	kind export kubeconfig --name "$name" --kubeconfig "$kubeconfig" 2>/dev/null
+	before="$(current_revision)"
+	printf "REVGATE_IMBH_URL=%s NAMESPACE=demo DEPLOYMENT=checkout ROUTE='GET /checkout' APP_URL='%s' RUN_ID='%s' REPORT_DIR='%s' examples/rollout/deployment.sh" \
+		"$store_url" "$app_url/checkout?i=5" "$id-$suffix" "$dir/reports" >"$dir/command.txt"
+	for arg in "$@"; do
+		printf " '%s'" "$arg" >>"$dir/command.txt"
+	done
+	echo >>"$dir/command.txt"
+	started="$(date +%s)"
+	PATH="$PWD/target/debug:$PATH" KUBECONFIG="$kubeconfig" REVGATE_IMBH_URL="$store_url" NAMESPACE=demo \
+		DEPLOYMENT=checkout ROUTE='GET /checkout' APP_URL="$app_url/checkout?i=5" RUN_ID="$id-$suffix" \
+		REPORT_DIR="$dir/reports" examples/rollout/deployment.sh "$@" \
+		>"$dir/stdout.txt" 2>"$dir/stderr.txt" && example_status=0 || example_status=$?
+	echo "$example_status" >"$dir/exit-code.txt"
+	echo "$(($(date +%s) - started))" >"$dir/elapsed-s.txt"
+	node_kubectl --namespace demo get deployment checkout --output json >"$dir/deployment-after.json"
+	node_kubectl --namespace demo get replicasets --selector app=checkout --output json >"$dir/replicasets-after.json"
+	describe_state "after $id: examples/rollout/deployment.sh exited $example_status"
+	python3 -I - "$dir" "$want" "$before" "$rollout_value" >"$dir/check.txt" <<'PY' && example_check=0 || example_check=$?
+import json, sys
+dir, want, before, rollout_value = sys.argv[1:5]
+failures = 0
+def expect(ok, text):
+    global failures
+    print(("PASS  " if ok else "FAIL  ") + text)
+    failures += not ok
+def load(name):
+    try:
+        return json.load(open(f"{dir}/{name}"))
+    except (OSError, ValueError):
+        return {}
+code = int(open(f"{dir}/exit-code.txt").read())
+want_exit, want_status, want_serving, want_paused = {
+    "continued": (0, "pass", "candidate", False),
+    "undone": (1, "regression", "baseline", False),
+    "held": (3, "query_failed", "candidate", True),
+}[want]
+expect(code == want_exit, f"the example exits {want_exit} when the rollout is {want}: {code}")
+sent = load("reports/send.json")
+expect(sent.get("status") == "ok" and sent.get("answered") == 200, f"send answered all 200 requests: {sent.get('status')}, {sent.get('answered')}")
+compare = load("reports/compare.json")
+expect(compare.get("status") == want_status, f"compare reports {want_status}: {compare.get('status')}")
+deployment = load("deployment-after.json")
+replica_sets = {rs["metadata"]["labels"]["pod-template-hash"]: rs for rs in load("replicasets-after.json").get("items", [])}
+if want_status == "query_failed":
+    probe = load("reports/probe.json")
+    candidate = next((r["revision"] for r in probe.get("revisions", []) if r["revision"] not in (before, None)), None)
+else:
+    baseline_side, candidate_side = compare.get("baseline", {}), compare.get("candidate", {})
+    candidate = candidate_side.get("revision")
+    expect(baseline_side.get("revision") == before, f"the baseline is the revision that served before the change, {before}: {baseline_side}")
+    expect(baseline_side.get("observed", 0) >= 1 and candidate_side.get("observed", 0) >= 1,
+           f"both revisions served spans of the run: {baseline_side.get('observed')} and {candidate_side.get('observed')}")
+    expect(baseline_side.get("http_5xx") == 0, f"the baseline failed no request: {baseline_side.get('http_5xx')}")
+    want_5xx = candidate_side.get("observed") if want_status == "regression" else 0
+    expect(candidate_side.get("http_5xx") == want_5xx, f"the candidate failed {want_5xx} requests: {candidate_side.get('http_5xx')}")
+expect(candidate in replica_sets and candidate != before, f"the candidate {candidate} is a new ReplicaSet of checkout")
+env = {e["name"]: e.get("value") for e in replica_sets.get(candidate, {}).get("spec", {}).get("template", {}).get("spec", {}).get("containers", [{}])[0].get("env", [])}
+expect(env.get("ROLLOUT") == rollout_value, f"the candidate runs the change ROLLOUT={rollout_value}: {env.get('ROLLOUT')}")
+spec = deployment.get("spec", {})
+expect(spec.get("paused", False) == want_paused, f"the Deployment is {'paused' if want_paused else 'not paused'}: paused={spec.get('paused', False)}")
+expect(spec.get("minReadySeconds", 0) == 0 and spec.get("progressDeadlineSeconds") == 600,
+       f"minReadySeconds and progressDeadlineSeconds are back to 0 and 600: {spec.get('minReadySeconds', 0)}, {spec.get('progressDeadlineSeconds')}")
+serving = before if want_serving == "baseline" else candidate
+template_env = {e["name"]: e.get("value") for e in spec.get("template", {}).get("spec", {}).get("containers", [{}])[0].get("env", [])}
+serving_env = {e["name"]: e.get("value") for e in replica_sets.get(serving, {}).get("spec", {}).get("template", {}).get("spec", {}).get("containers", [{}])[0].get("env", [])}
+expect(template_env == serving_env, f"the template of the Deployment is the template of the {want_serving} {serving}")
+def replicas(revision):
+    rs = replica_sets.get(revision, {})
+    return rs.get("spec", {}).get("replicas"), rs.get("status", {}).get("readyReplicas", 0)
+if want == "continued":
+    expect(replicas(candidate) == (2, 2) and replicas(before)[0] == 0, f"the candidate runs 2 of 2 Pods and the baseline 0: {replicas(candidate)}, {replicas(before)}")
+elif want == "undone":
+    expect(replicas(before) == (2, 2) and replicas(candidate)[0] == 0, f"the baseline runs 2 of 2 Pods and the candidate 0: {replicas(before)}, {replicas(candidate)}")
+else:
+    expect(replicas(before) == (2, 2) and replicas(candidate)[1] >= 1, f"the baseline keeps 2 of 2 Pods next to a ready candidate Pod: {replicas(before)}, {replicas(candidate)}")
+print(f"elapsed: {open(f'{dir}/elapsed-s.txt').read().strip()} s")
+sys.exit(1 if failures else 0)
+PY
+	record "$id" "$example_check" "$dir"
+}
+
+canary_journey() {
+	id="$1"
+	want="$2"
+	want_status="$3"
+	patch="$4"
+	dir="$root/$id"
+	mkdir -p "$dir"
+	read_canary_state
+	before_stable="$stable"
+	before_current="$current"
+	echo "kubectl --namespace demo patch rollout checkout-canary --type json --patch '$patch'" >"$dir/command.txt"
+	node_kubectl --namespace demo patch rollout checkout-canary --type json --patch "$patch" >/dev/null
+	wait_for_canary "$want" "$before_current" >"$dir/wait.txt" 2>&1 && waited=0 || waited=$?
+	node_kubectl --namespace demo get rollout checkout-canary --output json >"$dir/rollout.json"
+	node_kubectl --namespace demo get replicasets --selector app=checkout-canary --output json >"$dir/replicasets.json"
+	candidate="$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["status"]["currentPodHash"])' "$dir/rollout.json")"
+	node_kubectl --namespace demo get analysisruns --selector "rollouts-pod-template-hash=$candidate" --output json >"$dir/analysisruns.json"
+	job="$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["items"][-1]["status"]["metricResults"][0]["measurements"][-1]["metadata"]["job-name"])' \
+		"$dir/analysisruns.json" 2>/dev/null || true)"
+	node_kubectl --namespace demo logs "job/$job" >"$dir/job.log" 2>&1 || true
+	python3 -I - "$dir" "$want" "$want_status" "$before_stable" "$waited" >"$dir/check.txt" <<'PY' && canary_status=0 || canary_status=$?
+import json, sys
+dir, want, want_status, before_stable, waited = sys.argv[1:6]
+failures = 0
+def expect(ok, text):
+    global failures
+    print(("PASS  " if ok else "FAIL  ") + text)
+    failures += not ok
+rollout = json.load(open(f"{dir}/rollout.json"))["status"]
+candidate = rollout.get("currentPodHash")
+expect(waited == "0", f"the Rollout was {want}: {open(dir + '/wait.txt').read().strip() or 'in time'}")
+runs = json.load(open(f"{dir}/analysisruns.json"))["items"]
+phase = runs[-1]["status"].get("phase") if runs else None
+want_phase = "Successful" if want == "promoted" else "Failed"
+expect(phase == want_phase, f"the AnalysisRun of {candidate} is {want_phase}: {phase}")
+reports = [json.loads(line) for line in open(f"{dir}/job.log") if line.startswith("{")]
+report = reports[-1] if reports else {}
+expect(report.get("status") == want_status, f"the analysis Job printed a compare report with status {want_status}: {report.get('status')}")
+if report.get("baseline"):
+    expect(report["baseline"]["revision"] == before_stable and report["candidate"]["revision"] == candidate,
+           f"the Job compared the stable {before_stable} with the canary {candidate}: {report['baseline']['revision']}, {report['candidate']['revision']}")
+if want == "promoted":
+    expect(rollout.get("stableRS") == candidate, f"the canary {candidate} became stable: {rollout.get('stableRS')}")
+else:
+    expect(rollout.get("abort") is True and rollout.get("stableRS") == before_stable,
+           f"the Rollout aborted and kept the stable {before_stable}: abort={rollout.get('abort')}, stable {rollout.get('stableRS')}")
+replica_sets = {rs["metadata"]["labels"]["rollouts-pod-template-hash"]: rs for rs in json.load(open(f"{dir}/replicasets.json"))["items"]}
+serving = {h: rs["spec"]["replicas"] for h, rs in replica_sets.items() if rs["spec"]["replicas"]}
+want_serving = {candidate if want == "promoted" else before_stable: 2}
+expect(serving == want_serving, f"only {want_serving} has Pods: {serving}")
+sys.exit(1 if failures else 0)
+PY
+	record "$id" "$canary_status" "$dir"
+}
+
+canary_journeys() {
+	node_kubectl apply --namespace demo --filename - <"$analysis_template" >/dev/null
+	node_kubectl apply --filename - <"$argo_rollouts_manifest" >/dev/null
+	wait_for_canary promoted "" >/dev/null || true
+	canary_journey kind-argo-rollouts-promoted promoted pass \
+		'[{"op":"replace","path":"/spec/template/spec/containers/0/env/1/value","value":"'"$suffix"'"}]'
+	canary_journey kind-argo-rollouts-aborted aborted regression \
+		'[{"op":"replace","path":"/spec/template/spec/containers/0/env/0/value","value":"10"},{"op":"replace","path":"/spec/template/spec/containers/0/env/1/value","value":"'"$suffix-regression"'"}]'
+	canary_journey kind-argo-rollouts-no-verdict aborted query_failed \
+		'[{"op":"replace","path":"/spec/template/spec/containers/0/env/0/value","value":"0"},{"op":"replace","path":"/spec/template/spec/containers/0/env/1/value","value":"'"$suffix-no-verdict"'"},{"op":"replace","path":"/spec/strategy/canary/steps/1/analysis/args/4/value","value":"http://127.0.0.1:9"}]'
 }
 
 restore_rollout() {
@@ -587,7 +799,16 @@ journeys() {
 	retire_others "$candidate"
 	describe_state "resumed: $candidate finished its rollout"
 
+	roll 0 4 >/dev/null
+	example_journey kind-example-continued continued "$imbh_url" 5 set env deployment/checkout ROLLOUT=5
+	example_journey kind-example-undone undone "$imbh_url" 6 set env deployment/checkout FAIL_PERCENT=10 ROLLOUT=6
+	example_journey kind-example-held held http://127.0.0.1:9 7 set env deployment/checkout ROLLOUT=7
+	restore_rollout
+	node_kubectl --namespace demo rollout status deployment/checkout --timeout=180s >>"$rollouts"
+	describe_state "resumed after kind-example-held"
+
 	collector_journey
+	canary_journeys
 
 	echo "journeys: $count, failed: $failed, kubernetes: $(server_version), node image: $node_image" | tee -a "$summary"
 	echo "evidence in $root"

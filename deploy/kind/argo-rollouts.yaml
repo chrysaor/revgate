@@ -1,0 +1,88 @@
+apiVersion: argoproj.io/v1alpha1
+kind: Rollout
+metadata:
+  name: checkout-canary
+  namespace: demo
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: checkout-canary
+  strategy:
+    canary:
+      maxSurge: 1
+      maxUnavailable: 0
+      steps:
+        - setWeight: 50
+        - analysis:
+            templates:
+              - templateName: revgate
+            args:
+              - name: namespace
+                value: demo
+              - name: deployment
+                value: checkout-canary
+              - name: route
+                value: GET /checkout
+              - name: app-url
+                value: http://checkout-canary.demo.svc:8080/checkout?i=5
+              - name: imbh-url
+                value: http://imbhd.demo.svc:4318
+              - name: baseline
+                valueFrom:
+                  podTemplateHashValue: Stable
+              - name: candidate
+                valueFrom:
+                  podTemplateHashValue: Latest
+  template:
+    metadata:
+      labels:
+        app: checkout-canary
+    spec:
+      terminationGracePeriodSeconds: 15
+      containers:
+        - name: checkout
+          image: revgate-checkout:0.1.0
+          imagePullPolicy: Never
+          env:
+            - name: FAIL_PERCENT
+              value: "0"
+            - name: ROLLOUT
+              value: "1"
+            - name: POD_TEMPLATE_HASH
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.labels['rollouts-pod-template-hash']
+            - name: K8S_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: K8S_DEPLOYMENT_NAME
+              value: checkout-canary
+            - name: OTEL_EXPORTER_OTLP_TRACES_ENDPOINT
+              value: http://imbhd.demo.svc:4318/v1/traces
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 1
+          lifecycle:
+            preStop:
+              sleep:
+                seconds: 5
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: checkout-canary
+  namespace: demo
+spec:
+  selector:
+    app: checkout-canary
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http

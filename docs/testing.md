@@ -13,7 +13,7 @@ This document explains how `revgate` is tested: what each layer proves, what it 
 | Contract tests | `tests/compare.rs`, `tests/revisions.rs`, `tests/doctor.rs`, `tests/trace.rs`, `tests/send.rs`, `tests/clickhouse.rs`, `tests/cluster.rs`, `tests/common/mod.rs` | `cargo test --tests`, and `cargo test --tests --features kubernetes` for `tests/cluster.rs` | Rust |
 | Mutation tests | `.cargo/mutants.toml` | `scripts/mutants.sh` | cargo-mutants 27.1.0 |
 | Real `imbhd` and ClickHouse | `scripts/verify` | `scripts/verify all` | Docker, Python 3, `openssl` |
-| Reproduction on kind | `scripts/verify-kind` | `scripts/verify-kind all` | Docker, Python 3, kind v0.33.0 |
+| Reproduction on kind | `scripts/verify-kind` | `scripts/verify-kind all` | Docker, Python 3, kind v0.33.0, kubectl, jq, and network access to the Argo Rollouts release |
 
 `scripts/check.sh` runs the static checks and the unit, property, and contract tests in the default build and in the build with the `kubernetes` feature, and checks the build without TLS. CI runs every layer.
 
@@ -101,7 +101,7 @@ The same script starts `clickhouse/clickhouse-server:26.10.12.13-alpine` and `ot
 
 ### Reproduction on kind
 
-`scripts/verify-kind all` deploys the sample app and `imbhd` on a kind cluster and runs the CLI during real rollouts. It proves that the spans of a real Deployment carry the revision and that the tallies match what a client sent. It also deploys the Collector and the Spring Boot app of `deploy/kind/collector.yaml`, and the journey `kind-collector` proves that the `k8s_attributes` and `transform` processors give an app with no OpenTelemetry code every attribute that `compare` and `doctor` read. [The design](design.md#reproduction-test) describes the journeys.
+`scripts/verify-kind all` deploys the sample app and `imbhd` on a kind cluster and runs the CLI during real rollouts. It proves that the spans of a real Deployment carry the revision and that the tallies match what a client sent. It also deploys the Collector and the Spring Boot app of `deploy/kind/collector.yaml`, and the journey `kind-collector` proves that the `k8s_attributes` and `transform` processors give an app with no OpenTelemetry code every attribute that `compare` and `doctor` read. The `kind-example-` journeys run `examples/rollout/deployment.sh` as it is written, with the `kubectl` and `jq` of the host, and the `kind-argo-rollouts-` journeys run the analysis Job of `examples/rollout/argo-rollouts` on Argo Rollouts v1.10.2. [The design](design.md#reproduction-test) describes the journeys, and [Gate a rollout](rollouts.md) what the example journeys check.
 
 ## What CI runs
 
@@ -131,7 +131,7 @@ While the repository is private, the macOS check runs only on a push to `main`, 
 | The text of a report | A unit test or a property in `src/report/text.rs`, and a test in `mod text` of the file of the command in `tests/`. |
 | A rule of the tally of `send` | A unit test or a property in `src/send.rs`. |
 | An attribute flag | A contract test in `tests/compare.rs` and in the test file of each command, a property of the SQL in `src/imbh.rs` and `src/clickhouse.rs`, and a journey of the `renamed` Deployment in `scripts/verify`. |
-| Rollouts, the sample app, the Collector, or `deploy/kind/` | A journey in `scripts/verify-kind`. |
+| Rollouts, the sample app, the Collector, `deploy/kind/`, or `examples/rollout/` | A journey in `scripts/verify-kind`. |
 
 ## Start with a failing test
 
