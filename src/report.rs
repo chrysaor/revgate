@@ -1,20 +1,23 @@
-//! Turns a verdict or a query failure into the stdout JSON object and the exit code.
+//! Turns a verdict, a list of revisions, or a query failure into the stdout JSON object and
+//! the exit code.
 
 use std::num::NonZeroU64;
 
 use serde::Serialize;
 
-use crate::domain::{MaxDeltaPp, RevisionTally};
+use crate::domain::{MaxDeltaPp, RevisionSummary, RevisionTally};
 use crate::verdict::{Evidence, InconclusiveReason, Verdict};
 
 pub const SCHEMA_VERSION: u32 = 1;
 /// The exit code when revgate cannot encode or write its report.
 pub const EXIT_INTERNAL: u8 = 5;
 pub const COMPARE_SCHEMA: &str = include_str!("../schema/compare.v1.json");
+pub const REVISIONS_SCHEMA: &str = include_str!("../schema/revisions.v1.json");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Status {
+    Ok,
     Pass,
     Regression,
     Inconclusive,
@@ -22,15 +25,19 @@ pub enum Status {
 }
 
 impl Status {
-    pub const ALL: [Status; 4] = [
+    /// The statuses that `compare` reports.
+    pub const COMPARE: [Status; 4] = [
         Status::Pass,
         Status::Regression,
         Status::Inconclusive,
         Status::QueryFailed,
     ];
+    /// The statuses that `revisions` reports.
+    pub const REVISIONS: [Status; 2] = [Status::Ok, Status::QueryFailed];
 
     pub fn exit_code(self) -> u8 {
         match self {
+            Status::Ok => 0,
             Status::Pass => 0,
             Status::Regression => 1,
             Status::Inconclusive => 3,
@@ -74,6 +81,22 @@ pub struct CompareOutput {
 }
 
 #[derive(Debug, Serialize)]
+struct RevisionOutput {
+    revision: String,
+    observed: u64,
+    http_5xx: u64,
+    first_seen: String,
+    last_seen: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RevisionsOutput {
+    schema_version: u32,
+    status: Status,
+    revisions: Vec<RevisionOutput>,
+}
+
+#[derive(Debug, Serialize)]
 pub struct FailureOutput {
     schema_version: u32,
     status: Status,
@@ -84,6 +107,7 @@ pub struct FailureOutput {
 #[serde(untagged)]
 pub enum Output {
     Compare(CompareOutput),
+    Revisions(RevisionsOutput),
     Failure(FailureOutput),
 }
 
@@ -142,6 +166,27 @@ pub fn verdict(
     }
 }
 
+pub fn revisions(summaries: &[RevisionSummary]) -> Report {
+    let status = Status::Ok;
+    Report {
+        status,
+        output: Output::Revisions(RevisionsOutput {
+            schema_version: SCHEMA_VERSION,
+            status,
+            revisions: summaries
+                .iter()
+                .map(|s| RevisionOutput {
+                    revision: s.tally.revision.to_string(),
+                    observed: s.tally.observed,
+                    http_5xx: s.tally.http_5xx,
+                    first_seen: s.first_seen.to_string(),
+                    last_seen: s.last_seen.to_string(),
+                })
+                .collect(),
+        }),
+    }
+}
+
 pub fn query_failed(error: &str) -> Report {
     let status = Status::QueryFailed;
     Report {
@@ -167,10 +212,11 @@ mod properties {
     use serde_json::Value;
 
     use super::*;
-    use crate::domain::{HttpStatus, ServerSpan, allowances};
+    use crate::domain::{HttpStatus, ServerSpan, StartTime, allowances};
     use crate::verdict::evidence;
 
-    const STATUS_TABLE: [(&str, u8); 4] = [
+    const STATUS_TABLE: [(&str, u8); 5] = [
+        ("ok", 0),
         ("pass", 0),
         ("regression", 1),
         ("inconclusive", 3),
@@ -186,6 +232,23 @@ mod properties {
 
     fn validator() -> jsonschema::Validator {
         jsonschema::validator_for(&serde_json::from_str(COMPARE_SCHEMA).unwrap()).unwrap()
+    }
+
+    fn revisions_validator() -> jsonschema::Validator {
+        jsonschema::validator_for(&serde_json::from_str(REVISIONS_SCHEMA).unwrap()).unwrap()
+    }
+
+    fn summaries() -> impl Strategy<Value = Vec<RevisionSummary>> {
+        let summary = (tally(), any::<i64>(), any::<i64>()).prop_map(|(mut tally, a, b)| {
+            tally.observed = tally.observed.max(1);
+            tally.http_5xx %= tally.observed.saturating_add(1);
+            RevisionSummary {
+                tally,
+                first_seen: StartTime::from_unix_nanos(a.min(b)),
+                last_seen: StartTime::from_unix_nanos(a.max(b)),
+            }
+        });
+        proptest::collection::vec(summary, 0..6)
     }
 
     fn table_exit_code(status: &str) -> Option<u8> {
@@ -299,16 +362,44 @@ mod properties {
         }
 
         #[test]
+        fn every_revisions_report_matches_its_schema_and_keeps_each_summary_in_order(
+            summaries in summaries(),
+        ) {
+            let report = revisions(&summaries);
+            let output = serde_json::to_value(&report.output).unwrap();
+            let errors: Vec<String> = revisions_validator().iter_errors(&output).map(|e| e.to_string()).collect();
+            prop_assert!(errors.is_empty(), "{output}: {errors:?}");
+            prop_assert_eq!(report.status, Status::Ok);
+            prop_assert_eq!(Some(report.status.exit_code()), table_exit_code("ok"));
+            let expected: Vec<Value> = summaries
+                .iter()
+                .map(|s| serde_json::json!({
+                    "revision": s.tally.revision.as_str(),
+                    "observed": s.tally.observed,
+                    "http_5xx": s.tally.http_5xx,
+                    "first_seen": s.first_seen.to_string(),
+                    "last_seen": s.last_seen.to_string(),
+                }))
+                .collect();
+            prop_assert_eq!(
+                output,
+                serde_json::json!({ "schema_version": 1, "status": "ok", "revisions": expected })
+            );
+        }
+
+        #[test]
         fn every_query_failure_report_matches_the_schema_and_keeps_the_error(error in any::<String>()) {
             let report = query_failed(&error);
             check(&report, "query_failed")?;
+            let output = serde_json::to_value(&report.output).unwrap();
+            prop_assert!(revisions_validator().is_valid(&output), "{}", output);
             prop_assert_eq!(&serde_json::to_value(&report.output).unwrap()["error"], &Value::from(error));
         }
     }
 
     #[test]
     fn every_status_has_one_row_in_the_exit_code_table() {
-        for status in Status::ALL {
+        for status in Status::COMPARE.into_iter().chain(Status::REVISIONS) {
             let name = serde_json::to_value(status).unwrap();
             assert_eq!(
                 table_exit_code(name.as_str().unwrap()),

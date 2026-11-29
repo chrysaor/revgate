@@ -5,99 +5,21 @@
     clippy::indexing_slicing
 )]
 
+mod common;
+
 use std::collections::BTreeSet;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
-use std::process::{Command, Output};
-use std::sync::{Arc, Mutex};
+use std::net::TcpListener;
+use std::process::Output;
 use std::thread;
 use std::time::{Duration, Instant};
+
+use common::{FakeImbh, run_with_env};
 
 use revgate::report::{COMPARE_SCHEMA, Status};
 use serde_json::{Value, json};
 
 const BASELINE: &str = "64b8d95f77";
 const CANDIDATE: &str = "75bc9649b6";
-
-struct Recorded {
-    request_line: String,
-    body: String,
-    arrived: Instant,
-}
-
-struct FakeImbh {
-    url: String,
-    requests: Arc<Mutex<Vec<Recorded>>>,
-}
-
-impl FakeImbh {
-    fn start(respond: impl Fn(usize) -> (u16, String) + Send + 'static) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        let requests = Arc::new(Mutex::new(Vec::new()));
-        let recorded = Arc::clone(&requests);
-        thread::spawn(move || {
-            for stream in listener.incoming() {
-                let mut stream = stream.unwrap();
-                let request = read_request(&mut stream);
-                let index = {
-                    let mut all = recorded.lock().unwrap();
-                    all.push(request);
-                    all.len() - 1
-                };
-                let (status, body) = respond(index);
-                let head = format!(
-                    "HTTP/1.1 {status} Fake\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    body.len()
-                );
-                let _ = stream.write_all(head.as_bytes());
-                let _ = stream.write_all(body.as_bytes());
-            }
-        });
-        Self { url, requests }
-    }
-
-    fn serving(rows: Vec<Value>) -> Self {
-        let body = Value::Array(rows).to_string();
-        Self::start(move |_| (200, body.clone()))
-    }
-
-    fn request_count(&self) -> usize {
-        self.requests.lock().unwrap().len()
-    }
-
-    fn first_request_at(&self) -> Instant {
-        self.requests.lock().unwrap()[0].arrived
-    }
-}
-
-fn read_request(stream: &mut TcpStream) -> Recorded {
-    let mut reader = BufReader::new(stream);
-    let mut request_line = String::new();
-    reader.read_line(&mut request_line).unwrap();
-    let arrived = Instant::now();
-    let mut content_length = 0;
-    loop {
-        let mut line = String::new();
-        reader.read_line(&mut line).unwrap();
-        let line = line.trim_end();
-        if line.is_empty() {
-            break;
-        }
-        if let Some((name, value)) = line.split_once(':') {
-            if name.eq_ignore_ascii_case("content-length") {
-                content_length = value.trim().parse().unwrap();
-            }
-        }
-    }
-    let mut body = vec![0; content_length];
-    reader.read_exact(&mut body).unwrap();
-    Recorded {
-        request_line: request_line.trim_end().to_owned(),
-        body: String::from_utf8(body).unwrap(),
-        arrived,
-    }
-}
 
 fn trace_id(revision: &str, index: usize) -> String {
     let prefix = if revision == BASELINE { 0xb } else { 0xc };
@@ -164,34 +86,12 @@ fn run(args: &[String]) -> Output {
     run_with_env(args, None)
 }
 
-fn run_with_env(args: &[String], imbh_url_env: Option<&str>) -> Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_revgate"));
-    command.args(args).env_remove("REVGATE_IMBH_URL");
-    if let Some(url) = imbh_url_env {
-        command.env("REVGATE_IMBH_URL", url);
-    }
-    command.output().unwrap()
-}
-
 fn json_stdout(output: &Output) -> Value {
-    let stdout = String::from_utf8(output.stdout.clone()).unwrap();
-    assert_eq!(stdout.trim_end().lines().count(), 1, "stdout: {stdout}");
-    let value: Value = serde_json::from_str(&stdout).unwrap();
-    assert_conforms_to_schema(&value);
-    value
+    common::json_stdout(output, &schema())
 }
 
 fn schema() -> Value {
     serde_json::from_str(COMPARE_SCHEMA).unwrap()
-}
-
-fn assert_conforms_to_schema(output: &Value) {
-    let validator = jsonschema::validator_for(&schema()).unwrap();
-    let errors: Vec<String> = validator
-        .iter_errors(output)
-        .map(|e| format!("{} at {}", e, e.instance_path()))
-        .collect();
-    assert!(errors.is_empty(), "{output} breaks the schema: {errors:?}");
 }
 
 fn tally(revision: &str, observed: u64, http_5xx: u64) -> Value {
@@ -553,15 +453,8 @@ fn imbh_receives_a_post_to_api_query_naming_the_route_and_run() {
     let output = run(&args);
 
     assert_eq!(output.status.code(), Some(0));
-    let requests = imbh.requests.lock().unwrap();
-    let request = requests.first().unwrap();
-    assert!(
-        request.request_line.starts_with("POST /api/query "),
-        "{}",
-        request.request_line
-    );
-    let body: Value = serde_json::from_str(&request.body).unwrap();
-    let sql = body["query"].as_str().unwrap();
+    let sql = imbh.first_sql();
+    let sql = sql.as_str();
     assert!(sql.contains("'GET /it''s'"), "{sql}");
     assert!(sql.contains("'smoke-42'"), "{sql}");
     assert!(sql.contains(&format!("'{BASELINE}'")), "{sql}");
@@ -598,7 +491,7 @@ fn schema_compare_prints_the_schema_with_every_status() {
         .iter()
         .map(|v| v.as_str().unwrap().to_owned())
         .collect();
-    let in_rust: BTreeSet<String> = Status::ALL
+    let in_rust: BTreeSet<String> = Status::COMPARE
         .iter()
         .map(|s| {
             serde_json::to_value(s)
