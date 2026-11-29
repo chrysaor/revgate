@@ -128,3 +128,17 @@ jobs:
       - run: scripts/verify-kind all
         env:
           REVGATE_KIND_K8S: ${{ matrix.kubernetes }}
+
+  ci:
+    if: ${{ always() }}
+    needs: [changes, check, msrv, package, deny, workflows, mutants, imbh, kind]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fail when a job failed or was cancelled
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "results: $RESULTS"
+          case " $RESULTS " in
+            *" failure "* | *" cancelled "*) exit 1 ;;
+          esac
