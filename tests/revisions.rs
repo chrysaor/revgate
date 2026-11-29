@@ -74,7 +74,7 @@ fn with(mut args: Vec<String>, flag: &str, value: &str) -> Vec<String> {
 }
 
 fn run(args: &[String]) -> Output {
-    run_with_env(args, None)
+    run_with_env(args, &[])
 }
 
 fn schema() -> Value {
@@ -187,7 +187,7 @@ fn no_spans_give_an_empty_list_with_exit_0_after_one_query() {
 fn the_imbh_url_can_come_from_the_environment() {
     let imbh = FakeImbh::serving(rows(OLDER, 3, OLDER_START, |_| false));
 
-    let output = run_with_env(&base_args(None), Some(&imbh.url));
+    let output = run_with_env(&base_args(None), &[("REVGATE_IMBH_URL", &imbh.url)]);
 
     assert_eq!(output.status.code(), Some(0));
     assert_eq!(json_stdout(&output)["revisions"][0]["observed"], 3);

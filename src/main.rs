@@ -8,7 +8,7 @@ use revgate::report::{self, COMPARE_SCHEMA, EXIT_INTERNAL, REVISIONS_SCHEMA, Rep
 use revgate::verdict::{evidence, judge};
 
 fn compare(args: &CompareArgs) -> Report {
-    let client = Client::new(&args.imbh_url);
+    let client = Client::new(&args.imbh_url, args.imbh_ca_file.as_ref());
     let query = args.span_query();
     match imbh::poll(
         &client,
@@ -41,7 +41,7 @@ fn compare(args: &CompareArgs) -> Report {
 }
 
 fn revisions(args: &RevisionsArgs) -> Report {
-    let client = Client::new(&args.imbh_url);
+    let client = Client::new(&args.imbh_url, args.imbh_ca_file.as_ref());
     match imbh::query_once(&client, &args.revision_query(), args.timeout) {
         Ok(spans) => {
             let summaries = RevisionSummary::from_spans(&spans);

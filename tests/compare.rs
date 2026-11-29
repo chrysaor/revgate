@@ -9,6 +9,7 @@ mod common;
 
 use std::collections::BTreeSet;
 use std::net::TcpListener;
+use std::path::Path;
 use std::process::Output;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -76,6 +77,14 @@ fn base_args(url: Option<&str>) -> Vec<String> {
     args
 }
 
+fn with_ca_file(mut args: Vec<String>, path: &Path) -> Vec<String> {
+    args.extend([
+        "--imbh-ca-file".to_owned(),
+        path.to_str().unwrap().to_owned(),
+    ]);
+    args
+}
+
 fn with(mut args: Vec<String>, flag: &str, value: &str) -> Vec<String> {
     let at = args.iter().position(|a| a == flag).unwrap();
     args[at + 1] = value.to_owned();
@@ -83,7 +92,7 @@ fn with(mut args: Vec<String>, flag: &str, value: &str) -> Vec<String> {
 }
 
 fn run(args: &[String]) -> Output {
-    run_with_env(args, None)
+    run_with_env(args, &[])
 }
 
 fn json_stdout(output: &Output) -> Value {
@@ -104,7 +113,7 @@ fn no_failures_on_either_side_passes_with_exit_0() {
     spans.extend(rows(CANDIDATE, 100, |_| false));
     let imbh = FakeImbh::serving(spans);
 
-    let output = run_with_env(&base_args(None), Some(&imbh.url));
+    let output = run_with_env(&base_args(None), &[("REVGATE_IMBH_URL", &imbh.url)]);
 
     assert_eq!(output.status.code(), Some(0));
     let report = json_stdout(&output);
@@ -434,7 +443,8 @@ fn argument_errors_exit_2_with_empty_stdout() {
             ".5",
         ),
         base_args(Some("http://")),
-        base_args(Some("https://127.0.0.1:9")),
+        base_args(Some("https://")),
+        base_args(Some("ftp://127.0.0.1:9")),
     ];
     for args in cases {
         let output = run(&args);
@@ -638,4 +648,343 @@ fn polling_does_not_sleep_past_the_timeout() {
         elapsed < Duration::from_secs(4),
         "--timeout 4s with --poll-interval 3s took {elapsed:?}"
     );
+}
+
+#[cfg(not(feature = "tls"))]
+#[test]
+fn without_tls_an_https_url_or_a_ca_file_is_an_argument_error_with_exit_2() {
+    for args in [
+        base_args(Some("https://127.0.0.1:9")),
+        with_ca_file(base_args(Some("http://127.0.0.1:9")), Path::new("ca.pem")),
+    ] {
+        let output = run(&args);
+        assert_eq!(output.status.code(), Some(2), "args: {args:?}");
+        assert!(output.stdout.is_empty(), "args: {args:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("no TLS support"), "{stderr}");
+    }
+}
+
+#[cfg(feature = "tls")]
+mod over_tls {
+    use std::fs;
+    use std::io;
+    use std::net::{IpAddr, TcpStream};
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    use ring::rand::SystemRandom;
+    use ring::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair};
+    use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
+    use rustls::{ServerConfig, ServerConnection, StreamOwned};
+
+    use super::*;
+
+    const CA_FILE_LIMIT: usize = 1024 * 1024;
+    const ECDSA_WITH_SHA256: &[u8] = &[
+        0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02,
+    ];
+    const P256_PUBLIC_KEY: &[u8] = &[
+        0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a, 0x86,
+        0x48, 0xce, 0x3d, 0x03, 0x01, 0x07,
+    ];
+    const COMMON_NAME: &[u8] = &[0x06, 0x03, 0x55, 0x04, 0x03];
+    const BASIC_CONSTRAINTS: &[u8] = &[0x06, 0x03, 0x55, 0x1d, 0x13];
+    const SUBJECT_ALT_NAME: &[u8] = &[0x06, 0x03, 0x55, 0x1d, 0x11];
+    const TRUE: &[u8] = &[0x01, 0x01, 0xff];
+
+    fn der(tag: u8, content: &[u8]) -> Vec<u8> {
+        let length = content.len();
+        let mut out = vec![tag];
+        match length {
+            0..0x80 => out.push(length as u8),
+            0x80..0x100 => out.extend([0x81, length as u8]),
+            _ => out.extend([0x82, (length >> 8) as u8, length as u8]),
+        }
+        out.extend_from_slice(content);
+        out
+    }
+
+    fn sequence(parts: &[&[u8]]) -> Vec<u8> {
+        der(0x30, &parts.concat())
+    }
+
+    fn bits(bytes: &[u8]) -> Vec<u8> {
+        der(0x03, &[&[0], bytes].concat())
+    }
+
+    fn name(common_name: &str) -> Vec<u8> {
+        let attribute = sequence(&[COMMON_NAME, &der(0x0c, common_name.as_bytes())]);
+        sequence(&[&der(0x31, &attribute)])
+    }
+
+    fn pem(label: &str, der: &[u8]) -> String {
+        const ALPHABET: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut text = String::new();
+        for chunk in der.chunks(3) {
+            let n = chunk
+                .iter()
+                .enumerate()
+                .fold(0u32, |n, (i, &b)| n | u32::from(b) << (16 - 8 * i));
+            for i in 0..4 {
+                text.push(if i <= chunk.len() {
+                    char::from(ALPHABET[(n >> (18 - 6 * i) & 63) as usize])
+                } else {
+                    '='
+                });
+            }
+        }
+        let lines: Vec<&str> = text
+            .as_bytes()
+            .chunks(64)
+            .map(|line| std::str::from_utf8(line).unwrap())
+            .collect();
+        format!(
+            "-----BEGIN {label}-----\n{}\n-----END {label}-----\n",
+            lines.join("\n")
+        )
+    }
+
+    struct Key {
+        pkcs8: Vec<u8>,
+        pair: EcdsaKeyPair,
+    }
+
+    fn key() -> Key {
+        let random = SystemRandom::new();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &random)
+            .unwrap()
+            .as_ref()
+            .to_vec();
+        let pair =
+            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &pkcs8, &random).unwrap();
+        Key { pkcs8, pair }
+    }
+
+    fn certificate(
+        subject: &str,
+        subject_key: &Key,
+        issuer: &str,
+        issuer_key: &Key,
+        extension: &[u8],
+    ) -> Vec<u8> {
+        let to_be_signed = sequence(&[
+            &der(0xa0, &der(0x02, &[2])),
+            &der(0x02, &[1]),
+            ECDSA_WITH_SHA256,
+            &name(issuer),
+            &sequence(&[&der(0x17, b"250101000000Z"), &der(0x18, b"20991231235959Z")]),
+            &name(subject),
+            &sequence(&[
+                P256_PUBLIC_KEY,
+                &bits(subject_key.pair.public_key().as_ref()),
+            ]),
+            &der(0xa3, &sequence(&[extension])),
+        ]);
+        let signature = issuer_key
+            .pair
+            .sign(&SystemRandom::new(), &to_be_signed)
+            .unwrap();
+        sequence(&[&to_be_signed, ECDSA_WITH_SHA256, &bits(signature.as_ref())])
+    }
+
+    struct Authority {
+        name: String,
+        key: Key,
+        certificate: Vec<u8>,
+    }
+
+    impl Authority {
+        fn new(name: &str) -> Self {
+            let key = key();
+            let is_ca = sequence(&[BASIC_CONSTRAINTS, TRUE, &der(0x04, &sequence(&[TRUE]))]);
+            let certificate = certificate(name, &key, name, &key, &is_ca);
+            Self {
+                name: name.to_owned(),
+                key,
+                certificate,
+            }
+        }
+
+        fn server_for(&self, host: &str) -> Arc<ServerConfig> {
+            let key = key();
+            let alt_name = match host.parse::<IpAddr>() {
+                Ok(IpAddr::V4(ip)) => der(0x87, &ip.octets()),
+                _ => der(0x82, host.as_bytes()),
+            };
+            let alt_names = sequence(&[SUBJECT_ALT_NAME, &der(0x04, &sequence(&[&alt_name]))]);
+            let certificate = certificate(host, &key, &self.name, &self.key, &alt_names);
+            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let config = ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![CertificateDer::from(certificate)],
+                    PrivatePkcs8KeyDer::from(key.pkcs8).into(),
+                )
+                .unwrap();
+            Arc::new(config)
+        }
+
+        fn pem(&self) -> String {
+            pem("CERTIFICATE", &self.certificate)
+        }
+    }
+
+    fn file(name: &str, contents: &[u8]) -> PathBuf {
+        let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+        fs::write(&path, contents).unwrap();
+        path
+    }
+
+    fn padded(pem: &str, size: usize) -> Vec<u8> {
+        let mut bytes = pem.as_bytes().to_vec();
+        bytes.resize(size, b'\n');
+        bytes
+    }
+
+    fn imbh_behind_tls(server: Arc<ServerConfig>) -> FakeImbh {
+        let mut spans = rows(BASELINE, 100, |_| false);
+        spans.extend(rows(CANDIDATE, 100, |_| false));
+        let body = Value::Array(spans).to_string();
+        FakeImbh::listen(
+            "https",
+            move |tcp| {
+                let connection =
+                    ServerConnection::new(Arc::clone(&server)).map_err(io::Error::other)?;
+                Ok(StreamOwned::new(connection, tcp))
+            },
+            move |_| (200, body.clone()),
+        )
+    }
+
+    fn query_error(output: &Output) -> String {
+        assert_eq!(
+            output.status.code(),
+            Some(4),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let report = json_stdout(output);
+        assert_eq!(report["status"], "query_failed");
+        report["error"].as_str().unwrap().to_owned()
+    }
+
+    #[test]
+    fn a_ca_file_lets_compare_judge_imbh_behind_tls() {
+        let authority = Authority::new("revgate test CA");
+        let imbh = imbh_behind_tls(authority.server_for("127.0.0.1"));
+        let ca_file = file("ca-judge.pem", authority.pem().as_bytes());
+        let at_the_limit = file("ca-at-limit.pem", &padded(&authority.pem(), CA_FILE_LIMIT));
+
+        let outputs = [
+            run(&with_ca_file(base_args(Some(&imbh.url)), &ca_file)),
+            run_with_env(
+                &base_args(Some(&imbh.url)),
+                &[("REVGATE_IMBH_CA_FILE", ca_file.to_str().unwrap())],
+            ),
+            run(&with_ca_file(base_args(Some(&imbh.url)), &at_the_limit)),
+        ];
+
+        for output in outputs {
+            assert_eq!(
+                output.status.code(),
+                Some(0),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let report = json_stdout(&output);
+            assert_eq!(report["status"], "pass");
+            assert_eq!(report["baseline"], tally(BASELINE, 100, 0));
+            assert_eq!(report["candidate"], tally(CANDIDATE, 100, 0));
+        }
+        assert_eq!(imbh.request_count(), 3);
+    }
+
+    #[test]
+    fn a_certificate_from_an_untrusted_ca_is_a_query_failure_with_exit_4() {
+        let imbh = imbh_behind_tls(Authority::new("revgate test CA").server_for("127.0.0.1"));
+        let other_ca = file(
+            "ca-other.pem",
+            Authority::new("revgate test CA").pem().as_bytes(),
+        );
+
+        for args in [
+            base_args(Some(&imbh.url)),
+            with_ca_file(base_args(Some(&imbh.url)), &other_ca),
+        ] {
+            let error = query_error(&run(&args));
+            assert!(error.contains("invalid peer certificate"), "{error}");
+        }
+        assert_eq!(imbh.request_count(), 0);
+    }
+
+    #[test]
+    fn a_certificate_for_another_host_is_a_query_failure_with_exit_4() {
+        let authority = Authority::new("revgate test CA");
+        let imbh = imbh_behind_tls(authority.server_for("imbh.example.com"));
+        let ca_file = file("ca-host.pem", authority.pem().as_bytes());
+
+        let error = query_error(&run(&with_ca_file(base_args(Some(&imbh.url)), &ca_file)));
+
+        assert!(error.contains("not valid for name"), "{error}");
+        assert_eq!(imbh.request_count(), 0);
+    }
+
+    #[test]
+    fn a_stalled_tls_handshake_still_ends_within_the_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("https://{}", listener.local_addr().unwrap());
+        thread::spawn(move || {
+            let held: Vec<TcpStream> = listener.incoming().map(Result::unwrap).collect();
+            drop(held);
+        });
+        let args = with(base_args(Some(&url)), "--timeout", "1s");
+
+        let started = Instant::now();
+        let output = run(&args);
+        let elapsed = started.elapsed();
+
+        let error = query_error(&output);
+        assert!(error.contains("timeout"), "{error}");
+        assert!(elapsed < Duration::from_millis(1800), "took {elapsed:?}");
+    }
+
+    #[test]
+    fn a_ca_file_that_cannot_be_read_or_holds_no_certificate_is_an_argument_error_with_exit_2() {
+        let ca = Authority::new("revgate test CA").pem();
+        let cases = [
+            (
+                Path::new(env!("CARGO_TARGET_TMPDIR")).join("ca-missing.pem"),
+                "cannot read",
+            ),
+            (PathBuf::from(env!("CARGO_TARGET_TMPDIR")), "cannot read"),
+            (
+                file("ca-text.pem", b"not a certificate\n"),
+                "holds no PEM certificate",
+            ),
+            (
+                file("ca-key.pem", pem("PRIVATE KEY", &key().pkcs8).as_bytes()),
+                "holds no PEM certificate",
+            ),
+            (
+                file("ca-cut.pem", &ca.as_bytes()[..ca.len() / 2]),
+                "is not valid PEM",
+            ),
+            (
+                file("ca-large.pem", &padded(&ca, CA_FILE_LIMIT + 1)),
+                "is larger than 1 MiB",
+            ),
+        ];
+        for (path, cause) in cases {
+            let output = run(&with_ca_file(base_args(Some("https://127.0.0.1:9")), &path));
+            assert_eq!(output.status.code(), Some(2), "{path:?}");
+            assert!(output.stdout.is_empty(), "{path:?}");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(stderr.contains(path.to_str().unwrap()), "{stderr}");
+            assert!(stderr.contains(cause), "{stderr}");
+        }
+    }
 }

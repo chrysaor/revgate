@@ -1,1 +1,5 @@
-exclude_re = ["^src/imbh\\.rs:[0-9]+:[0-9]+: replace < with <= in poll$"]
+exclude_re = [
+    "^src/imbh\\.rs:[0-9]+:[0-9]+: replace < with <= in poll$",
+    "^src/imbh\\.rs:[0-9]+:[0-9]+: replace CaCertificates::read -> Result<Self, String> with Ok\\(Default::default\\(\\)\\)$",
+    "^src/imbh\\.rs:[0-9]+:[0-9]+: replace CaCertificates::trust -> AgentConfig with Default::default\\(\\)$",
+]

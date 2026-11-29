@@ -5,7 +5,7 @@
     clippy::indexing_slicing
 )]
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::process::{Command, Output};
 use std::sync::{Arc, Mutex};
@@ -27,14 +27,26 @@ pub struct FakeImbh {
 
 impl FakeImbh {
     pub fn start(respond: impl Fn(usize) -> (u16, String) + Send + 'static) -> Self {
+        Self::listen("http", Ok, respond)
+    }
+
+    pub fn listen<S: Read + Write>(
+        scheme: &str,
+        accept: impl Fn(TcpStream) -> io::Result<S> + Send + 'static,
+        respond: impl Fn(usize) -> (u16, String) + Send + 'static,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
+        let url = format!("{scheme}://{}", listener.local_addr().unwrap());
         let requests = Arc::new(Mutex::new(Vec::new()));
         let recorded = Arc::clone(&requests);
         thread::spawn(move || {
             for stream in listener.incoming() {
-                let mut stream = stream.unwrap();
-                let request = read_request(&mut stream);
+                let Ok(mut stream) = accept(stream.unwrap()) else {
+                    continue;
+                };
+                let Ok(request) = read_request(&mut stream) else {
+                    continue;
+                };
                 let index = {
                     let mut all = recorded.lock().unwrap();
                     all.push(request);
@@ -47,6 +59,7 @@ impl FakeImbh {
                 );
                 let _ = stream.write_all(head.as_bytes());
                 let _ = stream.write_all(body.as_bytes());
+                let _ = stream.flush();
             }
         });
         Self { url, requests }
@@ -78,15 +91,15 @@ impl FakeImbh {
     }
 }
 
-fn read_request(stream: &mut TcpStream) -> Recorded {
+fn read_request(stream: &mut impl Read) -> io::Result<Recorded> {
     let mut reader = BufReader::new(stream);
     let mut request_line = String::new();
-    reader.read_line(&mut request_line).unwrap();
+    reader.read_line(&mut request_line)?;
     let arrived = Instant::now();
     let mut content_length = 0;
     loop {
         let mut line = String::new();
-        reader.read_line(&mut line).unwrap();
+        reader.read_line(&mut line)?;
         let line = line.trim_end();
         if line.is_empty() {
             break;
@@ -98,20 +111,21 @@ fn read_request(stream: &mut TcpStream) -> Recorded {
         }
     }
     let mut body = vec![0; content_length];
-    reader.read_exact(&mut body).unwrap();
-    Recorded {
+    reader.read_exact(&mut body)?;
+    Ok(Recorded {
         request_line: request_line.trim_end().to_owned(),
         body: String::from_utf8(body).unwrap(),
         arrived,
-    }
+    })
 }
 
-pub fn run_with_env(args: &[String], imbh_url_env: Option<&str>) -> Output {
+pub fn run_with_env(args: &[String], vars: &[(&str, &str)]) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_revgate"));
-    command.args(args).env_remove("REVGATE_IMBH_URL");
-    if let Some(url) = imbh_url_env {
-        command.env("REVGATE_IMBH_URL", url);
-    }
+    command
+        .args(args)
+        .env_remove("REVGATE_IMBH_URL")
+        .env_remove("REVGATE_IMBH_CA_FILE")
+        .envs(vars.iter().copied());
     command.output().unwrap()
 }
 
