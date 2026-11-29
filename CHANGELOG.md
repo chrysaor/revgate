@@ -4,6 +4,10 @@ This file lists the notable changes in each release. The format follows [Keep a 
 
 ## Unreleased
 
+### Changed
+
+- The build needs Rust 1.95 or later. It needed 1.85. The prebuilt archives of a release need no Rust.
+
 ## 0.2.0 - 2026-11-29
 
 ### Added
