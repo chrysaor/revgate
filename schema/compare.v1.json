@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/chrysaor/revgate/blob/main/schema/compare.v1.json",
   "title": "revgate compare output",
-  "description": "The single JSON object that `revgate compare` writes to stdout. Exit codes: 0 pass, 1 regression, 3 inconclusive, 4 query_failed. Exit code 5 means that revgate could not write this object.",
+  "description": "The single JSON object that `revgate compare` writes to stdout. Exit codes: 0 pass, 1 regression, 3 inconclusive, 4 query_failed. Exit code 5 means that revgate could not write this object. A warning never changes the status or the exit code.",
   "type": "object",
   "required": ["schema_version", "status"],
   "properties": {
@@ -21,6 +21,9 @@
         "candidate",
         "delta_pp",
         "max_delta_pp",
+        "resolution_pp",
+        "interval_pp",
+        "warnings",
         "evidence"
       ],
       "additionalProperties": false,
@@ -35,6 +38,28 @@
           "type": "number"
         },
         "max_delta_pp": { "$ref": "#/$defs/max_delta_pp" },
+        "resolution_pp": {
+          "description": "The change of delta_pp that one more failed candidate span makes: 100 divided by the observed candidate spans.",
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "interval_pp": {
+          "description": "The 95% Agresti-Caffo confidence interval of the candidate 5xx rate minus the baseline 5xx rate, in percentage points, cut to -100 and 100. It shows how far chance alone moves the difference at these counts.",
+          "type": "object",
+          "required": ["low", "high"],
+          "additionalProperties": false,
+          "properties": {
+            "low": { "type": "number", "minimum": -100, "maximum": 100 },
+            "high": { "type": "number", "minimum": -100, "maximum": 100 }
+          }
+        },
+        "warnings": {
+          "description": "Reasons to doubt the verdict at these counts, in this order. allowance_below_resolution: max_delta_pp is smaller than resolution_pp, so one failed request decides the verdict. allowance_within_chance: interval_pp holds a difference at most max_delta_pp and one above it, so chance alone can decide the verdict. A warning never changes the status or the exit code.",
+          "type": "array",
+          "maxItems": 2,
+          "uniqueItems": true,
+          "items": { "enum": ["allowance_below_resolution", "allowance_within_chance"] }
+        },
         "evidence": { "$ref": "#/$defs/evidence" }
       }
     },

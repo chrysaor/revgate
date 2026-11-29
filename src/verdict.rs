@@ -1,3 +1,4 @@
+use std::cmp::Ordering;
 use std::num::NonZeroU64;
 
 use crate::domain::{HttpStatus, MaxDeltaPp, RevisionTally, ServerSpan, TraceId};
@@ -15,11 +16,41 @@ pub enum InconclusiveReason {
     InsufficientSpans,
 }
 
+/// A reason to doubt a verdict that the counts of the run give. A warning never changes the
+/// verdict.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Warning {
+    /// The allowance is smaller than the change that one failed candidate span makes.
+    AllowanceBelowResolution,
+    /// The 95% interval of the difference holds a difference that passes and one that is a
+    /// regression.
+    AllowanceWithinChance,
+}
+
+/// What the counts of a compared run can tell apart.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Resolution {
+    /// The change of `delta_pp` that one more failed candidate span makes: `100 / observed`.
+    pub per_failure_pp: f64,
+    /// The 95% Agresti-Caffo interval of the difference, in percentage points, cut to -100
+    /// and 100.
+    pub interval_pp: (f64, f64),
+    pub warnings: Vec<Warning>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Verdict {
-    Pass { delta_pp: f64 },
-    Regression { delta_pp: f64 },
-    Inconclusive { reason: InconclusiveReason },
+    Pass {
+        delta_pp: f64,
+        resolution: Resolution,
+    },
+    Regression {
+        delta_pp: f64,
+        resolution: Resolution,
+    },
+    Inconclusive {
+        reason: InconclusiveReason,
+    },
 }
 
 /// `a * b` as `(high, low)` with `a * b = high * 2^64 + low`. Tuples of this form compare
@@ -66,10 +97,188 @@ pub fn judge(
         widening_mul(increase, allowance_scale)
             <= widening_mul(common_denominator, max_delta_pp.mantissa())
     });
+    let resolution = resolution(baseline, candidate, max_delta_pp);
     if within_allowance {
-        Verdict::Pass { delta_pp }
+        Verdict::Pass {
+            delta_pp,
+            resolution,
+        }
     } else {
-        Verdict::Regression { delta_pp }
+        Verdict::Regression {
+            delta_pp,
+            resolution,
+        }
+    }
+}
+
+/// The 95% normal quantile 1.96 squared, as a fraction: `2401 / 625`.
+const Z_SQUARED: (u64, u64) = (2401, 625);
+
+/// What a run with these counts can tell apart at this allowance. With `b5` failures of `bn`
+/// baseline spans and `c5` of `cn` candidate spans, the Agresti-Caffo interval adds one
+/// failure and one success to each side: `xb = b5 + 1` of `nb = bn + 2`, and `xc = c5 + 1` of
+/// `nc = cn + 2`. Its center is `xc/nc - xb/nb`, and its half width is `1.96` times the root of
+/// `xc(nc - xc)/nc^3 + xb(nb - xb)/nb^3`.
+fn resolution(
+    baseline: &RevisionTally,
+    candidate: &RevisionTally,
+    max_delta_pp: MaxDeltaPp,
+) -> Resolution {
+    let scale = 10u128.pow(max_delta_pp.fraction_digits() + 2);
+    let allowance = u128::from(max_delta_pp.mantissa());
+    let mut warnings = Vec::new();
+    if allowance * u128::from(candidate.observed) < scale {
+        warnings.push(Warning::AllowanceBelowResolution);
+    }
+    let per_failure_pp = 100.0 / candidate.observed as f64;
+    let (baseline, candidate) = (Plus2::of(baseline), Plus2::of(candidate));
+    if allowance < scale && within_chance(baseline, candidate, allowance, scale) {
+        warnings.push(Warning::AllowanceWithinChance);
+    }
+    Resolution {
+        per_failure_pp,
+        interval_pp: interval_pp(baseline, candidate),
+        warnings,
+    }
+}
+
+/// A tally with one more failure and one more success, the counts of the Agresti-Caffo
+/// interval.
+#[derive(Debug, Clone, Copy)]
+struct Plus2 {
+    failures: u128,
+    successes: u128,
+}
+
+impl Plus2 {
+    fn of(tally: &RevisionTally) -> Self {
+        Self {
+            failures: u128::from(tally.http_5xx) + 1,
+            successes: u128::from(tally.observed.saturating_sub(tally.http_5xx)) + 1,
+        }
+    }
+
+    fn spans(self) -> u128 {
+        self.failures + self.successes
+    }
+
+    fn rate(self) -> f64 {
+        self.failures as f64 / self.spans() as f64
+    }
+}
+
+/// Whether the interval, cut to -1 and 1, holds a difference at most the allowance
+/// `allowance / scale` and a difference above it. With `above` the center minus the allowance
+/// over the common denominator, that is `above^2 <= 1.96^2 * spread`, where equality counts
+/// only at the lower end, because the allowance itself passes.
+fn within_chance(baseline: Plus2, candidate: Plus2, allowance: u128, scale: u128) -> bool {
+    let (xb, nb) = (Wide::of(baseline.failures), Wide::of(baseline.spans()));
+    let (xc, nc) = (Wide::of(candidate.failures), Wide::of(candidate.spans()));
+    let scale = Wide::of(scale);
+    let rise = xc.times(nb).times(scale);
+    let fall = xb
+        .times(nc)
+        .times(scale)
+        .plus(Wide::of(allowance).times(nc).times(nb));
+    let (side, above) = match rise.cmp(&fall) {
+        Ordering::Less => (Ordering::Less, fall.minus(rise)),
+        side => (side, rise.minus(fall)),
+    };
+    let cube = |n: Wide| n.times(n).times(n);
+    let spread = xc
+        .times(Wide::of(candidate.successes))
+        .times(cube(nb))
+        .plus(xb.times(Wide::of(baseline.successes)).times(cube(nc)));
+    let squared = Wide::of(u128::from(Z_SQUARED.1))
+        .times(above)
+        .times(above)
+        .times(nc)
+        .times(nb);
+    let reach = Wide::of(u128::from(Z_SQUARED.0))
+        .times(spread)
+        .times(scale)
+        .times(scale);
+    match squared.cmp(&reach) {
+        Ordering::Less => true,
+        Ordering::Equal => side == Ordering::Greater,
+        Ordering::Greater => false,
+    }
+}
+
+/// The interval in percentage points, for reading. The warning does not use it.
+fn interval_pp(baseline: Plus2, candidate: Plus2) -> (f64, f64) {
+    let variance = |side: Plus2| side.rate() * (1.0 - side.rate()) / side.spans() as f64;
+    let center = candidate.rate() - baseline.rate();
+    let half = 1.96 * (variance(candidate) + variance(baseline)).sqrt();
+    (
+        (center - half).max(-1.0) * 100.0,
+        (center + half).min(1.0) * 100.0,
+    )
+}
+
+const LIMBS: usize = 9;
+
+/// An unsigned integer of `64 * LIMBS` bits, least significant limb first. The sides of the
+/// comparison in `within_chance` need at most 530 bits for `u64` counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Wide([u64; LIMBS]);
+
+impl Wide {
+    fn of(value: u128) -> Self {
+        let mut limbs = [0; LIMBS];
+        for (limb, part) in limbs.iter_mut().zip([value as u64, (value >> 64) as u64]) {
+            *limb = part;
+        }
+        Self(limbs)
+    }
+
+    fn times(self, other: Self) -> Self {
+        let mut product = [0u64; LIMBS];
+        for (shift, &a) in self.0.iter().enumerate() {
+            let mut carry = 0u128;
+            for (slot, &b) in product.iter_mut().skip(shift).zip(other.0.iter()) {
+                let sum = u128::from(*slot) + u128::from(a) * u128::from(b) + carry;
+                *slot = sum as u64;
+                carry = sum >> 64;
+            }
+        }
+        Self(product)
+    }
+
+    fn plus(self, other: Self) -> Self {
+        let mut sum = [0u64; LIMBS];
+        let mut carry = 0u128;
+        for ((slot, &a), &b) in sum.iter_mut().zip(self.0.iter()).zip(other.0.iter()) {
+            let total = u128::from(a) + u128::from(b) + carry;
+            *slot = total as u64;
+            carry = total >> 64;
+        }
+        Self(sum)
+    }
+
+    /// `self - other` for `self >= other`.
+    fn minus(self, other: Self) -> Self {
+        let mut difference = [0u64; LIMBS];
+        let mut borrow = false;
+        for ((slot, &a), &b) in difference.iter_mut().zip(self.0.iter()).zip(other.0.iter()) {
+            let (step, under) = a.overflowing_sub(b);
+            let (value, under_again) = step.overflowing_sub(u64::from(borrow));
+            *slot = value;
+            borrow = under || under_again;
+        }
+        Self(difference)
+    }
+}
+
+impl Ord for Wide {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.0.iter().rev().cmp(other.0.iter().rev())
+    }
+}
+
+impl PartialOrd for Wide {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
     }
 }
 
@@ -117,10 +326,257 @@ mod tests {
         )
     }
 
+    fn outcome(verdict: &Verdict) -> (&'static str, f64) {
+        match verdict {
+            Verdict::Pass { delta_pp, .. } => ("pass", *delta_pp),
+            Verdict::Regression { delta_pp, .. } => ("regression", *delta_pp),
+            Verdict::Inconclusive { .. } => panic!("{verdict:?}"),
+        }
+    }
+
+    fn resolution_of((bn, b5): (u64, u64), (cn, c5): (u64, u64), allowance: &str) -> Resolution {
+        match judge(
+            &tally("base", bn, b5),
+            &tally("cand", cn, c5),
+            NonZeroU64::new(1).unwrap(),
+            allowance.parse().unwrap(),
+        ) {
+            Verdict::Pass { resolution, .. } | Verdict::Regression { resolution, .. } => resolution,
+            verdict @ Verdict::Inconclusive { .. } => panic!("{verdict:?}"),
+        }
+    }
+
+    fn warnings(baseline: (u64, u64), candidate: (u64, u64), allowance: &str) -> Vec<Warning> {
+        resolution_of(baseline, candidate, allowance).warnings
+    }
+
+    const BOTH: [Warning; 2] = [
+        Warning::AllowanceBelowResolution,
+        Warning::AllowanceWithinChance,
+    ];
+
+    #[test]
+    fn a_hundred_requests_cannot_resolve_half_a_point() {
+        let resolution = resolution_of((100, 0), (100, 0), "0.5");
+        assert_eq!(resolution.per_failure_pp, 1.0);
+        assert_eq!(resolution.warnings, BOTH);
+        let (low, high) = resolution.interval_pp;
+        assert!((high - 2.704154483456848).abs() < 1e-12, "{high}");
+        assert_eq!(low, -high);
+    }
+
+    #[test]
+    fn ten_thousand_requests_resolve_half_a_point() {
+        let resolution = resolution_of((10_000, 0), (10_000, 0), "0.5");
+        assert_eq!(resolution.per_failure_pp, 0.01);
+        assert_eq!(resolution.warnings, []);
+        let (low, high) = resolution.interval_pp;
+        assert!((high - 0.027711657804155028).abs() < 1e-12, "{high}");
+        assert_eq!(low, -high);
+    }
+
+    #[test]
+    fn the_warnings_do_not_change_the_verdict() {
+        let verdict = judge(
+            &tally("base", 100, 0),
+            &tally("cand", 100, 1),
+            NonZeroU64::new(100).unwrap(),
+            "0.5".parse().unwrap(),
+        );
+        assert_eq!(outcome(&verdict), ("regression", 1.0));
+        let Verdict::Regression { resolution, .. } = verdict else {
+            panic!("{verdict:?}");
+        };
+        assert_eq!(resolution.warnings, BOTH);
+    }
+
+    #[test]
+    fn an_allowance_equal_to_the_resolution_does_not_warn_and_one_just_below_does() {
+        let below = Warning::AllowanceBelowResolution;
+        assert!(!warnings((100, 0), (100, 0), "1").contains(&below));
+        assert!(warnings((100, 0), (100, 0), "0.999999999").contains(&below));
+        assert!(!warnings((1, 0), (3, 0), "33.333333334").contains(&below));
+        assert!(warnings((1, 0), (3, 0), "33.333333333").contains(&below));
+    }
+
+    #[test]
+    fn the_resolution_is_the_step_of_the_candidate_not_of_the_baseline() {
+        let resolution = resolution_of((10, 0), (400, 0), "0.5");
+        assert_eq!(resolution.per_failure_pp, 0.25);
+        assert!(
+            !resolution
+                .warnings
+                .contains(&Warning::AllowanceBelowResolution)
+        );
+    }
+
+    #[test]
+    fn an_allowance_at_the_upper_end_of_the_interval_passes_every_difference_in_it() {
+        let chance = Warning::AllowanceWithinChance;
+        assert!(!warnings((6, 3), (6, 3), "49").contains(&chance));
+        assert!(warnings((6, 3), (6, 3), "48.999999999").contains(&chance));
+    }
+
+    #[test]
+    fn an_allowance_at_the_lower_end_of_the_interval_passes_one_difference_in_it() {
+        let chance = Warning::AllowanceWithinChance;
+        assert!(warnings((18, 3), (3, 3), "20.8").contains(&chance));
+        assert!(!warnings((18, 3), (3, 3), "20.799999999").contains(&chance));
+    }
+
+    #[test]
+    fn the_boundaries_in_the_design_give_these_warnings() {
+        let (below, chance) = (
+            Warning::AllowanceBelowResolution,
+            Warning::AllowanceWithinChance,
+        );
+        let rows = [
+            ((100, 0), (100, 0), "0.5", BOTH.to_vec()),
+            ((10_000, 0), (10_000, 0), "0.5", vec![]),
+            ((100, 0), (100, 0), "1", vec![chance]),
+            ((100, 0), (100, 0), "0.999999999", BOTH.to_vec()),
+            ((6, 3), (6, 3), "49", vec![]),
+            ((6, 3), (6, 3), "48.999999999", vec![chance]),
+            ((18, 3), (3, 3), "20.8", BOTH.to_vec()),
+            ((18, 3), (3, 3), "20.799999999", vec![below]),
+            ((1, 0), (1, 1), "100", vec![]),
+            ((1, 0), (1, 1), "99.999999999", BOTH.to_vec()),
+        ];
+        for (baseline, candidate, allowance, want) in rows {
+            assert_eq!(
+                warnings(baseline, candidate, allowance),
+                want,
+                "{baseline:?} {candidate:?} {allowance}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_allowance_of_a_hundred_points_passes_every_difference_so_chance_cannot_flip_it() {
+        let chance = Warning::AllowanceWithinChance;
+        assert!(!warnings((1, 0), (1, 1), "100").contains(&chance));
+        assert!(warnings((1, 0), (1, 1), "99.999999999").contains(&chance));
+    }
+
+    #[test]
+    fn the_interval_is_cut_to_a_hundred_points_on_either_side() {
+        assert_eq!(resolution_of((1, 0), (1, 1), "5").interval_pp.1, 100.0);
+        assert_eq!(resolution_of((1, 1), (1, 0), "5").interval_pp.0, -100.0);
+    }
+
+    fn requests_to_resolve(per_mille: u64, allowance: &str) -> u64 {
+        let quiet = |n: u64| {
+            let side = (n, n * per_mille / 1000);
+            warnings(side, side, allowance).is_empty()
+        };
+        let mut high = 1;
+        while !quiet(high) {
+            high *= 2;
+        }
+        let mut low = high / 2;
+        while low + 1 < high {
+            let middle = low + (high - low) / 2;
+            if quiet(middle) {
+                high = middle;
+            } else {
+                low = middle;
+            }
+        }
+        let window = 3000 / per_mille.max(1);
+        let horizon = high + window;
+        assert!((horizon..horizon + window).all(quiet));
+        (low.max(1)..=horizon)
+            .rev()
+            .find(|&n| !quiet(n))
+            .map_or(1, |n| n + 1)
+    }
+
+    fn grouped(n: u64) -> String {
+        let digits = n.to_string();
+        let mut out = String::new();
+        for (i, digit) in digits.chars().enumerate() {
+            if i > 0 && (digits.len() - i).is_multiple_of(3) {
+                out.push(',');
+            }
+            out.push(digit);
+        }
+        out
+    }
+
+    fn readme_table() -> String {
+        let allowances = ["0.1", "0.5", "1", "2", "5"];
+        let mut lines = vec![
+            format!(
+                "| Baseline 5xx rate | {} |",
+                allowances.map(|a| format!("{a} pp")).join(" | ")
+            ),
+            format!("| ---{} |", " | ---:".repeat(allowances.len())),
+        ];
+        for (per_mille, rate) in [(0, "0%"), (1, "0.1%"), (10, "1%"), (50, "5%")] {
+            let cells = allowances.map(|a| grouped(requests_to_resolve(per_mille, a)));
+            lines.push(format!("| {rate} | {} |", cells.join(" | ")));
+        }
+        lines.join("\n")
+    }
+
+    #[test]
+    fn the_readme_table_of_request_counts_is_the_count_that_resolves_each_allowance() {
+        let table = readme_table();
+        assert!(
+            include_str!("../README.md").contains(&table),
+            "README.md needs this table:\n{table}"
+        );
+    }
+
+    #[test]
+    fn wide_numbers_carry_into_every_limb() {
+        let all_ones = Wide::of(u128::MAX);
+        let two_to_the_64 = Wide::of(1 << 64);
+        let two_to_the_256 = two_to_the_64
+            .times(two_to_the_64)
+            .times(two_to_the_64)
+            .times(two_to_the_64);
+        let one = Wide::of(1);
+        assert_eq!(
+            all_ones
+                .times(all_ones)
+                .plus(all_ones)
+                .plus(all_ones)
+                .plus(one),
+            two_to_the_256
+        );
+        let two_to_the_512 = two_to_the_256.times(two_to_the_256);
+        assert_eq!(two_to_the_512.0, [0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        assert_eq!(
+            two_to_the_512.minus(one).0,
+            [
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                0
+            ]
+        );
+        assert!(two_to_the_512 > two_to_the_512.minus(one));
+    }
+
+    #[test]
+    fn the_largest_counts_are_resolved_without_overflow() {
+        let max = u64::MAX;
+        assert_eq!(warnings((max, 0), (max, max), "99.999999999"), []);
+        assert_eq!(warnings((max, 0), (max, 0), "0.000000001"), []);
+        assert_eq!(warnings((max, max), (max, max), "0"), BOTH);
+        assert_eq!(warnings((max, 0), (max, 1), "0"), BOTH);
+    }
+
     #[test]
     fn increase_equal_to_the_allowance_passes() {
         let verdict = run(tally("base", 100, 0), tally("cand", 100, 5));
-        assert_eq!(verdict, Verdict::Pass { delta_pp: 5.0 });
+        assert_eq!(outcome(&verdict), ("pass", 5.0));
     }
 
     #[test]
@@ -131,13 +587,13 @@ mod tests {
             NonZeroU64::new(30).unwrap(),
             "10".parse().unwrap(),
         );
-        assert_eq!(verdict, Verdict::Pass { delta_pp: 10.0 });
+        assert_eq!(outcome(&verdict), ("pass", 10.0));
     }
 
     #[test]
     fn increase_just_over_the_allowance_is_a_regression() {
         let verdict = run(tally("base", 100, 0), tally("cand", 100, 6));
-        assert_eq!(verdict, Verdict::Regression { delta_pp: 6.0 });
+        assert_eq!(outcome(&verdict), ("regression", 6.0));
     }
 
     #[test]
@@ -148,7 +604,7 @@ mod tests {
             NonZeroU64::new(1000).unwrap(),
             "0.3".parse().unwrap(),
         );
-        assert_eq!(verdict, Verdict::Pass { delta_pp: 0.3 });
+        assert_eq!(outcome(&verdict), ("pass", 0.3));
     }
 
     #[test]
@@ -168,8 +624,8 @@ mod tests {
             expected,
             "0.000000099".parse().unwrap(),
         );
-        assert_eq!(at, Verdict::Pass { delta_pp: 1e-7 });
-        assert_eq!(below, Verdict::Regression { delta_pp: 1e-7 });
+        assert_eq!(outcome(&at), ("pass", 1e-7));
+        assert_eq!(outcome(&below), ("regression", 1e-7));
     }
 
     #[test]
@@ -195,26 +651,26 @@ mod tests {
             expected,
             "99.999999999".parse().unwrap(),
         );
-        assert_eq!(at, Verdict::Pass { delta_pp: 100.0 });
-        assert_eq!(below, Verdict::Regression { delta_pp: 100.0 });
+        assert_eq!(outcome(&at), ("pass", 100.0));
+        assert_eq!(outcome(&below), ("regression", 100.0));
     }
 
     #[test]
     fn a_decrease_is_a_negative_delta_and_passes() {
         let verdict = run(tally("base", 100, 8), tally("cand", 100, 4));
-        assert_eq!(verdict, Verdict::Pass { delta_pp: -4.0 });
+        assert_eq!(outcome(&verdict), ("pass", -4.0));
     }
 
     #[test]
     fn baseline_failures_are_subtracted() {
         let verdict = run(tally("base", 100, 8), tally("cand", 100, 12));
-        assert_eq!(verdict, Verdict::Pass { delta_pp: 4.0 });
+        assert_eq!(outcome(&verdict), ("pass", 4.0));
     }
 
     #[test]
     fn rates_use_observed_counts_not_the_expected_count() {
         let verdict = run(tally("base", 200, 0), tally("cand", 100, 5));
-        assert_eq!(verdict, Verdict::Pass { delta_pp: 5.0 });
+        assert_eq!(outcome(&verdict), ("pass", 5.0));
     }
 
     #[test]
@@ -393,6 +849,10 @@ mod properties {
         }
     }
 
+    fn outcome(verdict: &Verdict) -> (&'static str, f64) {
+        (kind(verdict), delta(verdict).unwrap())
+    }
+
     fn rank(verdict: &Verdict) -> u8 {
         match verdict {
             Verdict::Pass { .. } => 0,
@@ -403,7 +863,9 @@ mod properties {
 
     fn delta(verdict: &Verdict) -> Option<f64> {
         match verdict {
-            Verdict::Pass { delta_pp } | Verdict::Regression { delta_pp } => Some(*delta_pp),
+            Verdict::Pass { delta_pp, .. } | Verdict::Regression { delta_pp, .. } => {
+                Some(*delta_pp)
+            }
             Verdict::Inconclusive { .. } => None,
         }
     }
@@ -420,6 +882,73 @@ mod properties {
             NonZeroU64::new(expected).unwrap(),
             allowance,
         )
+    }
+
+    const SMALL_COUNT: u64 = 300;
+
+    fn resolution_of(
+        (bn, b5): (u64, u64),
+        (cn, c5): (u64, u64),
+        allowance: (u64, u32),
+    ) -> Resolution {
+        match run(
+            (bn, b5),
+            (cn, c5),
+            1,
+            allowances::text(allowance).parse().unwrap(),
+        ) {
+            Verdict::Pass { resolution, .. } | Verdict::Regression { resolution, .. } => resolution,
+            verdict @ Verdict::Inconclusive { .. } => panic!("{verdict:?}"),
+        }
+    }
+
+    fn holds(resolution: &Resolution, warning: Warning) -> bool {
+        resolution.warnings.contains(&warning)
+    }
+
+    fn interval_sides(
+        (bn, b5): (u64, u64),
+        (cn, c5): (u64, u64),
+        (mantissa, fraction_digits): (u64, u32),
+    ) -> (bool, bool) {
+        assert!(bn.max(cn) <= SMALL_COUNT && fraction_digits <= 4);
+        let (xb, nb) = (i128::from(b5) + 1, i128::from(bn) + 2);
+        let (xc, nc) = (i128::from(c5) + 1, i128::from(cn) + 2);
+        let scale = 10i128.pow(fraction_digits + 2);
+        let allowance = i128::from(mantissa);
+        let above = xc * nb * scale - xb * nc * scale - allowance * nc * nb;
+        let spread = xc * (nc - xc) * nb.pow(3) + xb * (nb - xb) * nc.pow(3);
+        let squared = 625 * above * above * nc * nb;
+        let reach = 2401 * spread * scale * scale;
+        let at_most = above <= 0 || squared <= reach;
+        let over = allowance < scale && (above >= 0 || squared < reach);
+        (at_most, over)
+    }
+
+    fn expected_chance(baseline: (u64, u64), candidate: (u64, u64), allowance: (u64, u32)) -> bool {
+        let (at_most, over) = interval_sides(baseline, candidate, allowance);
+        at_most && over
+    }
+
+    fn first_mantissa(fraction_digits: u32, side: impl Fn(u64) -> bool) -> u64 {
+        let (mut low, mut high) = (0u64, 2 * 10u64.pow(fraction_digits + 2));
+        while low < high {
+            let middle = low + (high - low) / 2;
+            if side(middle) {
+                high = middle;
+            } else {
+                low = middle + 1;
+            }
+        }
+        low
+    }
+
+    fn small_counts() -> impl Strategy<Value = (u64, u64)> {
+        counts(SMALL_COUNT)
+    }
+
+    fn wide() -> impl Strategy<Value = Wide> {
+        any::<u128>().prop_map(Wide::of)
     }
 
     fn failures() -> impl Strategy<Value = Vec<ServerSpan>> {
@@ -515,7 +1044,7 @@ mod properties {
             prop_assume!(candidate_hundredths >= baseline_hundredths);
             let allowance = candidate_hundredths - baseline_hundredths;
             let verdict = run((bn, b5), (cn, c5), 1, hundredths(allowance));
-            prop_assert_eq!(verdict, Verdict::Pass { delta_pp: allowance as f64 / 100.0 });
+            prop_assert_eq!(outcome(&verdict), ("pass", allowance as f64 / 100.0));
         }
 
         #[test]
@@ -560,6 +1089,115 @@ mod properties {
             if let (Some(before), Some(after)) = (delta(&before), delta(&after)) {
                 prop_assert!(after < before, "delta {before} then {after}");
             }
+        }
+
+        #[test]
+        fn the_warnings_agree_with_exact_rational_arithmetic(
+            baseline in small_counts(),
+            candidate in small_counts(),
+            allowance in (0u64..=12_000, 0u32..=2),
+        ) {
+            let resolution = resolution_of(baseline, candidate, allowance);
+            prop_assert_eq!(
+                holds(&resolution, Warning::AllowanceWithinChance),
+                expected_chance(baseline, candidate, allowance)
+            );
+            let (mantissa, fraction_digits) = allowance;
+            prop_assert_eq!(
+                holds(&resolution, Warning::AllowanceBelowResolution),
+                !at_most(100, u128::from(candidate.0), u128::from(mantissa), 10u128.pow(fraction_digits))
+            );
+        }
+
+        #[test]
+        fn the_chance_warning_agrees_with_exact_arithmetic_at_both_ends_of_the_interval(
+            baseline in small_counts(),
+            candidate in small_counts(),
+            fraction_digits in 0u32..=4,
+            offset in -2i64..=2,
+        ) {
+            let lower = first_mantissa(fraction_digits, |m| interval_sides(baseline, candidate, (m, fraction_digits)).0);
+            let upper = first_mantissa(fraction_digits, |m| !interval_sides(baseline, candidate, (m, fraction_digits)).1);
+            for end in [lower, upper] {
+                let Some(mantissa) = end.checked_add_signed(offset) else {
+                    continue;
+                };
+                let allowance = (mantissa, fraction_digits);
+                prop_assert_eq!(
+                    holds(&resolution_of(baseline, candidate, allowance), Warning::AllowanceWithinChance),
+                    expected_chance(baseline, candidate, allowance),
+                    "{:?}", allowance
+                );
+            }
+        }
+
+        #[test]
+        fn the_resolution_warning_is_exact_for_any_counts(
+            baseline in any_counts(),
+            candidate in any_counts(),
+            allowance in allowances::valid(),
+        ) {
+            let resolution = resolution_of(baseline, candidate, allowance);
+            let (mantissa, fraction_digits) = allowance;
+            let below = !at_most(100, u128::from(candidate.0), u128::from(mantissa), 10u128.pow(fraction_digits));
+            prop_assert_eq!(holds(&resolution, Warning::AllowanceBelowResolution), below);
+            let steps = resolution.per_failure_pp * candidate.0 as f64;
+            prop_assert!((steps - 100.0).abs() <= 1e-12, "{} per failure", resolution.per_failure_pp);
+        }
+
+        #[test]
+        fn the_interval_shown_agrees_with_the_chance_warning_away_from_its_ends(
+            baseline in prop_oneof![counts(MAX_COUNT), counts(u64::MAX)],
+            candidate in prop_oneof![counts(MAX_COUNT), counts(u64::MAX)],
+            allowance in allowances::valid(),
+        ) {
+            let resolution = resolution_of(baseline, candidate, allowance);
+            let (low, high) = resolution.interval_pp;
+            prop_assert!((-100.0..=100.0).contains(&low) && low <= high && high <= 100.0, "{low} {high}");
+            let delta = allowances::text(allowance).parse::<f64>().unwrap();
+            let chance = holds(&resolution, Warning::AllowanceWithinChance);
+            const MARGIN: f64 = 1e-9;
+            if low + MARGIN < delta && delta < high - MARGIN {
+                prop_assert!(chance, "{delta} inside {low} {high}");
+            }
+            if delta < low - MARGIN || delta > high + MARGIN {
+                prop_assert!(!chance, "{delta} outside {low} {high}");
+            }
+        }
+
+        #[test]
+        fn a_warning_never_changes_the_verdict(
+            baseline in counts(100),
+            candidate in counts(100),
+            fraction_digits in 0u32..=9,
+            share in 0.0f64..1.0,
+            expected in 1u64..=100,
+        ) {
+            let below = 10u64.pow(fraction_digits + 2).div_ceil(candidate.0);
+            let mantissa = (share * below as f64) as u64;
+            let allowance = (mantissa.min(below - 1), fraction_digits);
+            let verdict = run(baseline, candidate, expected, allowances::text(allowance).parse().unwrap());
+            prop_assert_eq!(kind(&verdict), exact_judge(baseline, candidate, expected, allowance));
+            if let Verdict::Pass { resolution, .. } | Verdict::Regression { resolution, .. } = verdict {
+                prop_assert!(holds(&resolution, Warning::AllowanceBelowResolution));
+            }
+        }
+
+        #[test]
+        fn wide_numbers_below_two_to_the_128_agree_with_u128(a in any::<u64>(), b in any::<u64>(), c in any::<u128>()) {
+            let (a, b) = (u128::from(a), u128::from(b));
+            prop_assert_eq!(Wide::of(a).times(Wide::of(b)), Wide::of(a * b));
+            prop_assert_eq!(Wide::of(c / 2).plus(Wide::of(a)), Wide::of(c / 2 + a));
+            prop_assert_eq!(Wide::of(c.max(a)).minus(Wide::of(c.min(a))), Wide::of(c.max(a) - c.min(a)));
+            prop_assert_eq!(Wide::of(c).cmp(&Wide::of(a)), c.cmp(&a));
+        }
+
+        #[test]
+        fn wide_numbers_multiply_add_and_subtract_like_integers(a in wide(), b in wide(), c in wide()) {
+            prop_assert_eq!(a.times(b).times(c), a.times(b.times(c)));
+            prop_assert_eq!(a.times(b.plus(c)), a.times(b).plus(a.times(c)));
+            prop_assert_eq!(a.times(b).plus(c).minus(c), a.times(b));
+            prop_assert_eq!(a.times(c).cmp(&b.times(c)), if c == Wide::of(0) { Ordering::Equal } else { a.cmp(&b) });
         }
 
         #[test]

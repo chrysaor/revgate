@@ -12,7 +12,7 @@ use crate::domain::{
 };
 use crate::send::SendTally;
 use crate::trace::{SpanKind, SpanStatus, TraceView};
-use crate::verdict::{Evidence, InconclusiveReason, Verdict};
+use crate::verdict::{Evidence, InconclusiveReason, Resolution, Verdict, Warning};
 
 pub mod text;
 
@@ -90,6 +90,26 @@ struct EvidenceOutput {
     http_status: u16,
 }
 
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum WarningOutput {
+    AllowanceBelowResolution,
+    AllowanceWithinChance,
+}
+
+#[derive(Debug, Serialize)]
+struct IntervalOutput {
+    low: f64,
+    high: f64,
+}
+
+#[derive(Debug, Serialize)]
+struct ResolutionOutput {
+    resolution_pp: f64,
+    interval_pp: IntervalOutput,
+    warnings: Vec<WarningOutput>,
+}
+
 #[derive(Debug, Serialize)]
 pub struct CompareOutput {
     schema_version: u32,
@@ -102,6 +122,8 @@ pub struct CompareOutput {
     #[serde(skip_serializing_if = "Option::is_none")]
     delta_pp: Option<f64>,
     max_delta_pp: f64,
+    #[serde(flatten)]
+    resolution: Option<ResolutionOutput>,
     evidence: Vec<EvidenceOutput>,
 }
 
@@ -255,6 +277,24 @@ fn evidence_output(evidence: &[Evidence]) -> Vec<EvidenceOutput> {
         .collect()
 }
 
+fn resolution_output(resolution: &Resolution) -> ResolutionOutput {
+    let (low, high) = resolution.interval_pp;
+    ResolutionOutput {
+        resolution_pp: resolution.per_failure_pp,
+        interval_pp: IntervalOutput { low, high },
+        warnings: resolution
+            .warnings
+            .iter()
+            .map(|warning| match warning {
+                Warning::AllowanceBelowResolution => WarningOutput::AllowanceBelowResolution,
+                Warning::AllowanceWithinChance => WarningOutput::AllowanceWithinChance,
+            })
+            .collect(),
+    }
+}
+
+/// The report of `compare`. Its status and exit code come from the kind of verdict alone: the
+/// warnings of a compared verdict are fields of the report and change neither.
 pub fn verdict(
     verdict: &Verdict,
     baseline: &RevisionTally,
@@ -263,12 +303,23 @@ pub fn verdict(
     expected_per_revision: NonZeroU64,
     max_delta_pp: MaxDeltaPp,
 ) -> Report {
-    let (status, reason, delta_pp) = match verdict {
-        Verdict::Pass { delta_pp } => (Status::Pass, None, Some(*delta_pp)),
-        Verdict::Regression { delta_pp } => (Status::Regression, None, Some(*delta_pp)),
+    let (status, reason, delta_pp, resolution) = match verdict {
+        Verdict::Pass {
+            delta_pp,
+            resolution,
+        } => (Status::Pass, None, Some(*delta_pp), Some(resolution)),
+        Verdict::Regression {
+            delta_pp,
+            resolution,
+        } => (Status::Regression, None, Some(*delta_pp), Some(resolution)),
         Verdict::Inconclusive {
             reason: InconclusiveReason::InsufficientSpans,
-        } => (Status::Inconclusive, Some(Reason::InsufficientSpans), None),
+        } => (
+            Status::Inconclusive,
+            Some(Reason::InsufficientSpans),
+            None,
+            None,
+        ),
     };
     Report {
         status,
@@ -281,6 +332,7 @@ pub fn verdict(
             candidate: tally_output(candidate),
             delta_pp,
             max_delta_pp: max_delta_pp.nearest_f64(),
+            resolution: resolution.map(resolution_output),
             evidence: evidence_output(evidence),
         }),
     }
@@ -749,6 +801,13 @@ mod properties {
         })
     }
 
+    fn warning_name(warning: Warning) -> &'static str {
+        match warning {
+            Warning::AllowanceBelowResolution => "allowance_below_resolution",
+            Warning::AllowanceWithinChance => "allowance_within_chance",
+        }
+    }
+
     fn table_exit_code(status: &str) -> Option<u8> {
         STATUS_TABLE
             .iter()
@@ -785,16 +844,41 @@ mod properties {
         )
     }
 
+    fn resolution() -> impl Strategy<Value = Resolution> {
+        let points = prop_oneof![Just(-100.0), -100.0f64..=100.0, Just(100.0)];
+        (
+            prop_oneof![Just(100.0 / u64::MAX as f64), f64::MIN_POSITIVE..=100.0],
+            points.clone(),
+            points,
+            proptest::sample::subsequence(
+                vec![
+                    Warning::AllowanceBelowResolution,
+                    Warning::AllowanceWithinChance,
+                ],
+                0..=2,
+            ),
+        )
+            .prop_map(|(per_failure_pp, a, b, warnings)| Resolution {
+                per_failure_pp,
+                interval_pp: (a.min(b), a.max(b)),
+                warnings,
+            })
+    }
+
     fn verdict() -> impl Strategy<Value = Verdict> {
         let delta = prop_oneof![
             any::<f64>().prop_filter("finite", |d| d.is_finite()),
             -100.0f64..=100.0
         ];
         prop_oneof![
-            delta
-                .clone()
-                .prop_map(|delta_pp| Verdict::Pass { delta_pp }),
-            delta.prop_map(|delta_pp| Verdict::Regression { delta_pp }),
+            (delta.clone(), resolution()).prop_map(|(delta_pp, resolution)| Verdict::Pass {
+                delta_pp,
+                resolution
+            }),
+            (delta, resolution()).prop_map(|(delta_pp, resolution)| Verdict::Regression {
+                delta_pp,
+                resolution
+            }),
             Just(Verdict::Inconclusive {
                 reason: InconclusiveReason::InsufficientSpans
             }),
@@ -850,13 +934,60 @@ mod properties {
             prop_assert_eq!(&output["baseline"]["observed"], &Value::from(baseline.observed));
             prop_assert_eq!(&output["candidate"]["http_5xx"], &Value::from(candidate.http_5xx));
             match verdict {
-                Verdict::Pass { delta_pp } | Verdict::Regression { delta_pp } => {
+                Verdict::Pass { delta_pp, resolution } | Verdict::Regression { delta_pp, resolution } => {
                     prop_assert_eq!(&output["delta_pp"], &Value::from(delta_pp));
+                    prop_assert_eq!(&output["resolution_pp"], &Value::from(resolution.per_failure_pp));
+                    let (low, high) = resolution.interval_pp;
+                    prop_assert_eq!(&output["interval_pp"], &serde_json::json!({"low": low, "high": high}));
+                    let warnings: Vec<&str> = resolution.warnings.iter().map(|w| warning_name(*w)).collect();
+                    prop_assert_eq!(&output["warnings"], &serde_json::json!(warnings));
                 }
                 Verdict::Inconclusive { .. } => {
                     prop_assert_eq!(&output["reason"], "insufficient_spans");
+                    for field in ["resolution_pp", "interval_pp", "warnings"] {
+                        prop_assert!(output.get(field).is_none(), "{output}");
+                    }
                 }
             }
+        }
+
+        #[test]
+        fn the_warnings_never_change_the_status_or_the_exit_code(
+            verdict in verdict(),
+            other in proptest::sample::subsequence(
+                vec![Warning::AllowanceBelowResolution, Warning::AllowanceWithinChance],
+                0..=2,
+            ),
+            baseline in tally(),
+            candidate in tally(),
+            failures in failures(),
+            expected in 1u64..,
+            allowance in allowances::valid(),
+        ) {
+            let rewarned = match verdict.clone() {
+                Verdict::Pass { delta_pp, mut resolution } => {
+                    resolution.warnings = other;
+                    Verdict::Pass { delta_pp, resolution }
+                }
+                Verdict::Regression { delta_pp, mut resolution } => {
+                    resolution.warnings = other;
+                    Verdict::Regression { delta_pp, resolution }
+                }
+                inconclusive @ Verdict::Inconclusive { .. } => inconclusive,
+            };
+            let evidence = evidence(failures);
+            let expected = NonZeroU64::new(expected).unwrap();
+            let allowance: MaxDeltaPp = allowances::text(allowance).parse().unwrap();
+            let report = |v: &Verdict| super::verdict(v, &baseline, &candidate, &evidence, expected, allowance);
+            let (before, after) = (report(&verdict), report(&rewarned));
+            prop_assert_eq!(before.status, after.status);
+            prop_assert_eq!(before.status.exit_code(), after.status.exit_code());
+            let without_warnings = |r: &Report| {
+                let mut output = serde_json::to_value(&r.output).unwrap();
+                output.as_object_mut().unwrap().remove("warnings");
+                output
+            };
+            prop_assert_eq!(without_warnings(&before), without_warnings(&after));
         }
 
         #[test]

@@ -186,6 +186,76 @@ fn a_short_candidate_is_inconclusive_with_exit_3_within_the_timeout() {
     assert_eq!(report["expected_per_revision"], 100);
     assert_eq!(report["baseline"], tally(BASELINE, 100, 0));
     assert_eq!(report["candidate"], tally(CANDIDATE, 80, 0));
+    for field in ["resolution_pp", "interval_pp", "warnings"] {
+        assert!(report.get(field).is_none(), "{report}");
+    }
+}
+
+fn interval(report: &Value) -> (f64, f64) {
+    (
+        report["interval_pp"]["low"].as_f64().unwrap(),
+        report["interval_pp"]["high"].as_f64().unwrap(),
+    )
+}
+
+#[test]
+fn a_hundred_requests_cannot_resolve_half_a_point_and_the_warnings_leave_the_pass_and_exit_0() {
+    let mut spans = rows(BASELINE, 100, |_| false);
+    spans.extend(rows(CANDIDATE, 100, |_| false));
+    let imbh = FakeImbh::serving(spans);
+    let args = with(base_args(Some(&imbh.url)), "--max-delta-pp", "0.5");
+
+    let output = run(&args);
+
+    assert_eq!(output.status.code(), Some(0));
+    let report = json_stdout(&output);
+    assert_eq!(report["status"], "pass");
+    assert_eq!(report["resolution_pp"].as_f64(), Some(1.0));
+    assert_eq!(
+        report["warnings"],
+        json!(["allowance_below_resolution", "allowance_within_chance"])
+    );
+    let (low, high) = interval(&report);
+    assert!((high - 2.704154483456848).abs() < 1e-9, "{report}");
+    assert_eq!(low, -high);
+}
+
+#[test]
+fn ten_thousand_requests_resolve_half_a_point_without_a_warning() {
+    let mut spans = rows(BASELINE, 10_000, |_| false);
+    spans.extend(rows(CANDIDATE, 10_000, |_| false));
+    let imbh = FakeImbh::serving(spans);
+    let args = with(
+        with(base_args(Some(&imbh.url)), "--max-delta-pp", "0.5"),
+        "--expected-per-revision",
+        "10000",
+    );
+
+    let output = run(&args);
+
+    assert_eq!(output.status.code(), Some(0));
+    let report = json_stdout(&output);
+    assert_eq!(report["status"], "pass");
+    assert_eq!(report["resolution_pp"].as_f64(), Some(0.01));
+    assert_eq!(report["warnings"], json!([]));
+    let (low, high) = interval(&report);
+    assert!(high < 0.5 && low == -high, "{report}");
+}
+
+#[test]
+fn a_regression_that_chance_can_explain_still_exits_1() {
+    let mut spans = rows(BASELINE, 100, |_| false);
+    spans.extend(rows(CANDIDATE, 100, |i| i % 10 == 7));
+    let imbh = FakeImbh::serving(spans);
+
+    let output = run(&base_args(Some(&imbh.url)));
+
+    assert_eq!(output.status.code(), Some(1));
+    let report = json_stdout(&output);
+    assert_eq!(report["status"], "regression");
+    assert_eq!(report["warnings"], json!(["allowance_within_chance"]));
+    let (low, high) = interval(&report);
+    assert!(low < 5.0 && 5.0 < high, "{report}");
 }
 
 #[test]
@@ -718,11 +788,22 @@ fn the_schema_check_rejects_an_output_that_breaks_the_contract() {
         "candidate": tally(CANDIDATE, 100, 1),
         "delta_pp": 1.0,
         "max_delta_pp": 5.0,
+        "resolution_pp": 1.0,
+        "interval_pp": { "low": -1.8, "high": 4.1 },
+        "warnings": ["allowance_within_chance"],
         "evidence": [{ "trace_id": trace_id(CANDIDATE, 1), "http_status": 500 }],
     });
     let validator = jsonschema::validator_for(&schema()).unwrap();
     assert!(validator.is_valid(&pass));
-    let broken: [(&str, Value); 6] = [
+    let broken: [(&str, Value); 11] = [
+        ("/resolution_pp", json!(0)),
+        ("/interval_pp/high", json!(100.5)),
+        ("/interval_pp", json!({ "low": -1.8 })),
+        ("/warnings/0", json!("allowance_too_small")),
+        (
+            "/warnings",
+            json!(["allowance_within_chance", "allowance_within_chance"]),
+        ),
         (
             "/evidence/0/trace_id",
             json!(trace_id(CANDIDATE, 1).to_uppercase()),
@@ -741,6 +822,11 @@ fn the_schema_check_rejects_an_output_that_breaks_the_contract() {
     let mut extra = pass.clone();
     extra["reason"] = json!("insufficient_spans");
     assert!(!validator.is_valid(&extra), "{extra}");
+    for field in ["resolution_pp", "interval_pp", "warnings"] {
+        let mut missing = pass.clone();
+        missing.as_object_mut().unwrap().remove(field);
+        assert!(!validator.is_valid(&missing), "{missing}");
+    }
 }
 
 #[test]
@@ -1387,6 +1473,60 @@ mod text {
     }
 
     #[test]
+    fn a_warning_is_a_line_that_starts_with_the_word_and_the_values_are_those_of_the_json() {
+        let mut spans = rows(BASELINE, 100, |_| false);
+        spans.extend(rows(CANDIDATE, 100, |_| false));
+        let imbh = FakeImbh::serving(spans);
+        let args = with(base_args(Some(&imbh.url)), "--max-delta-pp", "0.5");
+
+        let (output, json, text) = both(&args, &[]);
+
+        assert_eq!(output.status.code(), Some(0));
+        assert!(text.starts_with("PASS  "), "{text}");
+        assert_eq!(field(&text, "resolution"), Some("1 pp per failed request"));
+        assert_eq!(json["resolution_pp"].as_f64(), Some(1.0));
+        let shown = field(&text, "interval").unwrap();
+        let (low, high) = shown
+            .strip_suffix(" pp (95%)")
+            .and_then(|range| range.split_once(" to "))
+            .unwrap();
+        let (low, high): (f64, f64) = (low.parse().unwrap(), high.parse().unwrap());
+        assert!(
+            (low - json["interval_pp"]["low"].as_f64().unwrap()).abs() <= 0.005,
+            "{shown}"
+        );
+        assert!(
+            (high - json["interval_pp"]["high"].as_f64().unwrap()).abs() <= 0.005,
+            "{shown}"
+        );
+        let warnings: Vec<&str> = text
+            .lines()
+            .filter_map(|line| line.strip_prefix("  warning  "))
+            .collect();
+        assert_eq!(
+            warnings,
+            [
+                "the allowance is below the resolution: one failed request decides the verdict",
+                "the allowance is inside the interval: chance alone can decide the verdict at these counts",
+            ]
+        );
+        assert_eq!(json["warnings"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_run_without_a_warning_shows_no_warning_line() {
+        let mut spans = rows(BASELINE, 100, |_| false);
+        spans.extend(rows(CANDIDATE, 100, |_| false));
+        let imbh = FakeImbh::serving(spans);
+
+        let (_, json, text) = both(&base_args(Some(&imbh.url)), &[]);
+
+        assert_eq!(json["warnings"], json!([]));
+        assert!(!text.contains("warning"), "{text}");
+        assert_eq!(field(&text, "interval"), Some("-2.7 to +2.7 pp (95%)"));
+    }
+
+    #[test]
     fn a_query_failure_shows_its_error() {
         let imbh = FakeImbh::start(|_| (500, "boom".to_owned()));
 
@@ -1505,7 +1645,7 @@ mod terminal {
     }
 
     #[test]
-    fn a_terminal_gets_the_text_with_a_colored_status_after_the_progress() {
+    fn a_terminal_gets_the_text_with_a_colored_status_and_warning_after_the_progress() {
         let imbh = imbh();
         let args = regression_args(&imbh);
         let piped = run(&with_output(&args, "text"));
@@ -1515,7 +1655,10 @@ mod terminal {
         assert_eq!(code, Some(1));
         let progress = String::from_utf8(piped.stderr).unwrap();
         let text = String::from_utf8(piped.stdout).unwrap();
-        let colored = text.replacen("REGRESSION", "\u{1b}[1;31mREGRESSION\u{1b}[0m", 1);
+        assert!(text.contains("\n  warning  "), "{text}");
+        let colored = text
+            .replacen("REGRESSION", "\u{1b}[1;31mREGRESSION\u{1b}[0m", 1)
+            .replace("\n  warning  ", "\n  \u{1b}[1;33mwarning\u{1b}[0m  ");
         assert_eq!(shown, format!("{progress}{colored}"));
     }
 
