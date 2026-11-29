@@ -11,14 +11,14 @@ This directory is the maintained source for verifying what a user of `revgate` c
 
 ## Driving conventions
 
-- Run every `compare` through `scripts/verify compare --`. The helper adds `--imbh-url` and keeps the evidence.
+- Run every `compare` through `scripts/verify compare --` and every `revisions` through `scripts/verify revisions --`. The helper adds `--imbh-url` and keeps the evidence.
 - Use a new run ID for each ad hoc case, so spans of an earlier case do not count.
 - The baseline revision is `aaaaaaaaaa` and the candidate revision is `bbbbbbbbbb` in every `scripts/verify` recipe. On kind, the revisions are the hashes that the cluster assigns, and `rollouts.txt` lists them.
 - Treat every command as literal. Keep quoted values and flags unchanged.
 
 ## Proof and skip reporting
 
-- Proof of a `compare` is `command.txt`, `stdout.json`, and `exit-code.txt` from the evidence directory.
+- Proof of a `compare` or a `revisions` is `command.txt`, `stdout.json`, and `exit-code.txt` from the evidence directory.
 - Record the journey ID with every result that you report.
 - Report a journey that you could not run with the command that you tried and the precondition that failed.
 - Do not report a skipped journey as verified through another journey.
@@ -32,6 +32,7 @@ Each feature file starts with an H1 title and one paragraph that describes the b
 - [Compare verdicts](./compare-verdicts.md) covers `pass`, `regression`, `inconclusive`, and evidence.
 - [Which spans count](./which-spans-count.md) covers resent spans, other runs, other routes, and CLIENT spans.
 - [Reject bad arguments](./reject-bad-arguments.md) covers exit code 2 and values that must not reach SQL.
+- [List revisions](./list-revisions.md) covers `revisions`, its order, its filters, and `schema revisions`.
 - [Output schema](./output-schema.md) covers `schema compare` and the shape of each status.
 - [Query failures](./query-failures.md) covers exit code 4.
 - [Judge a rollout on a real cluster](./judge-a-rollout.md) covers the kind journeys: a real app, the Downward API, rolling updates, and a paused rollout.

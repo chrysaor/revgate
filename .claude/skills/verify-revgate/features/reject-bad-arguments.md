@@ -9,10 +9,11 @@
 - `reject-same-revisions` rejects equal `--baseline` and `--candidate`.
 - `reject-zero-expected` rejects `--expected-per-revision 0`.
 - `reject-https` rejects an `--imbh-url` that does not start with `http://`.
+- `revisions-reject-injected-run-id` rejects the same run ID in `revisions`.
 
 ## How to get to it (user POV)
 
-- Run `revgate compare` with the bad value.
+- Run `revgate compare` or `revgate revisions` with the bad value.
 
 ## Driving it with scripts/verify
 

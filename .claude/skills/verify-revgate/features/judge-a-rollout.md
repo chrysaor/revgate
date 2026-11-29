@@ -9,10 +9,11 @@
 - `kind-regression` exits 1 with `delta_pp` 10 when the candidate answers 10 of 100 requests with 500, and `evidence` names three of those requests.
 - `kind-inconclusive` exits 3 within `--timeout` when the candidate served only 80 requests, with expected 100 and observed 80.
 - `kind-concurrent` counts the requests of a paused rollout per serving revision while both revisions are endpoints of one Service, and counts 20 spans that were posted a second time once.
+- `kind-revisions` lists the two revisions of the paused rollout with `revgate revisions`. See [List revisions](./list-revisions.md).
 
 ## How to get to it (user POV)
 
-- Deploy an app that records the attributes in the README table, roll out a revision, send test requests with a run ID, read the two hashes with `kubectl get replicasets`, and run `revgate compare`.
+- Deploy an app that records the attributes in the README table, roll out a revision, send test requests with a run ID, read the two hashes with `revgate revisions` or `kubectl get replicasets`, and run `revgate compare`.
 
 ## Driving it with scripts/verify
 
@@ -21,7 +22,7 @@ Preconditions:
 - `scripts/verify-kind launch` printed `launch: kind cluster revgate-kind (Kubernetes v1.37.0) serves ...`.
 - `scripts/verify-kind doctor` exits 0.
 
-- **Every kind journey.** Run `scripts/verify-kind journeys`. The lines `PASS  kind-pass`, `PASS  kind-span-attributes`, `PASS  kind-regression`, `PASS  kind-inconclusive`, and `PASS  kind-concurrent` appear, and the last line reads `journeys: 5, failed: 0, kubernetes: v1.37.0, ...`.
+- **Every kind journey.** Run `scripts/verify-kind journeys`. The lines `PASS  kind-pass`, `PASS  kind-span-attributes`, `PASS  kind-regression`, `PASS  kind-inconclusive`, `PASS  kind-concurrent`, and `PASS  kind-revisions` appear, and the last line reads `journeys: 6, failed: 0, kubernetes: v1.37.0, ...`.
 - **Both Kubernetes versions from scratch.** Run `REVGATE_KIND_K8S=1.37.0 scripts/verify-kind all; echo $?`, then the same with `1.35.8`. Each prints exit code 0, and `kind get clusters` lists no `revgate-kind` afterwards.
 - **One request by hand.** Run `curl -si 'http://127.0.0.1:14330/checkout?i=3' -H 'x-revgate-run-id: by-hand'`. The response has status 200 and an `x-revgate-revision` header. After about 5 seconds, `curl -s http://127.0.0.1:14329/api/query --data "SELECT resource, attributes FROM spans WHERE json_get_str(attributes, 'revgate.run_id') = 'by-hand'"` returns one row with that revision.
 - **The revision behind the hash.** Read `rollouts.txt` in the evidence directory. Each step lists the ReplicaSets with their hash, image, and the first two environment variables. Two hashes of one image differ only in `FAIL_PERCENT` or `ROLLOUT`.

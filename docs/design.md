@@ -1,6 +1,6 @@
 # Design
 
-Design 0.1, 2026-11-28. Updated 2026-11-29 with the results of the kind test.
+Design 0.1, 2026-11-28. Updated 2026-11-29 with the results of the kind test and the `revisions` command.
 
 This document covers what the CLI does. [The architecture](architecture.md) covers how the code is organized.
 
@@ -23,7 +23,8 @@ Light for those who want it light, and full support for MCP clients and automate
 | --- | --- | --- |
 | `compare` | Compare two revisions for one test run and one HTTP route. | Implemented. Checked against `imbhd` 0.9.0. |
 | `schema compare` | Print the JSON Schema of the `compare` output. | Implemented. |
-| `revisions` | List the revisions of a Deployment and the number of requests observed for each. | Planned. |
+| `revisions` | List the revisions of a Deployment from its SERVER spans, oldest first, with the requests observed for each. | Implemented. Checked against `imbhd` 0.9.0 and on kind. |
+| `schema revisions` | Print the JSON Schema of the `revisions` output. | Implemented. |
 
 ```sh
 revgate compare \
@@ -52,7 +53,7 @@ revgate compare \
 ## Output contract
 
 - The command writes one JSON object to stdout and progress logs to stderr.
-- `schema/compare.v1.json` is the versioned JSON Schema of that object. `schema_version` changes when a field or a status value changes meaning.
+- `schema/compare.v1.json` and `schema/revisions.v1.json` are the versioned JSON Schemas of the objects of `compare` and `revisions`. `schema_version` changes when a field or a status value changes meaning.
 - The command never prompts. It ends within `--timeout`, which is at most 24 hours. A longer value is an argument error.
 - A duration is a whole number and one unit: `ms`, `s`, `m`, or `h`, such as `500ms` or `2m`. The CLI parses it itself. The `humantime` crate that did this before has an unmaintained advisory, RUSTSEC-2026-0542.
 - `evidence` holds at most three traces, all from failed candidate requests. It is filled for every status, so a `pass` with a few failures still names them.
@@ -60,6 +61,7 @@ revgate compare \
 | Exit code | Status | Meaning |
 | --- | --- | --- |
 | 0 | `pass` | The 5xx rate rose by no more than `--max-delta-pp` percentage points. |
+| 0 | `ok` | `revisions` read the spans, including when none matched. |
 | 1 | `regression` | The 5xx rate rose by more than `--max-delta-pp` percentage points. |
 | 2 | none | A required argument is missing or malformed. stdout is empty. |
 | 3 | `inconclusive` | A revision has fewer spans than `--expected-per-revision`. `reason` is `insufficient_spans`, and the object reports expected and observed counts. |
@@ -81,6 +83,38 @@ The CLI polls until both revisions reach `--expected-per-revision` spans or the 
 `--expected-per-revision` is a minimum. A revision that reports more spans is judged on every span it reports, and the rate uses the observed count. During a rollout the Service splits requests between the revisions unevenly, so the caller knows the least each revision will serve and not the exact number. In the paused rollout of the reproduction test, 200 requests split 137 to 63 on one run and 138 to 62 on another. The cost is that two test runs that share one run ID are judged as one. The caller must give each run its own run ID.
 
 Polling stops a closing reserve before the timeout. The reserve is a tenth of `--timeout`, at most 250 ms, and leaves time to start the process, write the report, and exit. A query that would run past that point is cut off there. Without the reserve, an inconclusive run on kind with `--timeout 15s` took 15003 ms of wall time. With it, the same run took 14380 ms.
+
+## The revisions command
+
+`compare` needs the `pod-template-hash` of both revisions. `revisions` reads them from the same SERVER spans that `compare` counts, so a caller needs no `kubectl` and no cluster credentials, and `revgate` keeps IMBH as its one outside system. A ReplicaSet that served no request of the run does not appear, and that is the revision that `compare` could not judge anyway. The ReplicaSet revision number and the ready replicas are not part of the output.
+
+```sh
+revgate revisions \
+	--namespace demo --deployment checkout \
+	--run-id smoke-42 --route 'GET /checkout' \
+	--timeout 30s
+```
+
+```json
+{
+	"schema_version": 1,
+	"status": "ok",
+	"revisions": [
+		{"revision": "64b8d95f77", "observed": 100, "http_5xx": 0, "first_seen": "2026-11-29T02:54:07.224467000Z", "last_seen": "2026-11-29T02:54:09.731052000Z"},
+		{"revision": "75bc9649b6", "observed": 100, "http_5xx": 10, "first_seen": "2026-11-29T02:55:12.008113000Z", "last_seen": "2026-11-29T02:55:14.940267000Z"}
+	]
+}
+```
+
+- The spans are the SERVER spans of the namespace and the Deployment that carry a `pod-template-hash`. `--run-id` and `--route` narrow them as in `compare`. Both are optional.
+- `observed` and `http_5xx` follow the rules of `compare`. A span counts once per `(trace_id, span_id)`, and a row that `compare` would reject fails the command. Rows of one span that also differ in start time fail it too. A resent span is identical to the first, so a difference means a broken sender.
+- `first_seen` and `last_seen` are the earliest and the latest `start_time` of the spans of the revision. They are RFC 3339 in UTC with nine fraction digits, so every value has the same length and the text sorts in the order of the times.
+- The list is ordered by `first_seen`, then by revision, so the oldest revision comes first. That is the order of the rollout when the older revision served the run first. When a run starts after both revisions serve, either can come first.
+- The command sends one query. It does not poll, and the query is cut off at `--timeout` minus the closing reserve of `compare`.
+- No matching span gives `"status":"ok"`, an empty list, and exit code 0. A failed query gives the `query_failed` object of `compare` and exit code 4. An argument error is exit code 2, and a report that cannot be written is exit code 5.
+- `schema/revisions.v1.json` is the JSON Schema of the output, and `revgate schema revisions` prints it.
+
+The CLI counts in Rust and not in SQL. `imbhd` 0.9.0 can group, count distinct spans, and take the minimum and the maximum, as the facts below show, so the counts alone could come from SQL. The rules of `compare` cannot: a status outside 100 to 599 or a row that conflicts with another row of the same span must fail the command and name the span. The CLI therefore selects one row per stored span, with `arrow_cast(start_time, 'Int64')` as the start in nanoseconds, and reuses the row parser of `compare`. The cost is a response that grows with the number of spans. A query without `--run-id` reads every span of the Deployment, and the CLI reads at most 256 MiB of response.
 
 ## Kubernetes
 
@@ -145,6 +179,9 @@ The script starts `ghcr.io/moriyoshi/imbh:0.9.0`, sends spans over OTLP/HTTP, an
 - `imbhd` also stores a span that is sent again with another status as a second row. The CLI reports `query_failed` for it.
 - A query error answers with status 400 and `{"error": "..."}`.
 - A doubled single quote is the only escape in a string literal. A backslash is a plain character, so `'GET /o\'` is one literal.
+- `arrow_cast(start_time, 'Int64')` gives the start in nanoseconds since the Unix epoch, and a row holds it as a JSON integer, such as `1795920847224467001`.
+- `GROUP BY`, `min`, and `max` work on the `Int64` cast, and `count(DISTINCT concat(hex(trace_id), hex(span_id)))` counts a resent span once. `count(DISTINCT CASE WHEN ... THEN ... END)` skips the rows where the `CASE` is null.
+- `revisions` lists two revisions in the order they were sent, counts a resent span once, and reports the counts and the start times that `imbhd` computes with `GROUP BY`, `count(DISTINCT ...)`, `min`, and `max`.
 
 Queries sent by hand with `curl` to the same image on 2026-11-29 showed more about `json_get_num`. The spans came from an OTLP request that recorded the status as each kind of value:
 
@@ -153,6 +190,13 @@ Queries sent by hand with `curl` to the same image on 2026-11-29 showed more abo
 - `json_get_num` returns null for a missing key, a boolean, the empty string, a word such as `"abc"`, and a numeric string with a space, such as `" 500"` or `"500 "`.
 - `json_get_num` of a NaN or infinite value, or of the strings `"NaN"` and `"inf"`, puts the bare tokens `NaN` and `inf` in the response. They are not JSON, so the whole response fails to parse and the CLI reports `query_failed`.
 - `imbhd` 0.9.0 has no `json_get_int`, `json_get_float`, `json_get`, or `typeof`.
+
+Queries sent by hand with `curl` to the same image on 2026-11-29 showed more about `start_time` and grouping:
+
+- `start_time` is a `Timestamp(ns, "UTC")`. A row holds it as RFC 3339 text with a `Z` and 0, 3, 6, or 9 fraction digits, such as `2026-11-29T02:54:07.224467Z`, `2026-11-29T02:54:07.224467001Z`, and `2023-11-14T22:13:20Z`. The text does not sort in the order of the times, because `07.224467Z` sorts after `07.224467001Z`.
+- `min(start_time)` and `max(start_time)` return the same text form.
+- `count(DISTINCT (hex(trace_id), hex(span_id)))` fails with `Only identifiers and literals are supported in tuples`.
+- `json_get_str(resource, '<missing key>')` is null, so `IS NOT NULL` is false and `IS NULL` is true for every span.
 
 ## Reproduction test
 
@@ -168,6 +212,8 @@ Every revision differs from the one before only in an environment variable, `FAI
 | Both revisions serve requests at once and a span is sent twice | Counts are per serving revision. The repeated span counts once. | See below. |
 
 The fourth row needs two revisions behind one Service at a known moment. The test sets `minReadySeconds: 3600` and `progressDeadlineSeconds: 3700`, then changes the template. With `maxSurge: 1` and `maxUnavailable: 0`, the controller starts one new Pod and keeps both old Pods until the new Pod has been ready for an hour. The test waits until the new Pod is ready, pauses the rollout with `kubectl rollout pause`, and probes `/healthz` through the Service until both revisions have answered. It then sends 200 requests, and kube-proxy splits them between the revisions. The OpenTelemetry SDK does not resend a span on request, so `scripts/kind-traffic.py resend` reads 20 stored spans of the run from `imbhd` and posts them again with the same trace ID, span ID, resource, and attributes. The test checks that `imbhd` holds 220 rows and that `compare` counts the 200 requests of the sender. A fifth journey checks the attributes of every span that the app stored for the first row.
+
+A sixth journey, `kind-revisions`, runs `revisions` on the paused rollout. It sends 20 requests of its own run before the template changes, while only the baseline serves, and 40 more while both revisions serve. `revisions` must list the baseline and then the candidate, with the tallies that the sender saw, and in the order of the `deployment.kubernetes.io/revision` annotations of the ReplicaSets that have ready Pods.
 
 `tests/` runs these four rows against a fake `imbhd`, and `scripts/verify all` runs the first three against a real `imbhd` with spans that a script sends.
 

@@ -4,6 +4,11 @@ This file lists the notable changes in each release. The format follows [Keep a 
 
 ## Unreleased
 
+### Added
+
+- `revisions` lists the `pod-template-hash` values of a Deployment from its SERVER spans in IMBH, oldest first, with the spans observed, the 5xx responses, and the first and the last start time of each. It takes the optional filters `--run-id` and `--route`, sends one query, and calls no Kubernetes API. `schema revisions` prints the JSON Schema of its output, `schema/revisions.v1.json`.
+- `scripts/verify all` and `scripts/verify-kind all` check `revisions` against a real `imbhd` 0.9.0 and against the ReplicaSets of a paused rollout on kind.
+
 ### Changed
 
 - `compare` selects `json_get_num(attributes, 'http.response.status_code')` in place of the whole `attributes` JSON text of each span, so the `imbhd` response no longer grows with the other attributes. A status that `json_get_num` reads as a whole number now counts even when the app recorded it as a float such as `500.0` or as a string such as `"500.0"` or `"5e2"`. Those used to be a query failure. A numeric string such as `"500"` counts as before.
