@@ -406,9 +406,9 @@ journeys() {
 		--run-id journey-revisions
 	checked_revisions revisions-every-route --order bbbbbbbbbb,aaaaaaaaaa \
 		--expect bbbbbbbbbb=101:1 --expect aaaaaaaaaa=101:8
-	revisions_journey revisions-every-run 0 '"revision":"aaaaaaaaaa","observed":' --deployment checkout --route 'GET /health'
+	revisions_journey revisions-every-run 0 '"revision":"aaaaaaaaaa","observed":9,"http_5xx":9,' --deployment checkout --route 'GET /health'
 	revisions_journey revisions-none 0 '{"schema_version":1,"status":"ok","revisions":[]}' --deployment checkout --run-id journey-none
-	revisions_journey revisions-failure-any-bad-row 4 '"status":"query_failed"' --deployment checkout
+	revisions_journey revisions-failure-any-bad-row 4 '"status":"query_failed","error":"IMBH row ' --deployment checkout
 	revisions_journey revisions-other-deployment 0 '{"schema_version":1,"status":"ok","revisions":[]}' --deployment payments
 
 	target="$tls_url"
@@ -637,7 +637,7 @@ trace) trace "$@" ;;
 journeys) journeys ;;
 all)
 	launch
-	journeys && journeys_result=0 || journeys_result=$?
+	"$0" journeys && journeys_result=0 || journeys_result=$?
 	cleanup
 	exit "$journeys_result"
 	;;

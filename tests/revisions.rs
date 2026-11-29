@@ -294,20 +294,20 @@ fn an_unreachable_imbh_is_a_query_failure_with_exit_4() {
 #[test]
 fn a_slow_imbh_is_a_query_failure_with_exit_4_within_the_timeout() {
     let imbh = FakeImbh::start(|_| {
-        thread::sleep(Duration::from_secs(3));
+        thread::sleep(Duration::from_secs(8));
         (200, "[]".to_owned())
     });
-    let args = with(base_args(Some(&imbh.url)), "--timeout", "1s");
+    let args = with(base_args(Some(&imbh.url)), "--timeout", "3s");
 
     let started = Instant::now();
     let output = run(&args);
     let elapsed = started.elapsed();
 
     assert_eq!(output.status.code(), Some(4));
-    assert!(elapsed < Duration::from_millis(1800), "took {elapsed:?}");
+    assert!(elapsed < Duration::from_millis(3800), "took {elapsed:?}");
     assert!(
-        imbh.first_request_at().elapsed() < Duration::from_secs(1),
-        "the command ran past --timeout 1s after its query"
+        imbh.first_request_at().elapsed() < Duration::from_secs(3),
+        "the command ran past --timeout 3s after its query"
     );
     assert_eq!(imbh.request_count(), 1);
     assert_eq!(json_stdout(&output)["status"], "query_failed");

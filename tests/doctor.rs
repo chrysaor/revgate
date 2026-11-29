@@ -282,6 +282,7 @@ fn more_rows_than_the_limit_mark_the_report_truncated() {
     let over = json_stdout(&over);
     assert_eq!(over["truncated"], true);
     assert_eq!(over["checks"][0], found(10_000));
+    assert_eq!(at_limit.status.code(), Some(0));
     assert_eq!(json_stdout(&at_limit)["truncated"], false);
 }
 
@@ -305,9 +306,11 @@ fn rows_that_share_a_span_id_and_differ_are_a_query_failure_with_exit_4() {
 fn a_row_without_ids_is_a_query_failure_with_exit_4() {
     let mut no_trace = row(1);
     no_trace["trace_id"] = json!(null);
+    let mut no_span = row(1);
+    no_span.as_object_mut().unwrap().remove("span_id");
     let mut bad_flag = row(1);
     bad_flag["has_run_id"] = json!("true");
-    for case in [no_trace, bad_flag] {
+    for case in [no_trace, no_span, bad_flag] {
         let (output, _imbh) = doctor_with(vec![case.clone()], |url| base_args(Some(url)));
 
         assert_eq!(output.status.code(), Some(4), "{case}");
@@ -355,20 +358,20 @@ fn an_unreachable_imbh_is_a_query_failure_with_exit_4() {
 #[test]
 fn a_slow_imbh_is_a_query_failure_with_exit_4_within_the_timeout() {
     let imbh = FakeImbh::start(|_| {
-        thread::sleep(Duration::from_secs(3));
+        thread::sleep(Duration::from_secs(8));
         (200, "[]".to_owned())
     });
-    let args = with(base_args(Some(&imbh.url)), "--timeout", "1s");
+    let args = with(base_args(Some(&imbh.url)), "--timeout", "3s");
 
     let started = Instant::now();
     let output = run(&args);
     let elapsed = started.elapsed();
 
     assert_eq!(output.status.code(), Some(4));
-    assert!(elapsed < Duration::from_millis(1800), "took {elapsed:?}");
+    assert!(elapsed < Duration::from_millis(3800), "took {elapsed:?}");
     assert!(
-        imbh.first_request_at().elapsed() < Duration::from_secs(1),
-        "the command ran past --timeout 1s after its query"
+        imbh.first_request_at().elapsed() < Duration::from_secs(3),
+        "the command ran past --timeout 3s after its query"
     );
     assert_eq!(imbh.request_count(), 1);
     assert_eq!(json_stdout(&output)["status"], "query_failed");
