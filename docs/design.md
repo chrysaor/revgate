@@ -410,7 +410,7 @@ On 2026-11-29 the test passed on Kubernetes 1.37.0 (`kindest/node:v1.37.0@sha256
 - A change of one environment variable gives a new `pod-template-hash`. A change back to an earlier template scales up the earlier ReplicaSet, and the hash returns.
 - The hash of one template differs between the two versions, and is the same in two clusters of one version. With `FAIL_PERCENT=0` and `ROLLOUT=1` it was `85c9496494` on 1.37.0 and `86c4789f4b` on 1.35.8. A hash is not portable between clusters of different versions, so read it from the cluster under test.
 - The OpenTelemetry Rust SDK 0.33 with the OTLP/HTTP protobuf exporter, the always-on sampler, and a batch processor delivered one SERVER span per request. `imbhd` stored the integer `http.response.status_code` as a JSON number and the trace ID of the incoming `traceparent`.
-- In the spans that the test read back, `start_time` had microsecond precision. The resent spans carry that value.
+- In the spans that `revisions` and `trace` read back on 2026-11-29, `start_time` had nanosecond precision, such as `2026-11-29T04:52:57.706568612Z`. The resent spans carry that value.
 - `kubectl rollout status` on both versions also waits while old Pods terminate. It still finishes before kube-proxy stops routing to them. Without the `preStop` sleep, a request sent right after it hung for 10 seconds.
 - On 1.35.8, 200 requests sent right after the EndpointSlice listed the new Pod as ready all reached the old Pods. kube-proxy routes to a new endpoint some time after the EndpointSlice lists it.
 - A Deployment rejects `minReadySeconds` that is not smaller than `progressDeadlineSeconds`.
