@@ -4,6 +4,8 @@ This file lists the notable changes in each release. The format follows [Keep a 
 
 ## Unreleased
 
+## 0.3.0 - 2026-11-30
+
 ### Added
 
 - The cargo feature `kubernetes`, off by default, adds a Kubernetes mode to `revisions`. `--cluster` or `REVGATE_CLUSTER` reads the Deployment and its ReplicaSets from the Kubernetes API with the `kube` crate, with the current kubeconfig context, the context of `--kube-context`, or the service account of the Pod. Each revision gets a `replica_set` object with the `deployment.kubernetes.io/revision` number, the replicas, and the ready replicas of its ReplicaSet, or `null` when the ReplicaSet is gone, and `without_spans` lists the ReplicaSets that served no span. The mode sends two GET requests and writes nothing to the cluster. A failure to read the cluster is the new status `cluster_failed` with exit code 7. `schema/revisions.v1.json` describes both outputs.
