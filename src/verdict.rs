@@ -1,13 +1,13 @@
 use std::num::NonZeroU64;
 
-use crate::domain::{MaxDeltaPp, RevisionTally, ServerSpan, TraceId};
+use crate::domain::{HttpStatus, MaxDeltaPp, RevisionTally, ServerSpan, TraceId};
 
 pub const MAX_EVIDENCE: usize = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Evidence {
     pub trace_id: TraceId,
-    pub http_status: u16,
+    pub http_status: HttpStatus,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,7 +104,7 @@ mod tests {
             trace_id: trace.to_string().repeat(32).parse().unwrap(),
             span_id: "0".repeat(16).parse().unwrap(),
             revision: "cand".parse().unwrap(),
-            http_status: status,
+            http_status: HttpStatus::try_from(status).unwrap(),
         }
     }
 
@@ -250,7 +250,7 @@ mod tests {
         let evidence = evidence(failures);
         let got: Vec<(String, u16)> = evidence
             .iter()
-            .map(|e| (e.trace_id.as_str().to_owned(), e.http_status))
+            .map(|e| (e.trace_id.as_str().to_owned(), e.http_status.code()))
             .collect();
         assert_eq!(
             got,
@@ -428,7 +428,7 @@ mod properties {
                 trace_id: format!("{trace:032x}").parse().unwrap(),
                 span_id: format!("{span:016x}").parse().unwrap(),
                 revision: "cand".parse().unwrap(),
-                http_status,
+                http_status: HttpStatus::try_from(http_status).unwrap(),
             });
         proptest::collection::vec(span, 0..12).prop_map(|spans| {
             let mut seen = BTreeSet::new();

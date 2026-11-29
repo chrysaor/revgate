@@ -105,6 +105,14 @@ The CLI sends SQL to `POST /api/query` and reads SERVER spans for one run and on
 | `--baseline`, `--candidate` | Resource attribute `k8s.pod.label.pod-template-hash`. |
 | `--run-id` | Span attribute `revgate.run_id`. |
 
+### How a row is read
+
+The response of `imbhd` is untrusted input. The CLI parses every row into a typed span, and a row that does not parse ends the command with `query_failed` and exit code 4. A wrong verdict is worse than no verdict.
+
+- The trace ID is 32 hexadecimal digits and the span ID is 16, in either case.
+- The revision follows the same rule as `--baseline` and `--candidate`.
+- The HTTP status is a whole number from 100 to 599. A status of 0 or 700 is not a request that succeeded, so it fails the query.
+
 ### Difference from design 0.1
 
 Design 0.1 counted 5xx responses in SQL with `json_get_num(attributes, 'http.response.status_code')`. The CLI filters on string attributes in SQL, selects the `attributes` JSON text, and reads the status code in Rust.
