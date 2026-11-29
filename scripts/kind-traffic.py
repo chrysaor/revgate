@@ -319,13 +319,22 @@ def cluster_revisions(args):
     return checks.finish()
 
 
-BROKEN = {
-    "revision_hash": "json_get_str(resource, 'k8s.pod.label.pod-template-hash') IS NULL",
-    "run_id": "json_get_str(attributes, 'revgate.run_id') IS NULL",
-    "status_code": "coalesce(CASE WHEN abs(json_get_num(attributes, 'http.response.status_code')) < 1e300 "
-                   "THEN json_get_num(attributes, 'http.response.status_code') END NOT BETWEEN 100 AND 599, true)",
-    "span_name": "NOT (name ~ '^[A-Z]+ /')",
+DEFAULT_ATTRIBUTES = {
+    "revision_hash": "k8s.pod.label.pod-template-hash",
+    "run_id": "revgate.run_id",
+    "status_code": "http.response.status_code",
 }
+
+
+def broken(name, attribute):
+    if name == "revision_hash":
+        return f"json_get_str(resource, {sql_literal(attribute)}) IS NULL"
+    if name == "run_id":
+        return f"json_get_str(attributes, {sql_literal(attribute)}) IS NULL"
+    if name == "status_code":
+        number = f"json_get_num(attributes, {sql_literal(attribute)})"
+        return f"coalesce(CASE WHEN abs({number}) < 1e300 THEN {number} END NOT BETWEEN 100 AND 599, true)"
+    return "NOT (name ~ '^[A-Z]+ /')"
 
 
 def doctor(args):
@@ -342,14 +351,18 @@ def doctor(args):
                   f"truncated is {report.get('truncated')}, want {str(args.truncated).lower()}")
     scope = (f"kind = 'SERVER' AND json_get_str(resource, 'k8s.namespace.name') = {sql_literal(args.namespace)} "
              f"AND json_get_str(resource, 'k8s.deployment.name') = {sql_literal(args.deployment)}")
+    want_attributes = dict(DEFAULT_ATTRIBUTES, **dict(a.split("=", 1) for a in args.attribute))
     for entry in listed[1:]:
+        want_attribute = want_attributes.get(entry.get("name"))
+        checks.expect(entry.get("attribute") == want_attribute,
+                      f"{entry.get('name')}: attribute is {entry.get('attribute')}, want {want_attribute}")
         traces = entry.get("trace_ids", [])
         failing = entry.get("failing", 0)
         checks.expect(len(traces) == min(3, failing) and traces == sorted(set(traces)),
                       f"{entry.get('name')}: trace_ids {traces} are min(3, {failing}) distinct IDs in order")
         for trace_id in traces:
             rows = query(args.imbh_url, f"SELECT count(*) AS n FROM spans WHERE {scope} "
-                                        f"AND hex(trace_id) = {sql_literal(trace_id)} AND {BROKEN[entry.get('name')]}")
+                                        f"AND hex(trace_id) = {sql_literal(trace_id)} AND {broken(entry.get('name'), want_attribute)}")
             checks.expect(rows[0]["n"] >= 1, f"{entry.get('name')}: imbhd holds a span of trace {trace_id} that breaks the rule")
     return checks.finish()
 
@@ -666,6 +679,8 @@ def main():
     p.add_argument("--status", required=True, choices=["ok", "checks_failed"])
     p.add_argument("--check", action="append", default=[], help="<name>=<ok|failed>:<count>, in the order of the report")
     p.add_argument("--truncated", action="store_true", help="IMBH holds more rows than doctor reads")
+    p.add_argument("--attribute", action="append", default=[],
+                   help="<check>=<attribute>, the attribute that a check names when it is not the default")
     p.set_defaults(func=doctor)
 
     p = commands.add_parser("trace", help="compare a revgate trace report with the spans that imbhd stores for the trace")
