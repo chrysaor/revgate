@@ -51,6 +51,9 @@ revgate compare \
 	"candidate": {"revision": "75bc9649b6", "observed": 100, "http_5xx": 10},
 	"delta_pp": 10,
 	"max_delta_pp": 5,
+	"resolution_pp": 1,
+	"interval_pp": {"low": 3.4878562749526707, "high": 16.119986862302234},
+	"warnings": ["allowance_within_chance"],
 	"evidence": [
 		{"trace_id": "4bf92f3577b34da6a3ce929d0e0e4736", "http_status": 500}
 	]
@@ -96,7 +99,11 @@ REGRESSION  the 5xx rate of the candidate rose by more than the allowance
 
   difference  +10 pp
   allowed     5 pp
+  resolution  1 pp per failed request
+  interval    +3.49 to +16.12 pp (95%)
   expected    100 spans per revision
+
+  warning  the allowance is inside the interval: chance alone can decide the verdict at these counts
 
   evidence
     4bf92f3577b34da6a3ce929d0e0e4736  HTTP 500
@@ -105,7 +112,7 @@ next
   revgate trace 4bf92f3577b34da6a3ce929d0e0e4736 --imbh-url http://imbh:4318
 ```
 
-- The first line is the status in capital letters and a sentence. `compare` puts the verdict first, then the table of both revisions, the difference and the allowance, the reason of an `inconclusive` verdict in the first line, and the evidence.
+- The first line is the status in capital letters and a sentence. `compare` puts the verdict first, then the table of both revisions, the difference, the allowance, the resolution and the interval, one line per warning that starts with the word `warning`, the reason of an `inconclusive` verdict in the first line, and the evidence. The resolution keeps two significant digits and at least two decimals. An end of the interval is shown as the difference is, with the digits that order it against the allowance. The word `warning` is colored on a terminal, and without color it is still the first word of the line.
 - `revisions` is a table, oldest first. With `--cluster` it adds the ReplicaSet revision and the ready and desired replicas, `gone` for a revision whose ReplicaSet is gone, and a `without spans` table.
 - `doctor` writes one line per check with `ok` or `failed`, and under a failed check what to fix and its trace IDs.
 - `trace` draws the spans as a tree by parent, each with its kind, service, duration, status, HTTP status, and revision, and its status message and exceptions under it. A span whose parent is not in the view starts a tree of its own, and a cycle of parents still draws every span once.
@@ -162,6 +169,71 @@ The CLI polls until both revisions reach `--expected-per-revision` spans or the 
 `--expected-per-revision` is a minimum. A revision that reports more spans is judged on every span it reports, and the rate uses the observed count. During a rollout the Service splits requests between the revisions unevenly, so the caller knows the least each revision will serve and not the exact number. In the paused rollout of the reproduction test, 200 requests split 137 to 63 on one run and 138 to 62 on another. The cost is that two test runs that share one run ID are judged as one. The caller must give each run its own run ID.
 
 Polling stops a closing reserve before the timeout. The reserve is a tenth of `--timeout`, at most 250 ms, and leaves time to start the process, write the report, and exit. A query that would run past that point is cut off there. Without the reserve, an inconclusive run on kind with `--timeout 15s` took 15003 ms of wall time. With it, the same run took 14380 ms.
+
+## Resolution and chance
+
+The verdict compares the counts exactly and does not ask how far chance moves them. A run of 100 requests per revision with `--max-delta-pp 0.5` passes when the candidate fails no request and is a regression when it fails one, so a flaky test request decides it. `compare` reports what the counts can tell apart and warns when they cannot tell the allowance apart. The warnings are fields of the report. They never change the status or the exit code, so a script that reads the exit code acts as before, and one that wants enough requests can fail on a non-empty `warnings`.
+
+The fields exist for `pass` and `regression` only. `inconclusive` judges no difference, so it has none.
+
+- `resolution_pp` is `100 / cn`, the change of `delta_pp` that one more failed candidate span makes. The candidate is the side whose failures count against the verdict, so its count sets the step.
+- `interval_pp` is the 95% Agresti-Caffo interval of the candidate rate minus the baseline rate, in points, cut to -100 and 100.
+- `allowance_below_resolution` is in `warnings` when `--max-delta-pp` is below `resolution_pp`. An allowance equal to it does not warn, because one failure then still passes.
+- `allowance_within_chance` is in `warnings` when the interval, cut to -100 and 100, holds a difference at most the allowance and a difference above it. An allowance at the lower end of the interval warns, because the lower end passes and the rest does not. An allowance at the upper end does not, because every difference in the interval passes. An allowance of 100 points or more never warns, because no difference is above it.
+
+### The interval
+
+With `b5` failures of `bn` baseline spans and `c5` of `cn` candidate spans, Agresti-Caffo adds one failure and one success to each side, `xb = b5 + 1` of `nb = bn + 2` and `xc = c5 + 1` of `nc = cn + 2`, and takes the Wald interval of the new counts:
+
+```text
+center = xc/nc - xb/nb
+half   = 1.96 * sqrt(xc*(nc - xc)/nc^3 + xb*(nb - xb)/nb^3)
+```
+
+| Interval | 0 of 100 against 0 of 100 | 0 of 10000 against 0 of 10000 | What an exact warning needs | Why not |
+| --- | --- | --- | --- | --- |
+| Wald | 0 to 0 | 0 to 0 | One square root | A side with no failure has no variance, so the run that most needs the warning gets none. Fagerland et al. advise against it. |
+| Agresti-Caffo | -2.70 to +2.70 | -0.028 to +0.028 | One square root | Chosen. |
+| Newcombe hybrid score | -3.70 to +3.70 | -0.038 to +0.038 | The ends of two Wilson intervals, each the root of a quadratic, inside another square root | Fagerland et al. prefer it, but an exact comparison of its ends needs nested squaring. |
+| Miettinen-Nurminen score | not computed | not computed | A root found by iteration | No closed form. |
+| Agresti-Min exact unconditional | not computed | not computed | A search over a nuisance parameter | Its cost grows with the counts, and a test run has hundreds to millions of spans. |
+
+Fagerland, Lydersen and Laake compared intervals for the difference of two independent binomial proportions and recommend Newcombe and Agresti-Caffo for samples above about 30 per group, with Agresti-Caffo slightly conservative, and advise against Wald. A test run has at least `--expected-per-revision` spans per side, usually 100 or more. Agresti-Caffo is the only recommended interval whose ends are one rational center and one square root of a rational, so the warning can be computed without rounding.
+
+### Exact arithmetic
+
+The allowance is `m / 10^s` points, so as a fraction of spans it is `m / D` with `D = 10^(s+2)`. `allowance_below_resolution` is `m * cn < D`, a product of two `u64` values in `u128`. `allowance_within_chance` needs the difference `A` of the center and the allowance over the common denominator `nc * nb * D`, and the variance `B` over `nc^3 * nb^3`:
+
+```text
+A = xc*nb*D - xb*nc*D - m*nc*nb
+B = xc*(nc - xc)*nb^3 + xb*(nb - xb)*nc^3
+warn when 625 * A^2 * nc * nb < 2401 * B * D^2, or when the two are equal and A > 0
+```
+
+`2401 / 625` is `1.96^2`. Both sides need at most 530 bits for `u64` counts and an allowance with 9 decimals, so `within_chance` multiplies in a fixed integer of nine 64-bit limbs. The comparison has no rounding. Only `resolution_pp` and `interval_pp` in the report are `f64` values, and the warnings do not read them. A property checks that `interval_pp` agrees with `allowance_within_chance` whenever the allowance is more than 10^-9 points from an end, and that `resolution_pp * cn` is 100.
+
+### Boundaries
+
+Each row is a unit test in `src/verdict.rs`.
+
+| Baseline | Candidate | Allowance | Warnings |
+| --- | --- | --- | --- |
+| 0 of 100 | 0 of 100 | 0.5 points | both |
+| 0 of 10000 | 0 of 10000 | 0.5 points | none |
+| 0 of 100 | 0 of 100 | 1 point, the resolution | `allowance_within_chance` |
+| 0 of 100 | 0 of 100 | 0.999999999 points | both |
+| 3 of 6 | 3 of 6 | 49 points, the upper end of the interval | none |
+| 3 of 6 | 3 of 6 | 48.999999999 points | `allowance_within_chance` |
+| 3 of 18 | 3 of 3 | 20.8 points, the lower end of the interval | both |
+| 3 of 18 | 3 of 3 | 20.799999999 points | `allowance_below_resolution` |
+| 0 of 1 | 1 of 1 | 100 points | none |
+| 0 of 1 | 1 of 1 | 99.999999999 points | both |
+
+A property compares both warnings with arithmetic in `i128` on counts up to 300 and allowances with up to four decimals, and draws allowances at both ends of the interval. Another sets the warnings of a verdict to every subset and checks that the status, the exit code, and every field of the report but `warnings` stay the same.
+
+### The table of the README
+
+[How many requests](../README.md#how-many-requests) gives, for a baseline rate and an allowance, the fewest requests per revision `n` at which a candidate with the same rate gets no warning, and every count above `n` gets none either. A side of `n` requests at the rate `r` has `floor(n * r)` failures, so the interval does not narrow evenly and a count can warn after a smaller one did not. A test in `src/verdict.rs` searches with `resolution`, checks a window of counts above the answer, writes the table, and fails when the README holds another one.
 
 ## The revisions command
 
@@ -800,4 +872,5 @@ A production collector often keeps error traces and drops most successful ones. 
 
 - Deployment and compatibility: [Deployment](https://kubernetes.io/docs/concepts/workloads/controllers/deployment/), [Downward API](https://kubernetes.io/docs/concepts/workloads/pods/downward-api/), [Kubernetes releases](https://kubernetes.io/releases/), [kind v0.33.0](https://github.com/kubernetes-sigs/kind/releases/tag/v0.33.0)
 - Collection and query: [OpenTelemetry Rust examples](https://github.com/open-telemetry/opentelemetry-rust/blob/main/examples/README.md), [HTTP span conventions](https://opentelemetry.io/docs/specs/semconv/http/http-spans/), [IMBH server](https://docs.rs/crate/imbh-server/0.9.0)
+- Intervals: M. W. Fagerland, S. Lydersen, and P. Laake, [Recommended confidence intervals for two independent binomial proportions](https://doi.org/10.1177/0962280211415469), Statistical Methods in Medical Research 24(2), 2015, pages 224 to 254. A. Agresti and B. Caffo, [Simple and effective confidence intervals for proportions and differences of proportions result from adding two successes and two failures](https://doi.org/10.1080/00031305.2000.10474560), The American Statistician 54(4), 2000, pages 280 to 288. R. G. Newcombe, [Interval estimation for the difference between independent proportions: comparison of eleven methods](https://doi.org/10.1002/(SICI)1097-0258(19980430)17:8%3C873::AID-SIM779%3E3.0.CO;2-I), Statistics in Medicine 17(8), 1998, pages 873 to 890.
 - Tests and agent use: [trace-diff](https://github.com/ahmed-hashim-pro/trace-diff) compares OTLP files and has pass and regression CI examples. The [Google Workspace CLI agent guide](https://github.com/googleworkspace/cli/blob/main/CONTEXT.md) is the model for call examples, schema lookup, and output limits.
