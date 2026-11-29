@@ -91,7 +91,7 @@
           "oneOf": [{ "type": "string", "pattern": "^[A-Za-z0-9._-]{1,63}$" }, { "type": "null" }]
         },
         "answered": {
-          "description": "The responses of the revision. With every span of the run in IMBH, compare observes this many spans of the revision.",
+          "description": "The responses of the revision. With every span of the run in the trace store, compare observes this many spans of the revision.",
           "type": "integer",
           "minimum": 1
         },
