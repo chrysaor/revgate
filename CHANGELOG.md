@@ -8,6 +8,10 @@ This file lists the notable changes in each release. The format follows [Keep a 
 
 - `revisions` lists the `pod-template-hash` values of a Deployment from its SERVER spans in IMBH, oldest first, with the spans observed, the 5xx responses, and the first and the last start time of each. It takes the optional filters `--run-id` and `--route`, sends one query, and calls no Kubernetes API. `schema revisions` prints the JSON Schema of its output, `schema/revisions.v1.json`.
 - `scripts/verify all` and `scripts/verify-kind all` check `revisions` against a real `imbhd` 0.9.0 and against the ReplicaSets of a paused rollout on kind.
+- `--imbh-url` accepts `https://`. revgate verifies the certificate and the host name with rustls and the Mozilla root certificates built into the binary, and no option turns the check off. A certificate that is not trusted, a certificate for another host, and a failed or stalled TLS handshake are `query_failed` with exit code 4, within `--timeout`.
+- `--imbh-ca-file <path>` and `REVGATE_IMBH_CA_FILE` name a PEM file of CA certificates that replace the built-in roots, for a proxy signed by a private CA. A file that cannot be read, is larger than 1 MiB, or holds no certificate is an argument error with exit code 2.
+- The default feature `tls` holds the TLS support. A build with `--no-default-features` has no TLS dependencies and rejects `https://` and `--imbh-ca-file` with exit code 2. `scripts/check.sh` lints that build and runs its rejection test.
+- `scripts/verify all` starts nginx 1.31.10 as a TLS proxy in front of `imbhd` with a CA that it creates with `openssl`, and checks a `pass` with the CA file and exit code 4 without it.
 
 ### Changed
 

@@ -198,6 +198,40 @@ Queries sent by hand with `curl` to the same image on 2026-11-29 showed more abo
 - `count(DISTINCT (hex(trace_id), hex(span_id)))` fails with `Only identifiers and literals are supported in tuples`.
 - `json_get_str(resource, '<missing key>')` is null, so `IS NOT NULL` is false and `IS NULL` is true for every span.
 
+## TLS
+
+`--imbh-url` accepts `https://` in the default build, because `imbhd` has no TLS of its own and is often reached through a proxy that terminates TLS. The default feature `tls` turns on the `rustls` feature of ureq 3.5.2: rustls 0.23 with the ring cryptography provider and the Mozilla root certificates of `webpki-roots` 1.0, compiled into the binary.
+
+- The CLI verifies the certificate chain and the host name. There is no option to turn the check off.
+- `--imbh-ca-file` names a PEM file of CA certificates, at most 1 MiB, that replaces the built-in roots. `imbh::CaCertificates::read` reads it while the arguments are parsed, so a file that cannot be read, is larger, does not parse as PEM, or holds no certificate is an argument error with exit code 2. The limit keeps a path such as `/dev/zero` from filling memory.
+- ureq 3.5.2 takes one `RootCerts` value per agent: specific certificates, the platform verifier, or the Mozilla roots. It cannot add certificates to the Mozilla roots or to the platform verifier. The CLI could merge the two only by building the Mozilla certificates from the `webpki-root-certs` crate into one specific list. It does not, because one proxy in front of one `imbhd` has one issuer. `curl --cacert` also replaces its roots.
+- `timeout_global` of ureq covers the TCP connect and the TLS handshake. A contract test holds a server that accepts the connection and never answers the handshake, and `compare --timeout 1s` ends with exit code 4 within 1.8 seconds.
+- A failed check is `query_failed` with exit code 4. `error` carries the message of rustls, such as `invalid peer certificate: UnknownIssuer`, `invalid peer certificate: BadSignature`, or a message with `not valid for name`.
+- A build with `--no-default-features` has no TLS crate in its dependency tree. It rejects `https://` and `--imbh-ca-file` with exit code 2, and the message says that the build has no TLS support.
+
+### Why rustls with ring
+
+The candidates were measured on 2026-11-29 in copies of the crate that differed only in the TLS setup, on macOS 26.6 on an Apple M3 Max with rustc 1.100.0. A crate count is the number of distinct packages in `cargo tree -e normal,build` for the target. The size is the `cargo build --release` binary for `aarch64-apple-darwin`, unstripped and stripped. The build time is a clean `cargo build --release --locked` with a new target directory and a warm crate cache, as CPU time (user plus system) and wall time, the median of 3 runs on a machine that other jobs shared, with a 1-minute load average between 28 and 38. The wall time varies by a few seconds between runs, and the CPU time by about one second. TLS adds about 22 s of CPU time and 4 s of wall time to a clean release build.
+
+| Setup | ureq features | Crates, macOS / Linux | `Cargo.lock` entries | Binary, unstripped / stripped | Clean build, CPU / wall | Licenses to add to `deny.toml` | Needs at build time |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| No TLS, before this change | none | 34 / 34 | 112 | 1.92 MB / 1.51 MB | 30.1 s / 9.5 s | none | Rust |
+| rustls, ring, Mozilla roots (chosen) | `rustls` | 49 / 49 | 135 | 3.54 MB / 2.82 MB | 52.5 s / 13.6 s | ISC, BSD-3-Clause, CDLA-Permissive-2.0 | Rust and the C compiler that links it |
+| rustls, ring, platform verifier | `rustls-no-provider`, `_ring`, `platform-verifier` | 54 / 51 | 158 | 3.54 MB / 2.80 MB | 54.1 s / 11.8 s | ISC, BSD-3-Clause | Rust and the C compiler that links it |
+| rustls, aws-lc-rs, Mozilla roots | `rustls-no-provider`, `rustls-webpki-roots`, and rustls with `aws_lc_rs` | 53 / 53 | 142 | 5.07 MB / 4.27 MB | 89.9 s / 26.1 s | ISC, BSD-3-Clause, CDLA-Permissive-2.0 | a C compiler, and CMake on some targets |
+| native-tls | `native-tls` | 54 / 56 | 140 | 2.24 MB / 1.77 MB | 39.5 s / 8.7 s | CDLA-Permissive-2.0 | OpenSSL headers and `pkg-config` on Linux |
+
+- **native-tls** links OpenSSL on Linux through `openssl-sys`. The release runners would need `libssl-dev` and `pkg-config`, and the binary would depend on the `libssl` of the machine that runs it. Its macOS binary is small because Security.framework is a system library.
+- **aws-lc-rs** compiles the C sources of AWS-LC. Its binary is 1.5 MB larger than ring, and its clean build took 1.7 times the CPU time and 1.9 times the wall time.
+- **The platform verifier** trusts the store of the system: the keychain on macOS and the files of `openssl-probe` on Linux. A verdict would then depend on the machine, and a CA in the system store would still be a separate setting from `--imbh-ca-file`, because ureq cannot combine them. Its `Cargo.lock` has 23 more entries than the chosen setup, among them `jni` for Android, `schannel` for Windows, and `security-framework` for macOS.
+- **ring** compiles C and assembly with the `cc` crate. On the three release targets that is the C compiler that already links Rust: `cc` from the GNU toolchain on Linux, and clang from the Xcode command line tools on macOS. It needs no CMake, Perl, NASM, or Go. In `rust:1.100.0-slim-trixie`, which has `cc` and no CMake or `pkg-config`, a release build succeeded for Linux ARM64 on an ARM64 host, and for Linux x86-64 with the cross compiler `gcc-x86-64-linux-gnu`.
+
+Every candidate built with Rust 1.85. The licenses that `deny.toml` adds for the chosen setup:
+
+- `ISC`: ring (`Apache-2.0 AND ISC`), `untrusted`, and `rustls-webpki`.
+- `BSD-3-Clause`: `subtle`, which rustls uses for constant-time comparison.
+- `CDLA-Permissive-2.0`: `webpki-roots`, the Mozilla root certificates as data.
+
 ## Reproduction test
 
 `scripts/verify-kind all` runs the test on kind. It creates a cluster from a pinned kind v0.33.0 node image, deploys `imbhd` 0.9.0 and the sample app from `deploy/kind/demo.yaml`, and runs the built CLI on the host against `imbhd` through a NodePort. The checkout Deployment has two replicas and a RollingUpdate with `maxSurge: 1` and `maxUnavailable: 0`.

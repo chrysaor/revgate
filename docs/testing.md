@@ -12,10 +12,10 @@ This document explains how `revgate` is tested: what each layer proves, what it 
 | Property tests | `mod properties` in `src/*.rs` | `cargo test --lib` | Rust |
 | Contract tests | `tests/compare.rs`, `tests/revisions.rs`, `tests/common/mod.rs` | `cargo test --tests` | Rust |
 | Mutation tests | `.cargo/mutants.toml` | `scripts/mutants.sh` | cargo-mutants 27.1.0 |
-| Real `imbhd` | `scripts/verify` | `scripts/verify all` | Docker, Python 3 |
+| Real `imbhd` | `scripts/verify` | `scripts/verify all` | Docker, Python 3, `openssl` |
 | Reproduction on kind | `scripts/verify-kind` | `scripts/verify-kind all` | Docker, Python 3, kind v0.33.0 |
 
-`scripts/check.sh` runs the static checks and the unit, property, and contract tests. CI runs every layer.
+`scripts/check.sh` runs the static checks and the unit, property, and contract tests, and checks the build without TLS. CI runs every layer.
 
 ### Static checks
 
@@ -52,23 +52,29 @@ A property does not prove that the SQL runs on IMBH, or that the lexer in the te
 
 The fake answers what the test tells it to. It does not prove that the SQL runs on IMBH or that IMBH returns rows in that shape.
 
+The fake can also listen behind TLS with rustls. The tests in `mod over_tls` create a CA and a server certificate with ECDSA P-256 keys from `ring` each time they run, so the repository holds no private key. They prove that `compare` judges an `https://` `imbhd` with `--imbh-ca-file` or `REVGATE_IMBH_CA_FILE`, that a certificate from another CA and a certificate for another host are exit code 4, that a server that never answers the TLS handshake still ends within `--timeout`, and that a CA file that cannot be read, is larger than 1 MiB, or holds no certificate is exit code 2. The certificates are built in the test with a small DER encoder, because `rcgen` needs the `time` crate, and every version of `time` without the advisory RUSTSEC-2026-0009 needs Rust 1.88, above the MSRV of 1.85.
+
 Six tests measure wall time, because the contract says the command ends within `--timeout`. They are the only tests that depend on the speed of the machine. Prefer a request count or the stdout object to a clock in a new test.
 
 ### Mutation tests
 
 [cargo-mutants](https://mutants.rs/) changes the code one small edit at a time, such as `<=` to `<` or a function body to `Ok(Default::default())`, and runs every unit, property, and contract test against each change. A change that no test notices is a missed mutant. It marks code whose behavior no test pins down.
 
-`scripts/mutants.sh` checks the cargo-mutants version, fixes `PROPTEST_RNG_SEED` so that two runs test the same cases, and runs `cargo mutants`. It exits with 0 when every viable mutant is caught, 2 when a mutant is missed, and 3 when a test timed out. A mutant gets at least 240 seconds of test time. A mutant that breaks polling makes each contract test wait for its own `--timeout` of 10 seconds, and on a runner with two cores the 23 tests of `tests/compare.rs` then take longer than the 30 seconds that cargo-mutants allows by default. Extra arguments go to `cargo mutants`, such as `--file src/verdict.rs` or `--in-diff git.diff`. The results are in `mutants.out/`.
+`scripts/mutants.sh` checks the cargo-mutants version, fixes `PROPTEST_RNG_SEED` so that two runs test the same cases, and runs `cargo mutants`. It exits with 0 when every viable mutant is caught, 2 when a mutant is missed, and 3 when a test timed out. A mutant gets at least 240 seconds of test time. A mutant that breaks polling makes each contract test wait for its own `--timeout` of 10 seconds, and on a runner with two cores the 28 tests of `tests/compare.rs` then take longer than the 30 seconds that cargo-mutants allows by default. Extra arguments go to `cargo mutants`, such as `--file src/verdict.rs` or `--in-diff git.diff`. The results are in `mutants.out/`.
 
-The rule is zero missed mutants. A missed mutant is fixed by a test that fails on it. Only an equivalent mutant, which behaves like the original code, is excluded, in `.cargo/mutants.toml` and in [the list below](#excluded-mutants).
+The rule is zero missed mutants. A missed mutant is fixed by a test that fails on it. Only an equivalent mutant, which behaves like the original code, is excluded, in `.cargo/mutants.toml` and in [the list below](#excluded-mutants). cargo-mutants builds the default features, so a mutant in code that only the build without TLS compiles is also excluded when that build does not compile the mutant.
 
 Mutation tests prove that the tests notice a change in behavior. They do not prove that the behavior is right.
 
 CI runs every mutant on every pull request and on `main`. A run takes about seven minutes on one machine, mostly in the contract tests that wait for a timeout. `--in-diff` would test only the mutants in changed lines, and would miss a mutant that survives because a test was changed or removed.
 
+### The build without TLS
+
+`scripts/check.sh` runs `cargo clippy --no-default-features` on every target and `cargo test --no-default-features --test compare without_tls`. The test proves that this build rejects `https://` and `--imbh-ca-file` with exit code 2 and says that it has no TLS support. The other contract tests use `http://` and run in the default build only.
+
 ### Real `imbhd`
 
-`scripts/verify all` starts `imbhd` 0.9.0 in Docker, sends spans over OTLP/HTTP, and runs the built CLI. It proves the SQL and the row parser against the server. [The design](design.md#what-scriptsverify-all-confirms-against-a-real-imbhd) lists the facts it confirmed.
+`scripts/verify all` starts `imbhd` 0.9.0 in Docker, sends spans over OTLP/HTTP, and runs the built CLI. It proves the SQL and the row parser against the server. It also starts `nginx:1.31.10-alpine-slim` on the same Docker network as a proxy that terminates TLS in front of `imbhd`, with a CA and a server certificate that `openssl` creates for the run. The journey `tls-private-ca` proves a `pass` through the proxy with `--imbh-ca-file`, and `tls-untrusted-ca` proves exit code 4 without it. The commands work with OpenSSL 3 on the Ubuntu runner and with LibreSSL 3.3.6, the `openssl` of macOS. [The design](design.md#what-scriptsverify-all-confirms-against-a-real-imbhd) lists the facts it confirmed.
 
 ### Reproduction on kind
 
@@ -93,6 +99,7 @@ While the repository is private, the macOS check runs only on a push to `main`, 
 | A field or a status in the output | A property in `src/report.rs`, a contract test in `tests/compare.rs` or `tests/revisions.rs`, and the schema of the command. |
 | An argument | A contract test in `tests/compare.rs` or `tests/revisions.rs` that runs the binary with it. |
 | Polling, the timeout, or the HTTP call | A contract test in `tests/compare.rs` with a fake `imbhd`. |
+| TLS or the CA file | A contract test in `mod over_tls` of `tests/compare.rs`, and a journey in `scripts/verify`. |
 | The SQL or row parsing | A property in `src/imbh.rs`, and a journey in `scripts/verify`. |
 | Rollouts, the sample app, or `deploy/kind/` | A journey in `scripts/verify-kind`. |
 
@@ -105,11 +112,12 @@ While the repository is private, the macOS check runs only on a push to `main`, 
 
 ## Excluded mutants
 
-`.cargo/mutants.toml` excludes one mutant.
+`.cargo/mutants.toml` excludes three mutants.
 
-| Mutant | Why it is equivalent |
+| Mutant | Why it is excluded |
 | --- | --- |
 | `src/imbh.rs`: replace `<` with `<=` in `poll` | The loop condition `Instant::now() + interval < deadline` and its `<=` form differ only when the sum equals the deadline to the nanosecond, which no test can arrange. The `<=` form then sleeps once more, finds no time left, and ends with the same observation. |
+| `src/imbh.rs`: replace `CaCertificates::read` with `Ok(Default::default())`, and `CaCertificates::trust` with `Default::default()` | The `read` and `trust` of the build without TLS are code that the default build does not compile, so no test of the default build reaches them. The build without TLS rejects both mutants, because `CaCertificates` is an empty enum there, and neither it nor `ConfigBuilder<AgentScope>` implements `Default`. The patterns also match `read` and `trust` of the default build, whose same mutants are unviable for the same reason. |
 
 ## Limits
 
