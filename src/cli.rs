@@ -6,8 +6,8 @@ use std::time::Duration;
 use clap::error::ErrorKind;
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 
-use crate::domain::{DeploymentName, MaxDeltaPp, Namespace, Revision, Route, RunId};
-use crate::imbh::{CaCertificates, DoctorQuery, RevisionQuery, SpanQuery};
+use crate::domain::{DeploymentName, MaxDeltaPp, Namespace, Revision, Route, RunId, TraceId};
+use crate::imbh::{CaCertificates, DoctorQuery, RevisionQuery, SpanQuery, TraceQuery};
 
 #[derive(Debug, Parser)]
 #[command(name = "revgate", version, about)]
@@ -24,6 +24,9 @@ pub enum Command {
     Revisions(RevisionsArgs),
     /// Check that the SERVER spans of a Deployment record what compare needs.
     Doctor(DoctorArgs),
+    /// Print the spans and exception messages of one trace, such as a trace ID from the
+    /// evidence of compare.
+    Trace(TraceArgs),
     /// Print the JSON Schema of a command's output.
     Schema {
         #[arg(value_enum)]
@@ -36,6 +39,7 @@ pub enum SchemaName {
     Compare,
     Revisions,
     Doctor,
+    Trace,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -230,6 +234,30 @@ impl DoctorArgs {
             deployment: self.deployment.clone(),
             run_id: self.run_id.clone(),
             route: self.route.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+pub struct TraceArgs {
+    /// The trace ID: 32 hexadecimal digits.
+    pub trace_id: TraceId,
+    /// Base URL of imbhd, starting with `http://` or `https://`.
+    #[arg(long, env = "REVGATE_IMBH_URL", default_value = DEFAULT_IMBH_URL, value_parser = parse_imbh_url)]
+    pub imbh_url: String,
+    /// PEM file of the CA certificates that an `https://` imbhd must chain to, at most 1 MiB.
+    /// They replace the Mozilla root certificates built into revgate.
+    #[arg(long, env = "REVGATE_IMBH_CA_FILE", value_name = "PATH", value_parser = CaCertificates::read)]
+    pub imbh_ca_file: Option<CaCertificates>,
+    /// Time limit for the whole command, such as `30s` or `2m`, at most `24h`.
+    #[arg(long, default_value = "30s", value_parser = parse_timeout)]
+    pub timeout: Duration,
+}
+
+impl TraceArgs {
+    pub fn trace_query(&self) -> TraceQuery {
+        TraceQuery {
+            trace_id: self.trace_id.clone(),
         }
     }
 }
