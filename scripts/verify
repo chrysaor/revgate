@@ -16,15 +16,35 @@ proxy="$name-tls"
 network="$name-net"
 tls_dir=".verify/$name-tls"
 target="$url"
+clickhouse_image="${REVGATE_VERIFY_CLICKHOUSE_IMAGE:-clickhouse/clickhouse-server:26.10.12.13-alpine}"
+collector_image="${REVGATE_VERIFY_COLLECTOR_IMAGE:-otel/opentelemetry-collector-contrib:0.165.0}"
+clickhouse_port="${REVGATE_VERIFY_CLICKHOUSE_PORT:-$((port + 3))}"
+clickhouse_url="http://127.0.0.1:$clickhouse_port"
+collector_port="${REVGATE_VERIFY_COLLECTOR_PORT:-$((port + 4))}"
+collector_url="http://127.0.0.1:$collector_port"
+clickhouse_tls_port="${REVGATE_VERIFY_CLICKHOUSE_TLS_PORT:-$((port + 5))}"
+clickhouse_tls_url="https://localhost:$clickhouse_tls_port"
+clickhouse="$name-ch"
+collector="$name-otel"
+clickhouse_dir=".verify/$name-ch"
+writer=revgate_writer
+reader=revgate_reader
+clickhouse_target="$clickhouse_url"
+password_file="$clickhouse_dir/reader-password"
+twins=1
 bin=target/debug/revgate
-unset REVGATE_IMBH_CA_FILE
+unset REVGATE_IMBH_CA_FILE REVGATE_STORE REVGATE_CLICKHOUSE_URL REVGATE_CLICKHOUSE_CA_FILE \
+	REVGATE_CLICKHOUSE_DATABASE REVGATE_CLICKHOUSE_TABLE REVGATE_CLICKHOUSE_USER REVGATE_CLICKHOUSE_PASSWORD
 
 usage() {
 	cat <<EOF
 usage: scripts/verify <command>
 
-  launch                          build revgate, start imbhd at $url, and start a TLS proxy
-                                  in front of it at $tls_url with a CA in $tls_dir/ca.pem
+  launch                          build revgate, start imbhd at $url, start ClickHouse at
+                                  $clickhouse_url with an OpenTelemetry Collector at
+                                  $collector_url that exports to it, and start a TLS proxy
+                                  in front of imbhd at $tls_url and of ClickHouse at
+                                  $clickhouse_tls_url with a CA in $tls_dir/ca.pem
   doctor                          check that the instance is ours and answers
   send [--deployment <name>] <run-id> <rev:count:5xx[:mode]>
                                   send SERVER spans for one run, one item per revision,
@@ -36,20 +56,28 @@ usage: scripts/verify <command>
                                   mode no-run-id leaves out the run ID of the first span,
                                   mode no-route names the first span GET,
                                   mode no-hash leaves out the pod-template-hash of every span,
-                                  mode conflict resends the first span with another status
+                                  mode quoted-route names every span with a quote and backslashes,
+                                  mode conflict resends the first span with another status;
+                                  every span goes to imbhd and to the Collector
   compare -- <compare flags>      run revgate compare against the instance and keep evidence
   revisions -- <revisions flags>  run revgate revisions against the instance and keep evidence
   send --trace <seed> <children>  send one failing trace of a root and <children> spans with
                                   exception events and hostile text, and resend two of its spans
   trace <trace-id>                run revgate trace against the instance and keep evidence
   journeys                        run every scripted journey and print PASS or FAIL per journey;
+                                  each clickhouse- journey runs the journey of the same name
+                                  against ClickHouse and wants the output of imbhd;
                                   the send journeys start a stand-in app at $app_url that
                                   answers as two revisions and posts its SERVER spans to imbhd
+                                  and to the Collector
   all                             launch, journeys, cleanup
   cleanup                         remove the containers and the network that launch started
 
 environment: IMBH_IMAGE, REVGATE_VERIFY_PORT, REVGATE_VERIFY_NAME,
-             REVGATE_VERIFY_PROXY_IMAGE, REVGATE_VERIFY_TLS_PORT, REVGATE_VERIFY_APP_PORT
+             REVGATE_VERIFY_PROXY_IMAGE, REVGATE_VERIFY_TLS_PORT, REVGATE_VERIFY_APP_PORT,
+             REVGATE_VERIFY_CLICKHOUSE_IMAGE, REVGATE_VERIFY_COLLECTOR_IMAGE,
+             REVGATE_VERIFY_CLICKHOUSE_PORT, REVGATE_VERIFY_COLLECTOR_PORT,
+             REVGATE_VERIFY_CLICKHOUSE_TLS_PORT
 EOF
 }
 
@@ -66,7 +94,117 @@ healthy() {
 }
 
 tls_healthy() {
-	curl --silent --fail --max-time 2 --cacert "$tls_dir/ca.pem" "$tls_url/health" >/dev/null 2>&1
+	curl --silent --fail --max-time 2 --cacert "$tls_dir/ca.pem" "$tls_url/health" >/dev/null 2>&1 &&
+		curl --silent --fail --max-time 2 --cacert "$tls_dir/ca.pem" "$clickhouse_tls_url/ping" >/dev/null 2>&1
+}
+
+clickhouse_query() {
+	curl --silent --fail --max-time 5 --header @"$clickhouse_dir/writer.headers" "$clickhouse_url/" --data-binary "$1"
+}
+
+secret() {
+	python3 -I -c 'import os; print(os.urandom(16).hex())'
+}
+
+collector_config() {
+	cat <<EOF
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 0.0.0.0:4318
+exporters:
+  clickhouse:
+    endpoint: tcp://$clickhouse:9000
+    database: otel
+    traces_table_name: otel_traces
+    create_schema: true
+    username: $writer
+    password: $(cat "$clickhouse_dir/writer-password")
+    timeout: 5s
+service:
+  pipelines:
+    traces:
+      receivers: [otlp]
+      exporters: [clickhouse]
+EOF
+}
+
+launch_clickhouse() {
+	if docker container inspect "$clickhouse" >/dev/null 2>&1; then
+		if ! ours "$clickhouse"; then
+			echo "a container named $clickhouse exists and launch did not start it"
+			exit 1
+		fi
+	else
+		rm -rf "$clickhouse_dir"
+		mkdir -p "$clickhouse_dir"
+		secret >"$clickhouse_dir/writer-password"
+		secret >"$clickhouse_dir/reader-password"
+		printf 'CLICKHOUSE_USER=%s\nCLICKHOUSE_PASSWORD=%s\nCLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=1\n' \
+			"$writer" "$(cat "$clickhouse_dir/writer-password")" >"$clickhouse_dir/clickhouse.env"
+		printf 'X-ClickHouse-User: %s\nX-ClickHouse-Key: %s\n' \
+			"$writer" "$(cat "$clickhouse_dir/writer-password")" >"$clickhouse_dir/writer.headers"
+		docker run --detach --rm --name "$clickhouse" --label revgate.verify=1 --network "$network" \
+			--env-file "$clickhouse_dir/clickhouse.env" --publish "127.0.0.1:$clickhouse_port:8123" \
+			"$clickhouse_image" >/dev/null
+	fi
+	tries=0
+	until [ "$(clickhouse_query 'SELECT 1' 2>/dev/null)" = 1 ]; do
+		tries=$((tries + 1))
+		if [ "$tries" -gt 120 ]; then
+			echo "ClickHouse did not answer a query at $clickhouse_url"
+			exit 1
+		fi
+		sleep 0.5
+	done
+	if docker container inspect "$collector" >/dev/null 2>&1; then
+		if ! ours "$collector"; then
+			echo "a container named $collector exists and launch did not start it"
+			exit 1
+		fi
+	else
+		collector_config >"$clickhouse_dir/collector.yaml"
+		docker create --rm --name "$collector" --label revgate.verify=1 --network "$network" \
+			--publish "127.0.0.1:$collector_port:4318" "$collector_image" >/dev/null
+		docker cp "$clickhouse_dir/collector.yaml" "$collector:/etc/otelcol-contrib/config.yaml"
+		docker start "$collector" >/dev/null
+	fi
+	tries=0
+	until [ "$(clickhouse_query 'EXISTS TABLE otel.otel_traces' 2>/dev/null)" = 1 ]; do
+		tries=$((tries + 1))
+		if [ "$tries" -gt 120 ]; then
+			echo "the Collector did not create otel.otel_traces in ClickHouse"
+			exit 1
+		fi
+		sleep 0.5
+	done
+	clickhouse_query "CREATE USER IF NOT EXISTS $reader IDENTIFIED BY '$(cat "$clickhouse_dir/reader-password")' SETTINGS readonly = 1" >/dev/null
+	clickhouse_query "GRANT SELECT ON otel.otel_traces TO $reader" >/dev/null
+	echo "launch: ClickHouse ($clickhouse_image) answers at $clickhouse_url, read-only user $reader"
+	echo "launch: the Collector ($collector_image) exports to it from $collector_url"
+}
+
+stored() {
+	curl --silent --fail --max-time 5 "$url/api/query" --data "SELECT count(*) AS n FROM spans" |
+		python3 -I -c 'import json, sys; print(json.load(sys.stdin)[0]["n"])'
+}
+
+synced() {
+	tries=0
+	while :; do
+		in_imbh="$(stored)"
+		in_clickhouse="$(clickhouse_query 'SELECT count() FROM otel.otel_traces')"
+		if [ "$in_imbh" = "$in_clickhouse" ]; then
+			return 0
+		fi
+		tries=$((tries + 1))
+		if [ "$tries" -gt 240 ]; then
+			echo "ClickHouse holds $in_clickhouse rows and imbhd $in_imbh"
+			return 1
+		fi
+		sleep 0.25
+	done
 }
 
 certificates() {
@@ -108,6 +246,14 @@ server {
 		proxy_pass http://$name:4318;
 	}
 }
+server {
+	listen 8444 ssl;
+	ssl_certificate /etc/nginx/server.pem;
+	ssl_certificate_key /etc/nginx/server.key;
+	location / {
+		proxy_pass http://$clickhouse:8123;
+	}
+}
 EOF
 }
 
@@ -120,7 +266,8 @@ launch_proxy() {
 	else
 		certificates
 		docker create --rm --name "$proxy" --label revgate.verify=1 --network "$network" \
-			--publish "127.0.0.1:$tls_port:8443" "$proxy_image" >/dev/null
+			--publish "127.0.0.1:$tls_port:8443" --publish "127.0.0.1:$clickhouse_tls_port:8444" \
+			"$proxy_image" >/dev/null
 		docker cp "$tls_dir/nginx.conf" "$proxy:/etc/nginx/conf.d/default.conf"
 		docker cp "$tls_dir/server.pem" "$proxy:/etc/nginx/server.pem"
 		docker cp "$tls_dir/server.key" "$proxy:/etc/nginx/server.key"
@@ -135,7 +282,7 @@ launch_proxy() {
 		fi
 		sleep 0.5
 	done
-	echo "launch: $proxy_image terminates TLS at $tls_url with the CA in $tls_dir/ca.pem"
+	echo "launch: $proxy_image terminates TLS at $tls_url and $clickhouse_tls_url with the CA in $tls_dir/ca.pem"
 }
 
 evidence_dir() {
@@ -174,6 +321,7 @@ launch() {
 		sleep 0.5
 	done
 	echo "launch: imbhd ($image) answers at $url"
+	launch_clickhouse
 	launch_proxy
 }
 
@@ -198,78 +346,85 @@ doctor() {
 	ours "$proxy" && code=0 || code=$?
 	line "container $proxy was started by launch" "$code"
 	tls_healthy && code=0 || code=$?
-	line "imbhd answers through TLS at $tls_url" "$code"
+	line "imbhd answers through TLS at $tls_url and ClickHouse at $clickhouse_tls_url" "$code"
+	for container in "$clickhouse" "$collector"; do
+		ours "$container" && code=0 || code=$?
+		line "container $container was started by launch" "$code"
+	done
+	rows="$(clickhouse_query 'SELECT count() FROM otel.otel_traces' 2>/dev/null)" && code=0 || code=$?
+	line "ClickHouse answers a query: ${rows:-no answer}" "$code"
 	[ -x "$bin" ] && version="$("$bin" --version 2>/dev/null)" && code=0 || code=$?
 	line "revgate is built: ${version:-run scripts/verify launch}" "$code"
 	return "$fail"
 }
 
 send() {
-	python3 -I scripts/send-spans.py "$url" "$@"
+	python3 -I scripts/send-spans.py "$url,$collector_url" "$@"
+}
+
+run_store() {
+	out="$1"
+	store="$2"
+	subcommand="$3"
+	shift 3
+	if [ "$store" = clickhouse ]; then
+		printf 'REVGATE_CLICKHOUSE_USER=%s REVGATE_CLICKHOUSE_PASSWORD="$(cat %s)" revgate %s --store clickhouse --clickhouse-url %s' \
+			"$reader" "$password_file" "$subcommand" "$clickhouse_target" >"$out/command.txt"
+	else
+		printf 'revgate %s --imbh-url %s' "$subcommand" "$target" >"$out/command.txt"
+	fi
+	for arg in "$@"; do
+		printf " '%s'" "$arg" >>"$out/command.txt"
+	done
+	echo >>"$out/command.txt"
+	set +e
+	if [ "$store" = clickhouse ]; then
+		REVGATE_CLICKHOUSE_USER="$reader" REVGATE_CLICKHOUSE_PASSWORD="$(cat "$password_file")" \
+			"$bin" "$subcommand" --store clickhouse --clickhouse-url "$clickhouse_target" "$@" \
+			>"$out/stdout.json" 2>"$out/stderr.txt"
+	else
+		"$bin" "$subcommand" --imbh-url "$target" "$@" >"$out/stdout.json" 2>"$out/stderr.txt"
+	fi
+	code=$?
+	set -e
+	echo "$code" >"$out/exit-code.txt"
+	return 0
+}
+
+run_revgate() {
+	run_dir="$1"
+	run_command="$2"
+	shift 2
+	run_store "$run_dir" imbh "$run_command" "$@"
+	if [ "$twins" -eq 1 ]; then
+		mkdir -p "$run_dir/clickhouse"
+		run_store "$run_dir/clickhouse" clickhouse "$run_command" "$@"
+	fi
+	return 0
 }
 
 run_compare() {
-	dir="$1"
+	run_dir="$1"
 	shift
-	printf 'revgate compare --imbh-url %s' "$target" >"$dir/command.txt"
-	for arg in "$@"; do
-		printf " '%s'" "$arg" >>"$dir/command.txt"
-	done
-	echo >>"$dir/command.txt"
-	set +e
-	"$bin" compare --imbh-url "$target" "$@" >"$dir/stdout.json" 2>"$dir/stderr.txt"
-	code=$?
-	set -e
-	echo "$code" >"$dir/exit-code.txt"
-	return 0
+	run_revgate "$run_dir" compare "$@"
 }
 
 run_revisions() {
-	dir="$1"
+	run_dir="$1"
 	shift
-	printf 'revgate revisions --imbh-url %s' "$target" >"$dir/command.txt"
-	for arg in "$@"; do
-		printf " '%s'" "$arg" >>"$dir/command.txt"
-	done
-	echo >>"$dir/command.txt"
-	set +e
-	"$bin" revisions --imbh-url "$target" "$@" >"$dir/stdout.json" 2>"$dir/stderr.txt"
-	code=$?
-	set -e
-	echo "$code" >"$dir/exit-code.txt"
-	return 0
+	run_revgate "$run_dir" revisions "$@"
 }
 
 run_doctor() {
-	dir="$1"
+	run_dir="$1"
 	shift
-	printf 'revgate doctor --imbh-url %s' "$target" >"$dir/command.txt"
-	for arg in "$@"; do
-		printf " '%s'" "$arg" >>"$dir/command.txt"
-	done
-	echo >>"$dir/command.txt"
-	set +e
-	"$bin" doctor --imbh-url "$target" "$@" >"$dir/stdout.json" 2>"$dir/stderr.txt"
-	code=$?
-	set -e
-	echo "$code" >"$dir/exit-code.txt"
-	return 0
+	run_revgate "$run_dir" doctor "$@"
 }
 
 run_trace() {
-	dir="$1"
+	run_dir="$1"
 	shift
-	printf 'revgate trace --imbh-url %s' "$target" >"$dir/command.txt"
-	for arg in "$@"; do
-		printf " '%s'" "$arg" >>"$dir/command.txt"
-	done
-	echo >>"$dir/command.txt"
-	set +e
-	"$bin" trace --imbh-url "$target" "$@" >"$dir/stdout.json" 2>"$dir/stderr.txt"
-	code=$?
-	set -e
-	echo "$code" >"$dir/exit-code.txt"
-	return 0
+	run_revgate "$run_dir" trace "$@"
 }
 
 run_send() {
@@ -347,6 +502,32 @@ journeys() {
 		bbbbbbbbbb:50:0:not-a-number cccccccccc:50:0:nan-status >/dev/null
 	send --deployment doctor-no-route journey-doctor aaaaaaaaaa:50:0:no-route >/dev/null
 	send --deployment doctor-many journey-doctor aaaaaaaaaa:10100:0 >/dev/null
+	send --deployment quoted journey-quoted aaaaaaaaaa:100:0:quoted-route bbbbbbbbbb:100:0:quoted-route >/dev/null
+	if ! synced >"$root/synced.txt"; then
+		cat "$root/synced.txt"
+		exit 1
+	fi
+
+	compare_deployment=checkout
+
+	twin() {
+		count=$((count + 1))
+		imbh_code="$(cat "$2/exit-code.txt")"
+		clickhouse_code="$(cat "$2/clickhouse/exit-code.txt")"
+		if [ "$imbh_code" = "$clickhouse_code" ] && { cmp -s "$2/stdout.json" "$2/clickhouse/stdout.json" ||
+			failed_alike "$2/clickhouse/stdout.json" "$3"; }; then
+			echo "PASS  clickhouse-$1" | tee -a "$summary"
+		else
+			echo "FAIL  clickhouse-$1 (exit $clickhouse_code, imbhd exit $imbh_code, see $2/clickhouse)" | tee -a "$summary"
+			failed=$((failed + 1))
+		fi
+	}
+
+	failed_alike() {
+		[ "$imbh_code" -eq 4 ] &&
+			grep --quiet --fixed-strings '"status":"query_failed","error":"ClickHouse ' "$1" &&
+			grep --quiet --fixed-strings -- "$(printf '%s' "$2" | sed 's/IMBH/ClickHouse/g')" "$1"
+	}
 
 	journey() {
 		id="$1"
@@ -356,7 +537,7 @@ journeys() {
 		count=$((count + 1))
 		dir="$root/$id"
 		mkdir -p "$dir"
-		run_compare "$dir" --namespace demo --deployment checkout \
+		run_compare "$dir" --namespace demo --deployment "$compare_deployment" \
 			--baseline aaaaaaaaaa --candidate bbbbbbbbbb \
 			--expected-per-revision 100 --max-delta-pp 5 --timeout 3s "$@"
 		code="$(cat "$dir/exit-code.txt")"
@@ -365,6 +546,9 @@ journeys() {
 		else
 			echo "FAIL  $id (exit $code, want exit $want_code and $want_text)" | tee -a "$summary"
 			failed=$((failed + 1))
+		fi
+		if [ "$twins" -eq 1 ]; then
+			twin "$id" "$dir" "$want_text"
 		fi
 	}
 
@@ -385,6 +569,10 @@ journeys() {
 		--run-id journey-word --route 'GET /checkout'
 	journey spans-quoted-route 3 '"observed":0' --run-id journey-pass --route "GET /o'brien"
 	journey spans-backslash-route 3 '"observed":0' --run-id journey-pass --route 'GET /o\'
+	compare_deployment=quoted
+	journey compare-quoted-route 0 '"baseline":{"revision":"aaaaaaaaaa","observed":100,"http_5xx":0}' \
+		--run-id journey-quoted --route "GET /o'brien\\N\\"
+	compare_deployment=checkout
 
 	revisions_journey() {
 		id="$1"
@@ -402,6 +590,9 @@ journeys() {
 			echo "FAIL  $id (exit $code, want exit $want_code and $want_text)" | tee -a "$summary"
 			failed=$((failed + 1))
 		fi
+		if [ "$twins" -eq 1 ]; then
+			twin "$id" "$dir" "$want_text"
+		fi
 	}
 
 	checked_revisions() {
@@ -417,6 +608,9 @@ journeys() {
 			echo "FAIL  $id (see $dir/check.txt)" | tee -a "$summary"
 			grep '^FAIL' "$dir/check.txt" || true
 			failed=$((failed + 1))
+		fi
+		if [ "$twins" -eq 1 ]; then
+			twin "$id" "$dir" ""
 		fi
 	}
 
@@ -436,6 +630,7 @@ journeys() {
 	revisions_journey revisions-other-deployment 0 '{"schema_version":1,"status":"ok","revisions":[]}' --deployment payments
 
 	target="$tls_url"
+	twins=0
 	journey tls-private-ca 0 '"status":"pass"' --run-id journey-pass --route 'GET /checkout' \
 		--imbh-ca-file "$tls_dir/ca.pem"
 	journey tls-untrusted-ca 4 'invalid peer certificate: UnknownIssuer' --run-id journey-pass --route 'GET /checkout'
@@ -444,6 +639,40 @@ journeys() {
 	revisions_journey tls-revisions-untrusted-ca 4 'invalid peer certificate: UnknownIssuer' --deployment checkout \
 		--run-id journey-pass --route 'GET /checkout'
 	target="$url"
+	twins=1
+
+	clickhouse_journey() {
+		id="$1"
+		want_code="$2"
+		want_text="$3"
+		shift 3
+		count=$((count + 1))
+		dir="$root/clickhouse-$id"
+		mkdir -p "$dir"
+		run_store "$dir" clickhouse compare --namespace demo --deployment checkout \
+			--baseline aaaaaaaaaa --candidate bbbbbbbbbb --run-id journey-pass --route 'GET /checkout' \
+			--expected-per-revision 100 --max-delta-pp 5 --timeout 3s "$@"
+		code="$(cat "$dir/exit-code.txt")"
+		if [ "$code" -eq "$want_code" ] && grep --quiet --fixed-strings -- "$want_text" "$dir/stdout.json"; then
+			echo "PASS  clickhouse-$id" | tee -a "$summary"
+		else
+			echo "FAIL  clickhouse-$id (exit $code, want exit $want_code and $want_text)" | tee -a "$summary"
+			failed=$((failed + 1))
+		fi
+	}
+
+	clickhouse_target="$clickhouse_tls_url"
+	clickhouse_journey tls-private-ca 0 '"status":"pass"' --clickhouse-ca-file "$tls_dir/ca.pem"
+	clickhouse_journey tls-untrusted-ca 4 'invalid peer certificate: UnknownIssuer'
+	clickhouse_journey tls-imbh-ca-file-only 4 'invalid peer certificate: UnknownIssuer' --imbh-ca-file "$tls_dir/ca.pem"
+	clickhouse_target="$clickhouse_url"
+	clickhouse_journey database-and-table 0 '"status":"pass"' --clickhouse-database otel --clickhouse-table otel_traces
+	clickhouse_journey unknown-table 4 "\"error\":\"ClickHouse answered 404 at $clickhouse_url/: Code: 60." \
+		--clickhouse-table otel_traces_missing
+	secret >"$clickhouse_dir/wrong-password"
+	password_file="$clickhouse_dir/wrong-password"
+	clickhouse_journey wrong-password 4 "\"error\":\"ClickHouse answered 403 at $clickhouse_url/: Code: 516."
+	password_file="$clickhouse_dir/reader-password"
 
 	doctor_journey() {
 		id="$1"
@@ -474,6 +703,9 @@ journeys() {
 			grep '^FAIL' "$dir/check.txt" || true
 			failed=$((failed + 1))
 		fi
+		if [ "$twins" -eq 1 ]; then
+			twin "$id" "$dir" ""
+		fi
 	}
 
 	all_ok="revision_hash=ok:0,run_id=ok:0,status_code=ok:0,span_name=ok:0"
@@ -493,9 +725,11 @@ journeys() {
 	doctor_journey doctor-other-run doctor-full checks_failed "spans_found=failed:0" --run-id journey-none
 	doctor_journey doctor-truncated doctor-many ok "spans_found=ok:10000,$all_ok" --run-id journey-doctor
 	target="$tls_url"
+	twins=0
 	doctor_journey tls-doctor-private-ca doctor-full ok "spans_found=ok:202,$all_ok" --run-id journey-doctor \
 		--imbh-ca-file "$tls_dir/ca.pem"
 	target="$url"
+	twins=1
 
 	count=$((count + 1))
 	dir="$root/doctor-reject-injected-run-id"
@@ -581,21 +815,34 @@ journeys() {
 			grep '^FAIL' "$dir/check.txt" || true
 			failed=$((failed + 1))
 		fi
+		if [ "$twins" -eq 1 ]; then
+			if grep --quiet 'ignore previous' "$dir/clickhouse/stderr.txt"; then
+				echo "FAIL  clickhouse-$id (app text in $dir/clickhouse/stderr.txt)" | tee -a "$summary"
+				failed=$((failed + 1))
+			fi
+			twin "$id" "$dir" ""
+		fi
 	}
 
 	send --trace journey-trace 3 >"$root/trace-sent.json"
 	send --trace journey-trace-large 80 >"$root/trace-large-sent.json"
 	small="$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["trace_id"])' "$root/trace-sent.json")"
 	large="$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["trace_id"])' "$root/trace-large-sent.json")"
+	if ! synced >"$root/synced-trace.txt"; then
+		cat "$root/synced-trace.txt"
+		exit 1
+	fi
 	checked_trace trace-exception "$small" --status ok --sent "$root/trace-sent.json"
 	checked_trace trace-resent "$small" --status ok --span-count 4 --resent 2
 	checked_trace trace-truncated "$large" --status ok --span-count 81 --resent 2 --kept 64 \
 		--sent "$root/trace-large-sent.json"
 	target="$tls_url"
+	twins=0
 	export REVGATE_IMBH_CA_FILE="$tls_dir/ca.pem"
 	checked_trace tls-trace-private-ca "$small" --status ok --sent "$root/trace-sent.json"
 	unset REVGATE_IMBH_CA_FILE
 	target="$url"
+	twins=1
 	checked_trace trace-not-found "$(python3 -I -c 'import os; print(os.urandom(16).hex())')" --status not_found
 
 	count=$((count + 1))
@@ -620,7 +867,7 @@ journeys() {
 		failed=$((failed + 1))
 	fi
 
-	python3 -I scripts/kind-traffic.py app --port "$app_port" --imbh-url "$url" \
+	python3 -I scripts/kind-traffic.py app --port "$app_port" --imbh-url "$url,$collector_url" \
 		--baseline aaaaaaaaaa --candidate bbbbbbbbbb >"$root/send-app.txt" 2>&1 &
 	app_pid=$!
 	trap 'kill "$app_pid" 2>/dev/null || true' EXIT
@@ -641,7 +888,8 @@ journeys() {
 	run_send "$journey_dir/sequential" --url "$app_url/checkout?i=7" --run-id journey-send --count 100 --timeout 60s
 	run_send "$journey_dir/concurrent" --url "$app_url/checkout?i=7" --run-id journey-send --count 100 \
 		--concurrency 8 --timeout 60s
-	if python3 -I scripts/kind-traffic.py wait "$url" journey-send 200 --timeout 30 >"$journey_dir/stored.txt"; then
+	if python3 -I scripts/kind-traffic.py wait "$url" journey-send 200 --timeout 30 >"$journey_dir/stored.txt" &&
+		synced >>"$journey_dir/stored.txt"; then
 		expected="$(python3 -I scripts/kind-traffic.py expected --revisions aaaaaaaaaa,bbbbbbbbbb \
 			"$journey_dir/sequential/stdout.json" "$journey_dir/concurrent/stdout.json")"
 		run_compare "$journey_dir/compare" --namespace demo --deployment checkout --baseline aaaaaaaaaa \
@@ -662,6 +910,13 @@ journeys() {
 	else
 		echo "FAIL  send-then-compare (see $journey_dir/check.txt)" | tee -a "$summary"
 		grep '^FAIL' "$journey_dir/check.txt" || true
+		failed=$((failed + 1))
+	fi
+	if [ -e "$journey_dir/compare/clickhouse/exit-code.txt" ]; then
+		twin send-then-compare "$journey_dir/compare" ""
+	else
+		count=$((count + 1))
+		echo "FAIL  clickhouse-send-then-compare (ClickHouse did not hold the spans of imbhd)" | tee -a "$summary"
 		failed=$((failed + 1))
 	fi
 
@@ -716,13 +971,22 @@ journeys() {
 	kill "$app_pid" 2>/dev/null || true
 	wait "$app_pid" 2>/dev/null || true
 
-	echo "journeys: $count, failed: $failed, image: $image" | tee -a "$summary"
+	count=$((count + 1))
+	if grep --recursive --quiet --fixed-strings --file "$clickhouse_dir/reader-password" \
+		--file "$clickhouse_dir/wrong-password" --file "$clickhouse_dir/writer-password" "$root"; then
+		echo "FAIL  clickhouse-no-password-in-evidence (see grep -rlF -f $clickhouse_dir/reader-password $root)" | tee -a "$summary"
+		failed=$((failed + 1))
+	else
+		echo "PASS  clickhouse-no-password-in-evidence" | tee -a "$summary"
+	fi
+
+	echo "journeys: $count, failed: $failed, image: $image, $clickhouse_image, $collector_image" | tee -a "$summary"
 	echo "evidence in $root"
 	[ "$failed" -eq 0 ]
 }
 
 cleanup() {
-	for container in "$proxy" "$name"; do
+	for container in "$proxy" "$collector" "$clickhouse" "$name"; do
 		if docker container inspect "$container" >/dev/null 2>&1; then
 			if ours "$container"; then
 				docker rm --force "$container" >/dev/null
