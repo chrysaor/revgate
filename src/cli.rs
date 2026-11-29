@@ -266,15 +266,15 @@ impl Cli {
     /// Parses the process arguments, exiting with code 2 on any argument error.
     pub fn parse_args() -> Self {
         let cli = Self::parse();
-        if let Command::Compare(args) = &cli.command {
-            if args.baseline == args.candidate {
-                Self::command()
-                    .error(
-                        ErrorKind::ArgumentConflict,
-                        "--baseline and --candidate must name different revisions",
-                    )
-                    .exit();
-            }
+        if let Command::Compare(args) = &cli.command
+            && args.baseline == args.candidate
+        {
+            Self::command()
+                .error(
+                    ErrorKind::ArgumentConflict,
+                    "--baseline and --candidate must name different revisions",
+                )
+                .exit();
         }
         cli
     }
