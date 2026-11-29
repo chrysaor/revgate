@@ -486,15 +486,15 @@ fn cluster_revisions(page: &mut Page, output: &ClusterRevisionsOutput) {
 fn check_fix(name: &str, attribute: Option<&str>) -> String {
     let attribute = attribute.unwrap_or_default();
     match name {
-        "spans_found" => "no SERVER span matched: check --namespace, --deployment, and --route, that the app exports its spans, and that the k8sattributes processor of the Collector sets k8s.namespace.name and k8s.deployment.name".to_owned(),
+        "spans_found" => "no SERVER span matched: check --namespace, --deployment, and --route, that the app exports its spans, and that the k8s_attributes processor of the Collector sets k8s.namespace.name and k8s.deployment.name".to_owned(),
         "revision_hash" => format!(
-            "set the resource attribute {attribute} to the pod-template-hash label of the Pod with the k8sattributes processor of the Collector, or name the attribute that holds the revision with --revision-attribute"
+            "set the resource attribute {attribute} to the pod-template-hash label of the Pod with the k8s_attributes processor of the Collector, or name the attribute that holds the revision with --revision-attribute"
         ),
         "run_id" => format!(
-            "copy the x-revgate-run-id header of each request to the span attribute {attribute} in the Collector, or name the attribute that holds the run ID with --run-id-attribute"
+            "copy the x-revgate-run-id header of each request to the string attribute {attribute}, with the transform processor of the Collector from the captured header http.request.header.x-revgate-run-id, or name the string attribute that holds the run ID with --run-id-attribute"
         ),
         "status_code" => format!(
-            "set {attribute} to a whole number from 100 to 599, or name the attribute that holds the status with --status-attribute"
+            "set {attribute} to a whole number from 100 to 599, or name the attribute that holds the status with --status-attribute, such as http.status_code of the older HTTP conventions"
         ),
         _ => "name each SERVER span {method} {route}, such as GET /checkout".to_owned(),
     }
@@ -1354,12 +1354,12 @@ mod tests {
                 "",
                 "  ok      spans_found    102 spans",
                 "  failed  revision_hash  51 failing",
-                "          fix     set the resource attribute k8s.pod.label.pod-template-hash to the pod-template-hash label of the Pod with the k8sattributes processor of the Collector, or name the attribute that holds the revision with --revision-attribute",
+                "          fix     set the resource attribute k8s.pod.label.pod-template-hash to the pod-template-hash label of the Pod with the k8s_attributes processor of the Collector, or name the attribute that holds the revision with --revision-attribute",
                 "          traces  4bf92f3577b34da6a3ce929d0e0e4736",
                 "                  1eb12c8ba6e46486ebf886a21d6887a7",
                 "  ok      run_id         0 failing",
                 "  failed  status_code    1 failing",
-                "          fix     set http.response.status_code to a whole number from 100 to 599, or name the attribute that holds the status with --status-attribute",
+                "          fix     set http.response.status_code to a whole number from 100 to 599, or name the attribute that holds the status with --status-attribute, such as http.status_code of the older HTTP conventions",
                 "          traces  0000000000000000000000000000000a",
                 "  failed  span_name      2 failing",
                 "          fix     name each SERVER span {method} {route}, such as GET /checkout",
@@ -1383,7 +1383,7 @@ mod tests {
             false,
         );
         assert!(
-            text.contains("\n          fix     copy the x-revgate-run-id header of each request to the span attribute revgate.run_id in the Collector, or name the attribute that holds the run ID with --run-id-attribute"),
+            text.contains("\n          fix     copy the x-revgate-run-id header of each request to the string attribute revgate.run_id, with the transform processor of the Collector from the captured header http.request.header.x-revgate-run-id, or name the string attribute that holds the run ID with --run-id-attribute"),
             "{text}"
         );
         assert!(!text.contains("next"), "{text}");
@@ -1406,7 +1406,7 @@ mod tests {
                 "\u{1b}[1;31mCHECKS FAILED\u{1b}[0m  1 of 1 check failed",
                 "",
                 "  \u{1b}[1;31mfailed\u{1b}[0m  spans_found  0 spans",
-                "          fix     no SERVER span matched: check --namespace, --deployment, and --route, that the app exports its spans, and that the k8sattributes processor of the Collector sets k8s.namespace.name and k8s.deployment.name",
+                "          fix     no SERVER span matched: check --namespace, --deployment, and --route, that the app exports its spans, and that the k8s_attributes processor of the Collector sets k8s.namespace.name and k8s.deployment.name",
             ])
         );
         let passing = Diagnosis {

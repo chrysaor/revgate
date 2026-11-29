@@ -192,11 +192,13 @@ pub struct StoreArgs {
     #[arg(skip)]
     pub clickhouse_login: Login,
     /// Resource attribute that holds the revision of a span, such as the `pod-template-hash`
-    /// label that the Collector `k8sattributes` processor adds to the spans of a Pod.
+    /// label that the Collector `k8s_attributes` processor adds to the spans of a Pod.
     #[arg(long, env = "REVGATE_REVISION_ATTRIBUTE", value_name = "NAME", default_value = REVISION_ATTRIBUTE)]
     pub revision_attribute: AttributeName,
-    /// Span attribute that holds the run ID of a request, a string.
-    #[arg(long, env = "REVGATE_RUN_ID_ATTRIBUTE", value_name = "NAME", default_value = RUN_ID_ATTRIBUTE)]
+    /// Span attribute that holds the run ID of a request, a string. A captured request header
+    /// such as http.request.header.x-revgate-run-id holds a list, so the Collector copies it to
+    /// a string attribute first.
+    #[arg(long, env = "REVGATE_RUN_ID_ATTRIBUTE", value_name = "NAME", default_value = RUN_ID_ATTRIBUTE, value_parser = parse_run_id_attribute)]
     pub run_id_attribute: AttributeName,
     /// Span attribute that holds the HTTP status code of a request, a number or a numeric
     /// string.
@@ -224,6 +226,21 @@ impl StoreArgs {
 const MAX_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
 
 const DURATION_UNITS: [(&str, u64); 4] = [("ms", 1), ("s", 1_000), ("m", 60_000), ("h", 3_600_000)];
+
+/// The prefix of the attributes in which OpenTelemetry instrumentation records a captured
+/// request header. Their value is a list of strings.
+const REQUEST_HEADER_PREFIX: &str = "http.request.header.";
+
+fn parse_run_id_attribute(value: &str) -> Result<AttributeName, String> {
+    if value.starts_with(REQUEST_HEADER_PREFIX) {
+        return Err(format!(
+            "an {REQUEST_HEADER_PREFIX}* attribute holds a list of strings and never equals --run-id: \
+             copy its first element to a string attribute such as {RUN_ID_ATTRIBUTE} with the \
+             transform processor of the Collector"
+        ));
+    }
+    value.parse()
+}
 
 /// Parses a whole number followed by one of `ms`, `s`, `m`, or `h`, such as
 /// `500ms` or `2m`.
