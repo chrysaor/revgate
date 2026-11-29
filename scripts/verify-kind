@@ -8,12 +8,16 @@ name="${REVGATE_KIND_NAME:-revgate-kind}"
 k8s="${REVGATE_KIND_K8S:-1.37.0}"
 imbh_port="${REVGATE_KIND_IMBH_PORT:-14329}"
 app_port="${REVGATE_KIND_APP_PORT:-14330}"
+java_port="${REVGATE_KIND_JAVA_PORT:-14331}"
 imbh_url="http://127.0.0.1:$imbh_port"
 app_url="http://127.0.0.1:$app_port"
+java_url="http://127.0.0.1:$java_port"
 node="$name-control-plane"
 kubeconfig="${TMPDIR:-/tmp}/revgate-kind-$name.kubeconfig"
 manifest=deploy/kind/demo.yaml
 app_image="$(sed -n 's/^ *image: \(revgate-checkout:.*\)$/\1/p' "$manifest")"
+collector_manifest=deploy/kind/collector.yaml
+java_image="$(sed -n 's/^ *image: \(revgate-spring-example:.*\)$/\1/p' "$collector_manifest")"
 app_version="$(sed -n 's/^version = "\(.*\)"$/\1/p' examples/checkout/Cargo.toml)"
 bin=target/debug/revgate
 cluster_bin=target/kubernetes/debug/revgate
@@ -32,16 +36,20 @@ usage() {
 	cat <<EOF
 usage: scripts/verify-kind <command>
 
-  launch     build revgate and the checkout image, create kind cluster $name (Kubernetes $k8s),
-             deploy imbhd at $imbh_url and checkout at $app_url
+  launch     build revgate, the checkout image, and the Spring Boot image, create kind cluster
+             $name (Kubernetes $k8s), deploy imbhd at $imbh_url and checkout at $app_url, and
+             deploy an OpenTelemetry Collector with the k8sattributes and transform processors
+             and the unchanged Spring Boot app checkout-java at $java_url
   doctor     check that the cluster is ours and that both services answer
   journeys   roll out revisions of checkout, send requests, judge them with revgate, read
              the exception of a failed request with revgate trace, and send the requests of
-             a paused rollout with revgate send alone
+             a paused rollout with revgate send alone, and judge two revisions of checkout-java
+             from the attributes that the Collector adds
   all        launch, journeys, cleanup
   cleanup    delete the kind cluster that launch created
 
-environment: REVGATE_KIND_K8S (1.37.0 or 1.35.8), REVGATE_KIND_NAME, REVGATE_KIND_IMBH_PORT, REVGATE_KIND_APP_PORT
+environment: REVGATE_KIND_K8S (1.37.0 or 1.35.8), REVGATE_KIND_NAME, REVGATE_KIND_IMBH_PORT, REVGATE_KIND_APP_PORT,
+             REVGATE_KIND_JAVA_PORT
 EOF
 }
 
@@ -89,6 +97,10 @@ app_answers() {
 		sed -n 's/^x-revgate-revision: *\([^[:space:]]*\).*$/\1/p' | grep .
 }
 
+java_answers() {
+	curl --silent --fail --max-time 2 --output /dev/null "$java_url/healthz" 2>/dev/null
+}
+
 wait_for() {
 	tries=0
 	until "$2" >/dev/null; do
@@ -114,6 +126,7 @@ launch() {
 	cargo build --quiet --locked
 	cargo build --quiet --locked --features kubernetes --target-dir target/kubernetes
 	docker build --quiet --tag "$app_image" examples/checkout >/dev/null
+	docker build --quiet --tag "$java_image" examples/spring-boot >/dev/null
 	if cluster_exists; then
 		if ! ours; then
 			echo "a kind cluster named $name exists and launch did not create it"
@@ -139,18 +152,25 @@ nodes:
       - containerPort: 30080
         hostPort: $app_port
         listenAddress: 127.0.0.1
+      - containerPort: 30081
+        hostPort: $java_port
+        listenAddress: 127.0.0.1
 EOF
 		kind create cluster --name "$name" --image "$node_image" --config "$cluster_config" \
 			--kubeconfig "$kubeconfig" --wait 180s
 		rm -f "$cluster_config"
 	fi
-	kind load docker-image "$app_image" --name "$name"
+	kind load docker-image "$app_image" "$java_image" --name "$name"
 	node_kubectl apply --filename - <"$manifest"
+	node_kubectl apply --filename - <"$collector_manifest"
 	node_kubectl --namespace demo rollout status deployment/imbhd --timeout=180s
 	node_kubectl --namespace demo rollout status deployment/checkout --timeout=180s
+	node_kubectl --namespace demo rollout status deployment/otel-collector --timeout=180s
+	node_kubectl --namespace demo rollout status deployment/checkout-java --timeout=180s
 	wait_for "imbhd at $imbh_url" imbh_answers
 	wait_for "checkout at $app_url" app_answers
-	echo "launch: kind cluster $name (Kubernetes $(server_version)) serves imbhd at $imbh_url and checkout at $app_url"
+	wait_for "checkout-java at $java_url" java_answers
+	echo "launch: kind cluster $name (Kubernetes $(server_version)) serves imbhd at $imbh_url, checkout at $app_url, and checkout-java at $java_url"
 }
 
 doctor() {
@@ -270,6 +290,76 @@ verdict() {
 	$traffic check --report "$root/$id/stdout.json" --exit-code "$root/$id/exit-code.txt" "$@" \
 		>"$root/$id/check.txt" && verdict_status=0 || verdict_status=$?
 	record "$id" "$verdict_status" "$root/$id"
+}
+
+java_revision() {
+	deployment_revision="$(node_kubectl --namespace demo get deployment checkout-java \
+		--output jsonpath='{.metadata.annotations.deployment\.kubernetes\.io/revision}')"
+	node_kubectl --namespace demo get replicasets --selector app=checkout-java --no-headers \
+		--output 'custom-columns=HASH:.metadata.labels.pod-template-hash,REVISION:.metadata.annotations.deployment\.kubernetes\.io/revision' |
+		awk -v want="$deployment_revision" '$2 == want { print $1 }'
+}
+
+roll_java() {
+	node_kubectl --namespace demo set env deployment/checkout-java FAIL_PERCENT="$1" >/dev/null
+	node_kubectl --namespace demo rollout status deployment/checkout-java --timeout=180s >>"$rollouts"
+	rolled="$(java_revision)"
+	node_kubectl --namespace demo wait pod --for=delete --selector "app=checkout-java,pod-template-hash!=$rolled" \
+		--timeout=120s >/dev/null
+	echo "$rolled"
+}
+
+collector_journey() {
+	id=kind-collector
+	run="$id-$suffix"
+	dir="$root/$id"
+	mkdir -p "$dir/baseline" "$dir/candidate" "$dir/compare" "$dir/doctor" "$dir/revisions"
+	baseline="$(java_revision)"
+	run_send "$dir/baseline" --url "$java_url/checkout?i=50" --run-id "$run" --count 100 --concurrency 4 --timeout 60s
+	candidate="$(roll_java 100)"
+	run_send "$dir/candidate" --url "$java_url/checkout?i=50" --run-id "$run" --count 100 --concurrency 4 --timeout 60s
+	node_kubectl --namespace demo get replicasets --selector app=checkout-java --show-labels >"$dir/replicasets.txt"
+	"$bin" compare --imbh-url "$imbh_url" --namespace demo --deployment checkout-java --route 'GET /checkout' \
+		--run-id "$run" --baseline "$baseline" --candidate "$candidate" --expected-per-revision 100 --timeout 60s \
+		>"$dir/compare/stdout.json" 2>"$dir/compare/stderr.txt" && echo 0 >"$dir/compare/exit-code.txt" ||
+		echo "$?" >"$dir/compare/exit-code.txt"
+	"$bin" doctor --imbh-url "$imbh_url" --namespace demo --deployment checkout-java --route 'GET /checkout' \
+		--run-id "$run" --timeout 30s \
+		>"$dir/doctor/stdout.json" 2>"$dir/doctor/stderr.txt" && echo 0 >"$dir/doctor/exit-code.txt" ||
+		echo "$?" >"$dir/doctor/exit-code.txt"
+	"$bin" revisions --imbh-url "$imbh_url" --namespace demo --deployment checkout-java --route 'GET /checkout' \
+		--run-id "$run" --timeout 30s \
+		>"$dir/revisions/stdout.json" 2>"$dir/revisions/stderr.txt" && echo 0 >"$dir/revisions/exit-code.txt" ||
+		echo "$?" >"$dir/revisions/exit-code.txt"
+	python3 -I - "$dir" "$baseline" "$candidate" >"$dir/check.txt" <<'PY' && collector_status=0 || collector_status=$?
+import json, sys
+dir, baseline, candidate = sys.argv[1:4]
+failures = 0
+def expect(ok, text):
+    global failures
+    print(("PASS  " if ok else "FAIL  ") + text)
+    failures += not ok
+def read(name):
+    return json.load(open(f"{dir}/{name}/stdout.json")), int(open(f"{dir}/{name}/exit-code.txt").read())
+for side in ("baseline", "candidate"):
+    sent, code = read(side)
+    expect(code == 0 and sent["status"] == "ok", f"send of the {side} answered every request: exit {code}")
+compare, code = read("compare")
+expect(code == 1 and compare["status"] == "regression", f"compare reports regression with exit 1: {compare['status']}, exit {code}")
+expect(compare.get("baseline") == {"revision": baseline, "observed": 100, "http_5xx": 0},
+       f"the baseline {baseline} is 100 spans without a 5xx: {compare.get('baseline')}")
+expect(compare.get("candidate") == {"revision": candidate, "observed": 100, "http_5xx": 100},
+       f"the candidate {candidate} is 100 spans of 5xx: {compare.get('candidate')}")
+doctor, code = read("doctor")
+expect(code == 0 and doctor["status"] == "ok", f"doctor passes every check: {doctor['status']}, exit {code}")
+expect([c["name"] for c in doctor["checks"]] == ["spans_found", "revision_hash", "run_id", "status_code", "span_name"],
+       "doctor ran every check")
+revisions, code = read("revisions")
+expect(code == 0 and [r["revision"] for r in revisions["revisions"]] == [baseline, candidate],
+       f"revisions lists the pod-template-hash labels of both ReplicaSets, oldest first: {revisions.get('revisions')}")
+sys.exit(1 if failures else 0)
+PY
+	record "$id" "$collector_status" "$dir"
 }
 
 restore_rollout() {
@@ -496,6 +586,8 @@ journeys() {
 	node_kubectl --namespace demo rollout status deployment/checkout --timeout=180s >>"$rollouts"
 	retire_others "$candidate"
 	describe_state "resumed: $candidate finished its rollout"
+
+	collector_journey
 
 	echo "journeys: $count, failed: $failed, kubernetes: $(server_version), node image: $node_image" | tee -a "$summary"
 	echo "evidence in $root"
