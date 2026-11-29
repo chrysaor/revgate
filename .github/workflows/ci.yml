@@ -51,7 +51,7 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install 1.95 --profile minimal
-      - run: cargo +1.95 check --all-targets --locked
+      - run: cargo +1.95 check --all-targets --locked --all-features
 
   package:
     runs-on: ubuntu-latest
