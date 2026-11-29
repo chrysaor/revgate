@@ -24,12 +24,14 @@ scripts/verify launch
 
 Launch builds `target/debug/revgate` and starts `ghcr.io/moriyoshi/imbh:0.9.0` as the container `revgate-verify`, published at `http://127.0.0.1:14319`. Ready means that `imbhd` answered a query on the `spans` table, and the command prints `launch: imbhd (...) answers at ...`. The container starts with no spans. A second `launch` reuses the running container.
 
-Requirements: `cargo`, a running Docker daemon, `curl`, and `python3`.
+Launch also creates a CA and a server certificate for `localhost` with `openssl` in `.verify/revgate-verify-tls/`, and starts `nginx:1.31.10-alpine-slim` as the container `revgate-verify-tls`, which terminates TLS at `https://localhost:14320` and passes requests to `imbhd`. Both containers join the Docker network `revgate-verify-net`. Ready means that `curl --cacert` reached `/health` through the proxy, and the command prints `launch: nginx:... terminates TLS at ...`. The TLS port is the `imbhd` port plus one unless `REVGATE_VERIFY_TLS_PORT` sets it.
+
+Requirements: `cargo`, a running Docker daemon, `curl`, `openssl`, and `python3`.
 
 Two instances can run side by side. Give each its own name and port:
 
 ```sh
-REVGATE_VERIFY_NAME=revgate-verify-2 REVGATE_VERIFY_PORT=14320 scripts/verify launch
+REVGATE_VERIFY_NAME=revgate-verify-2 REVGATE_VERIFY_PORT=14321 scripts/verify launch
 ```
 
 Pass the same variables to every later command. `IMBH_IMAGE` selects another `imbhd` version.
@@ -56,7 +58,7 @@ REVGATE_KIND_NAME=revgate-kind-2 REVGATE_KIND_IMBH_PORT=14339 REVGATE_KIND_APP_P
 scripts/verify doctor
 ```
 
-Doctor is read-only. It checks that Docker answers, that the container carries the label that `launch` sets, that `imbhd` is healthy and answers a query, and that the binary is built. It exits 0 only when every line reads `ok`. Run it first whenever a result looks wrong. A `FAIL` on the label line means that another process owns the container name. Do not drive that container.
+Doctor is read-only. It checks that Docker answers, that both containers carry the label that `launch` sets, that `imbhd` is healthy and answers a query, that `imbhd` answers through the TLS proxy, and that the binary is built. It exits 0 only when every line reads `ok`. Run it first whenever a result looks wrong. A `FAIL` on the label line means that another process owns the container name. Do not drive that container.
 
 `scripts/verify-kind doctor` checks Docker, kind v0.33.0, that the cluster exists and its node carries the label `revgate.verify=kind` that `launch` sets, that the node runs the requested Kubernetes version, that `imbhd` and checkout answer through the mapped ports, and that the binary is built. The checkout line names the revision that answered.
 
@@ -92,7 +94,7 @@ Run every scripted journey:
 scripts/verify journeys
 ```
 
-It prints `PASS` or `FAIL` per journey and ends with `journeys: 21, failed: 0, image: ...`. The journeys are the features in `features/`. `scripts/verify all` runs `launch`, `journeys`, and `cleanup` in one step, and CI runs it on every pull request.
+It prints `PASS` or `FAIL` per journey and ends with `journeys: 23, failed: 0, image: ...`. The journeys are the features in `features/`. `scripts/verify all` runs `launch`, `journeys`, and `cleanup` in one step, and CI runs it on every pull request.
 
 ### On kind
 
@@ -147,7 +149,7 @@ Proof standards:
 scripts/verify cleanup
 ```
 
-Cleanup removes the container that `launch` started. It refuses to remove a container without the launch label. It keeps `.verify/`. The image stays cached. Remove it with `docker image rm ghcr.io/moriyoshi/imbh:0.9.0` if you need the space.
+Cleanup removes the two containers and the network that `launch` started. It refuses to remove a container or a network without the launch label. It keeps `.verify/`. The image stays cached. Remove it with `docker image rm ghcr.io/moriyoshi/imbh:0.9.0` if you need the space.
 
 `scripts/verify-kind cleanup` deletes the kind cluster only when its node carries the label `revgate.verify=kind`, and it leaves any other cluster alone. Confirm with `kind get clusters`. The images `revgate-checkout:0.1.0` and `kindest/node` stay cached.
 
