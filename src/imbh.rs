@@ -5,8 +5,8 @@ use std::time::Duration;
 use serde::de::DeserializeOwned;
 
 use crate::diagnosis::ObservedSpans;
-use crate::domain::{ServerSpan, TimedSpan};
-use crate::rows::{self, Event, ObservedRow, Row, STATUS_CODE_ATTRIBUTE, TimedRow, TraceRow};
+use crate::domain::{AttributeName, AttributeNames, ServerSpan, TimedSpan};
+use crate::rows::{self, Event, ObservedRow, Row, TimedRow, TraceRow};
 use crate::store::{
     self, CaCertificates, DOCTOR_ROW_LIMIT, DoctorQuery, QueryError, RevisionQuery, SpanQuery,
     TraceQuery, TraceStore,
@@ -19,21 +19,43 @@ fn sql_literal(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
 }
 
+fn revision_column(attributes: &AttributeNames) -> String {
+    format!(
+        "json_get_str(resource, {})",
+        sql_literal(attributes.revision.as_str())
+    )
+}
+
+fn run_id_column(attributes: &AttributeNames) -> String {
+    format!(
+        "json_get_str(attributes, {})",
+        sql_literal(attributes.run_id.as_str())
+    )
+}
+
+fn status_column(attributes: &AttributeNames) -> String {
+    format!(
+        "json_get_num(attributes, {})",
+        sql_literal(attributes.status.as_str())
+    )
+}
+
 impl SpanQuery {
     /// The SQL of this query for `imbhd`.
-    pub fn imbh_sql(&self) -> String {
-        let revision = "json_get_str(resource, 'k8s.pod.label.pod-template-hash')";
+    pub fn imbh_sql(&self, attributes: &AttributeNames) -> String {
+        let revision = revision_column(attributes);
         format!(
             "SELECT hex(trace_id) AS trace_id, hex(span_id) AS span_id, {revision} AS revision, \
-             json_get_num(attributes, {status}) AS http_status \
+             {status} AS http_status \
              FROM spans \
              WHERE kind = 'SERVER' \
              AND name = {route} \
              AND json_get_str(resource, 'k8s.namespace.name') = {namespace} \
              AND json_get_str(resource, 'k8s.deployment.name') = {deployment} \
-             AND json_get_str(attributes, 'revgate.run_id') = {run_id} \
+             AND {run_id_column} = {run_id} \
              AND {revision} IN ({baseline}, {candidate})",
-            status = sql_literal(STATUS_CODE_ATTRIBUTE),
+            status = status_column(attributes),
+            run_id_column = run_id_column(attributes),
             route = sql_literal(self.route.as_str()),
             namespace = sql_literal(self.namespace.as_str()),
             deployment = sql_literal(self.deployment.as_str()),
@@ -46,24 +68,25 @@ impl SpanQuery {
 
 impl RevisionQuery {
     /// The SQL of this query for `imbhd`.
-    pub fn imbh_sql(&self) -> String {
-        let revision = "json_get_str(resource, 'k8s.pod.label.pod-template-hash')";
+    pub fn imbh_sql(&self, attributes: &AttributeNames) -> String {
+        let revision = revision_column(attributes);
         let mut sql = format!(
             "SELECT hex(trace_id) AS trace_id, hex(span_id) AS span_id, {revision} AS revision, \
-             json_get_num(attributes, {status}) AS http_status, \
+             {status} AS http_status, \
              arrow_cast(start_time, 'Int64') AS start_ns \
              FROM spans \
              WHERE kind = 'SERVER' \
              AND json_get_str(resource, 'k8s.namespace.name') = {namespace} \
              AND json_get_str(resource, 'k8s.deployment.name') = {deployment} \
              AND {revision} IS NOT NULL",
-            status = sql_literal(STATUS_CODE_ATTRIBUTE),
+            status = status_column(attributes),
             namespace = sql_literal(self.namespace.as_str()),
             deployment = sql_literal(self.deployment.as_str()),
         );
         if let Some(run_id) = &self.run_id {
             sql.push_str(&format!(
-                " AND json_get_str(attributes, 'revgate.run_id') = {}",
+                " AND {} = {}",
+                run_id_column(attributes),
                 sql_literal(run_id.as_str())
             ));
         }
@@ -83,13 +106,10 @@ const REVISION_CHARS: usize = 64;
 
 impl DoctorQuery {
     /// The SQL of this query for `imbhd`.
-    pub fn imbh_sql(&self) -> String {
-        let revision = "json_get_str(resource, 'k8s.pod.label.pod-template-hash')";
-        let run_id = "json_get_str(attributes, 'revgate.run_id')";
-        let status = format!(
-            "json_get_num(attributes, {})",
-            sql_literal(STATUS_CODE_ATTRIBUTE)
-        );
+    pub fn imbh_sql(&self, attributes: &AttributeNames) -> String {
+        let revision = revision_column(attributes);
+        let run_id = run_id_column(attributes);
+        let status = status_column(attributes);
         let mut sql = format!(
             "SELECT hex(trace_id) AS trace_id, hex(span_id) AS span_id, \
              left(name, {NAME_CHARS}) AS name, \
@@ -122,15 +142,16 @@ impl DoctorQuery {
 
 impl TraceQuery {
     /// The SQL of this query for `imbhd`.
-    pub fn imbh_sql(&self) -> String {
+    pub fn imbh_sql(&self, attributes: &AttributeNames) -> String {
         format!(
             "SELECT hex(trace_id) AS trace_id, hex(span_id) AS span_id, \
              hex(parent_span_id) AS parent_span_id, name, kind, service, \
              arrow_cast(start_time, 'Int64') AS start_ns, duration_ns, status_code, status_message, \
-             json_get_num(attributes, {status}) AS http_status, \
-             json_get_str(resource, 'k8s.pod.label.pod-template-hash') AS revision, events \
+             {status} AS http_status, \
+             {revision} AS revision, events \
              FROM spans WHERE trace_id = X'{trace_id}'",
-            status = sql_literal(STATUS_CODE_ATTRIBUTE),
+            status = status_column(attributes),
+            revision = revision_column(attributes),
             trace_id = self.trace_id.as_str(),
         )
     }
@@ -142,13 +163,13 @@ fn decode_rows<R: DeserializeOwned>(body: &str) -> Result<Vec<R>, QueryError> {
 }
 
 /// Parses a `/api/query` response body of `SpanQuery::imbh_sql` with `rows::spans`.
-pub fn parse_spans(body: &str) -> Result<Vec<ServerSpan>, QueryError> {
-    rows::spans(STORE, decode_rows::<Row>(body)?)
+pub fn parse_spans(status: &AttributeName, body: &str) -> Result<Vec<ServerSpan>, QueryError> {
+    rows::spans(STORE, status, decode_rows::<Row>(body)?)
 }
 
 /// Parses a `/api/query` response body of `RevisionQuery::imbh_sql` with `rows::timed_spans`.
-pub fn parse_timed_spans(body: &str) -> Result<Vec<TimedSpan>, QueryError> {
-    rows::timed_spans(STORE, decode_rows::<TimedRow>(body)?)
+pub fn parse_timed_spans(status: &AttributeName, body: &str) -> Result<Vec<TimedSpan>, QueryError> {
+    rows::timed_spans(STORE, status, decode_rows::<TimedRow>(body)?)
 }
 
 /// Parses a `/api/query` response body of `DoctorQuery::imbh_sql` with `rows::observed_spans`.
@@ -169,25 +190,32 @@ fn events(text: Option<String>) -> Result<Vec<Event>, String> {
 }
 
 /// Parses a `/api/query` response body of `TraceQuery::imbh_sql` with `rows::trace_spans`.
-pub fn parse_trace_spans(body: &str) -> Result<Vec<TraceSpan>, QueryError> {
+pub fn parse_trace_spans(status: &AttributeName, body: &str) -> Result<Vec<TraceSpan>, QueryError> {
     rows::trace_spans(
         STORE,
+        status,
         decode_rows::<TraceRow<Option<String>>>(body)?,
         events,
     )
 }
 
-/// The client of one `imbhd`.
+/// The client of one `imbhd`, and the attributes of its spans that hold what revgate reads.
 pub struct Client {
     agent: ureq::Agent,
     endpoint: String,
+    attributes: AttributeNames,
 }
 
 impl Client {
-    pub fn new(base_url: &str, ca_certificates: Option<&CaCertificates>) -> Self {
+    pub fn new(
+        base_url: &str,
+        ca_certificates: Option<&CaCertificates>,
+        attributes: AttributeNames,
+    ) -> Self {
         Self {
             agent: store::agent(ca_certificates),
             endpoint: format!("{}/api/query", base_url.trim_end_matches('/')),
+            attributes,
         }
     }
 
@@ -207,7 +235,8 @@ impl TraceStore for Client {
     }
 
     fn spans(&self, query: &SpanQuery, timeout: Duration) -> Result<Vec<ServerSpan>, QueryError> {
-        parse_spans(&self.post(&query.imbh_sql(), timeout)?)
+        let body = self.post(&query.imbh_sql(&self.attributes), timeout)?;
+        parse_spans(&self.attributes.status, &body)
     }
 
     fn timed_spans(
@@ -215,7 +244,8 @@ impl TraceStore for Client {
         query: &RevisionQuery,
         timeout: Duration,
     ) -> Result<Vec<TimedSpan>, QueryError> {
-        parse_timed_spans(&self.post(&query.imbh_sql(), timeout)?)
+        let body = self.post(&query.imbh_sql(&self.attributes), timeout)?;
+        parse_timed_spans(&self.attributes.status, &body)
     }
 
     fn observed_spans(
@@ -223,7 +253,7 @@ impl TraceStore for Client {
         query: &DoctorQuery,
         timeout: Duration,
     ) -> Result<ObservedSpans, QueryError> {
-        parse_observed_spans(&self.post(&query.imbh_sql(), timeout)?)
+        parse_observed_spans(&self.post(&query.imbh_sql(&self.attributes), timeout)?)
     }
 
     fn trace_spans(
@@ -231,8 +261,14 @@ impl TraceStore for Client {
         query: &TraceQuery,
         timeout: Duration,
     ) -> Result<Vec<TraceSpan>, QueryError> {
-        parse_trace_spans(&self.post(&query.imbh_sql(), timeout)?)
+        let body = self.post(&query.imbh_sql(&self.attributes), timeout)?;
+        parse_trace_spans(&self.attributes.status, &body)
     }
+}
+
+#[cfg(test)]
+fn status_attribute() -> AttributeName {
+    AttributeNames::default().status
 }
 
 #[cfg(test)]
@@ -272,7 +308,7 @@ mod tests {
             row(&"b".repeat(32), &"2".repeat(16), "rev", Value::from(200.0)),
         ])
         .to_string();
-        let spans = parse_spans(&body).unwrap();
+        let spans = parse_spans(&status_attribute(), &body).unwrap();
         let got: Vec<(&str, u16)> = spans
             .iter()
             .map(|s| (s.trace_id.as_str(), s.http_status.code()))
@@ -290,7 +326,7 @@ mod tests {
     fn a_row_with_a_status_outside_100_to_599_is_an_error() {
         for status in [0.0, 99.0, 600.0, 700.0, 65535.0, 70000.0, -1.0, 1e300] {
             assert!(
-                parse_spans(&one_row(Value::from(status))).is_err(),
+                parse_spans(&status_attribute(), &one_row(Value::from(status))).is_err(),
                 "status {status} was accepted"
             );
         }
@@ -300,7 +336,7 @@ mod tests {
     fn a_status_that_is_not_a_whole_number_is_an_error() {
         for status in [500.5, 99.5, 599.9, 200.000_001] {
             assert!(
-                parse_spans(&one_row(Value::from(status))).is_err(),
+                parse_spans(&status_attribute(), &one_row(Value::from(status))).is_err(),
                 "status {status} was accepted"
             );
         }
@@ -308,11 +344,11 @@ mod tests {
 
     #[test]
     fn a_row_without_a_status_code_is_an_error() {
-        assert!(parse_spans(&one_row(Value::Null)).is_err());
+        assert!(parse_spans(&status_attribute(), &one_row(Value::Null)).is_err());
         let body = serde_json::json!([{
             "trace_id": "a".repeat(32), "span_id": "1".repeat(16), "revision": "rev"
         }]);
-        assert!(parse_spans(&body.to_string()).is_err());
+        assert!(parse_spans(&status_attribute(), &body.to_string()).is_err());
     }
 
     fn timed_body(start_ns: Value) -> String {
@@ -334,7 +370,9 @@ mod tests {
         ])
         .to_string();
         assert_eq!(
-            parse_spans(&body).unwrap_err().to_string(),
+            parse_spans(&status_attribute(), &body)
+                .unwrap_err()
+                .to_string(),
             format!(
                 "IMBH row 1: trace_id {} span_id {} has revision other and status 503, \
                  and an earlier row of the same span has revision rev and status 200",
@@ -352,7 +390,9 @@ mod tests {
         earlier["start_ns"] = Value::from(1_795_920_847_224_467_000i64);
         let body = Value::Array(vec![earlier, later]).to_string();
         assert_eq!(
-            parse_timed_spans(&body).unwrap_err().to_string(),
+            parse_timed_spans(&status_attribute(), &body)
+                .unwrap_err()
+                .to_string(),
             format!(
                 "IMBH row 1: trace_id {} span_id {} has revision rev, status 503, \
                  and start time 2026-11-29T02:54:07.224467001Z, \
@@ -366,8 +406,11 @@ mod tests {
 
     #[test]
     fn a_timed_row_keeps_its_span_and_its_start_time() {
-        let spans =
-            parse_timed_spans(&timed_body(Value::from(1_795_920_847_224_467_001i64))).unwrap();
+        let spans = parse_timed_spans(
+            &status_attribute(),
+            &timed_body(Value::from(1_795_920_847_224_467_001i64)),
+        )
+        .unwrap();
         assert_eq!(spans.len(), 1);
         assert_eq!(spans[0].span.trace_id.as_str(), "a".repeat(32));
         assert_eq!(spans[0].span.http_status.code(), 503);
@@ -385,11 +428,11 @@ mod tests {
             Value::from("1795920847224467001"),
         ] {
             assert!(
-                parse_timed_spans(&timed_body(start_ns.clone())).is_err(),
+                parse_timed_spans(&status_attribute(), &timed_body(start_ns.clone())).is_err(),
                 "{start_ns}"
             );
         }
-        assert!(parse_timed_spans(&one_row(Value::from(200.0))).is_err());
+        assert!(parse_timed_spans(&status_attribute(), &one_row(Value::from(200.0))).is_err());
     }
 
     #[test]
@@ -403,7 +446,8 @@ mod tests {
             let mut row = row(&"a".repeat(32), &"1".repeat(16), "rev", status.clone());
             row["start_ns"] = Value::from(1);
             assert!(
-                parse_timed_spans(&Value::Array(vec![row]).to_string()).is_err(),
+                parse_timed_spans(&status_attribute(), &Value::Array(vec![row]).to_string())
+                    .is_err(),
                 "{status}"
             );
         }
@@ -465,6 +509,15 @@ mod properties {
 
     pub(super) fn token<T: FromStr<Err = String> + std::fmt::Debug>() -> impl Strategy<Value = T> {
         "[A-Za-z0-9._-]{1,63}".prop_map(|s| s.parse().unwrap())
+    }
+
+    pub(super) fn attribute_names() -> impl Strategy<Value = AttributeNames> {
+        let name = || "[A-Za-z0-9./_-]{1,40}".prop_map(|s| s.parse::<AttributeName>().unwrap());
+        (name(), name(), name()).prop_map(|(revision, run_id, status)| AttributeNames {
+            revision,
+            run_id,
+            status,
+        })
     }
 
     pub(super) fn route() -> impl Strategy<Value = Route> {
@@ -555,7 +608,7 @@ mod properties {
     }
 
     fn observe(body: &str) -> (Vec<(TraceId, SpanId, u16)>, Observation) {
-        let spans = parse_spans(body).unwrap();
+        let spans = parse_spans(&status_attribute(), body).unwrap();
         let mut keys: Vec<(TraceId, SpanId, u16)> = spans
             .iter()
             .map(|s| (s.trace_id.clone(), s.span_id.clone(), s.http_status.code()))
@@ -668,21 +721,25 @@ mod properties {
         }
 
         #[test]
-        fn the_sql_outside_its_literals_does_not_depend_on_the_arguments(query in span_query()) {
-            let (skeleton, literals) = split_literals(&query.imbh_sql()).unwrap();
-            let (reference, _) = split_literals(&reference_query().imbh_sql()).unwrap();
+        fn the_sql_outside_its_literals_does_not_depend_on_the_arguments(
+            query in span_query(),
+            names in attribute_names(),
+        ) {
+            let (skeleton, literals) = split_literals(&query.imbh_sql(&names)).unwrap();
+            let (reference, _) =
+                split_literals(&reference_query().imbh_sql(&AttributeNames::default())).unwrap();
             prop_assert_eq!(skeleton, reference);
-            let revision_key = "k8s.pod.label.pod-template-hash";
+            let revision_key = names.revision.as_str();
             let expected = [
                 revision_key,
-                STATUS_CODE_ATTRIBUTE,
+                names.status.as_str(),
                 "SERVER",
                 query.route.as_str(),
                 "k8s.namespace.name",
                 query.namespace.as_str(),
                 "k8s.deployment.name",
                 query.deployment.as_str(),
-                "revgate.run_id",
+                names.run_id.as_str(),
                 query.run_id.as_str(),
                 revision_key,
                 query.baseline.as_str(),
@@ -693,13 +750,13 @@ mod properties {
 
         #[test]
         fn parse_spans_never_panics_on_any_text(bytes in proptest::collection::vec(any::<u8>(), 0..300)) {
-            let _ = parse_spans(&String::from_utf8_lossy(&bytes));
+            let _ = parse_spans(&status_attribute(), &String::from_utf8_lossy(&bytes));
         }
 
         #[test]
         fn parse_spans_never_panics_on_any_json(value in any_row()) {
-            let _ = parse_spans(&value.to_string());
-            let _ = parse_spans(&Value::Array(vec![value]).to_string());
+            let _ = parse_spans(&status_attribute(), &value.to_string());
+            let _ = parse_spans(&status_attribute(), &Value::Array(vec![value]).to_string());
         }
 
         #[test]
@@ -718,7 +775,7 @@ mod properties {
                     (Just(conflict), Just(rows).prop_shuffle())
                 }),
         ) {
-            let error = parse_spans(&Value::Array(rows).to_string()).unwrap_err().to_string();
+            let error = parse_spans(&status_attribute(), &Value::Array(rows).to_string()).unwrap_err().to_string();
             let (trace_id, span_id) = ids(&conflict);
             prop_assert!(error.contains(&trace_id) && error.contains(&span_id), "{}", error);
         }
@@ -741,19 +798,21 @@ mod properties {
         #[test]
         fn the_revision_sql_outside_its_literals_depends_only_on_the_filters_given(
             query in revision_query(),
+            names in attribute_names(),
         ) {
-            let (skeleton, literals) = split_literals(&query.imbh_sql()).unwrap();
+            let (skeleton, literals) = split_literals(&query.imbh_sql(&names)).unwrap();
             let reference = RevisionQuery {
                 run_id: query.run_id.as_ref().map(|_| "smoke-42".parse().unwrap()),
                 route: query.route.as_ref().map(|_| "GET /checkout".parse().unwrap()),
                 ..reference_revision_query()
             };
-            let (reference_skeleton, _) = split_literals(&reference.imbh_sql()).unwrap();
+            let (reference_skeleton, _) =
+                split_literals(&reference.imbh_sql(&AttributeNames::default())).unwrap();
             prop_assert_eq!(skeleton, reference_skeleton);
-            let revision_key = "k8s.pod.label.pod-template-hash";
+            let revision_key = names.revision.as_str();
             let mut expected = vec![
                 revision_key,
-                STATUS_CODE_ATTRIBUTE,
+                names.status.as_str(),
                 "Int64",
                 "SERVER",
                 "k8s.namespace.name",
@@ -763,7 +822,7 @@ mod properties {
                 revision_key,
             ];
             if let Some(run_id) = &query.run_id {
-                expected.extend(["revgate.run_id", run_id.as_str()]);
+                expected.extend([names.run_id.as_str(), run_id.as_str()]);
             }
             if let Some(route) = &query.route {
                 expected.push(route.as_str());
@@ -773,8 +832,8 @@ mod properties {
 
         #[test]
         fn parse_timed_spans_never_panics_on_any_json(value in any_row()) {
-            let _ = parse_timed_spans(&value.to_string());
-            let _ = parse_timed_spans(&Value::Array(vec![value]).to_string());
+            let _ = parse_timed_spans(&status_attribute(), &value.to_string());
+            let _ = parse_timed_spans(&status_attribute(), &Value::Array(vec![value]).to_string());
         }
 
         #[test]
@@ -791,8 +850,8 @@ mod properties {
             let mut row = row;
             row["start_ns"] = start_ns;
             let body = Value::Array(vec![row]).to_string();
-            let plain = parse_spans(&body);
-            match parse_timed_spans(&body) {
+            let plain = parse_spans(&status_attribute(), &body);
+            match parse_timed_spans(&status_attribute(), &body) {
                 Ok(timed) => {
                     prop_assert!(whole, "{}", body);
                     let spans: Vec<ServerSpan> = timed.into_iter().map(|t| t.span).collect();
@@ -810,7 +869,7 @@ mod properties {
             }),
         ) {
             let once: Vec<Value> = spans.iter().map(|s| timed_row(s, false)).collect();
-            let parsed = parse_timed_spans(&Value::Array(once).to_string()).unwrap();
+            let parsed = parse_timed_spans(&status_attribute(), &Value::Array(once).to_string()).unwrap();
             prop_assert_eq!(parsed.len(), spans.len());
             let mut want: Vec<(String, String, i64)> =
                 spans.iter().map(|s| { let (t, p) = ids(&s.0); (t, p, s.1) }).collect();
@@ -820,7 +879,7 @@ mod properties {
                 .map(|t| (t.span.trace_id.as_str().to_owned(), t.span.span_id.as_str().to_owned(), t.start_time.unix_nanos()))
                 .collect();
             prop_assert_eq!(got, want);
-            prop_assert_eq!(parse_timed_spans(&Value::Array(resent).to_string()).unwrap(), parsed);
+            prop_assert_eq!(parse_timed_spans(&status_attribute(), &Value::Array(resent).to_string()).unwrap(), parsed);
         }
 
         #[test]
@@ -844,7 +903,7 @@ mod properties {
                     (Just(span), Just(rows).prop_shuffle())
                 }),
         ) {
-            let error = parse_timed_spans(&Value::Array(rows).to_string()).unwrap_err().to_string();
+            let error = parse_timed_spans(&status_attribute(), &Value::Array(rows).to_string()).unwrap_err().to_string();
             let (trace_id, span_id) = ids(&conflict);
             prop_assert!(error.contains(&trace_id) && error.contains(&span_id), "{}", error);
         }
@@ -891,7 +950,11 @@ mod properties {
         };
         let skeletons: BTreeSet<String> = [plain, with_run, with_route, with_both]
             .iter()
-            .map(|q| split_literals(&q.imbh_sql()).unwrap().0)
+            .map(|q| {
+                split_literals(&q.imbh_sql(&AttributeNames::default()))
+                    .unwrap()
+                    .0
+            })
             .collect();
         assert_eq!(skeletons.len(), 4);
     }
@@ -1103,7 +1166,7 @@ mod doctor_tests {
             route: Some("GET /checkout".parse().unwrap()),
         };
         assert_eq!(
-            query.imbh_sql(),
+            query.imbh_sql(&AttributeNames::default()),
             "SELECT hex(trace_id) AS trace_id, hex(span_id) AS span_id, \
              left(name, 513) AS name, \
              left(json_get_str(resource, 'k8s.pod.label.pod-template-hash'), 64) AS revision, \
@@ -1134,7 +1197,7 @@ mod doctor_properties {
     use proptest::test_runner::Config;
     use serde_json::{Value, json};
 
-    use super::properties::{any_row, near_row, route, split_literals, token};
+    use super::properties::{any_row, attribute_names, near_row, route, split_literals, token};
     use super::*;
 
     use crate::domain::{HttpStatus, Revision, SpanId, TraceId};
@@ -1204,21 +1267,26 @@ mod doctor_properties {
         #![proptest_config(config())]
 
         #[test]
-        fn the_doctor_sql_outside_its_literals_depends_only_on_the_filters_given(query in doctor_query()) {
-            let (skeleton, literals) = split_literals(&query.imbh_sql()).unwrap();
+        fn the_doctor_sql_outside_its_literals_depends_only_on_the_filters_given(
+            query in doctor_query(),
+            names in attribute_names(),
+        ) {
+            let (skeleton, literals) = split_literals(&query.imbh_sql(&names)).unwrap();
             let reference = DoctorQuery {
                 namespace: "demo".parse().unwrap(),
                 deployment: "checkout".parse().unwrap(),
                 run_id: query.run_id.as_ref().map(|_| "smoke-42".parse().unwrap()),
                 route: query.route.as_ref().map(|_| "GET /checkout".parse().unwrap()),
             };
-            prop_assert_eq!(skeleton, split_literals(&reference.imbh_sql()).unwrap().0);
-            let revision_key = "k8s.pod.label.pod-template-hash";
+            prop_assert_eq!(
+                skeleton,
+                split_literals(&reference.imbh_sql(&AttributeNames::default())).unwrap().0
+            );
             let mut expected = vec![
-                revision_key,
-                "revgate.run_id",
-                STATUS_CODE_ATTRIBUTE,
-                STATUS_CODE_ATTRIBUTE,
+                names.revision.as_str(),
+                names.run_id.as_str(),
+                names.status.as_str(),
+                names.status.as_str(),
                 "SERVER",
                 "k8s.namespace.name",
                 query.namespace.as_str(),
@@ -1229,7 +1297,7 @@ mod doctor_properties {
                 expected.push(route.as_str());
             }
             if let Some(run_id) = &query.run_id {
-                expected.extend(["revgate.run_id", "revgate.run_id", run_id.as_str()]);
+                expected.extend([names.run_id.as_str(), names.run_id.as_str(), run_id.as_str()]);
             }
             prop_assert_eq!(literals, expected.into_iter().map(str::to_owned).collect::<Vec<_>>());
         }
@@ -1250,7 +1318,7 @@ mod doctor_properties {
             row["name"] = Value::from(name);
             row["has_run_id"] = Value::from(has_run_id);
             let body = Value::Array(vec![row]).to_string();
-            if let Ok(spans) = parse_spans(&body) {
+            if let Ok(spans) = parse_spans(&status_attribute(), &body) {
                 let observed = parse_observed_spans(&body).unwrap();
                 let kept: Vec<(TraceId, SpanId, Option<Revision>, Option<HttpStatus>)> = observed
                     .spans
@@ -1368,7 +1436,7 @@ mod trace_tests {
     }
 
     fn parse(rows: Vec<Value>) -> Result<Vec<TraceSpan>, QueryError> {
-        parse_trace_spans(&Value::Array(rows).to_string())
+        parse_trace_spans(&status_attribute(), &Value::Array(rows).to_string())
     }
 
     fn with(mut row: Value, key: &str, value: Value) -> Value {
@@ -1382,7 +1450,7 @@ mod trace_tests {
             trace_id: TRACE.parse().unwrap(),
         };
         assert_eq!(
-            query.imbh_sql(),
+            query.imbh_sql(&AttributeNames::default()),
             "SELECT hex(trace_id) AS trace_id, hex(span_id) AS span_id, \
              hex(parent_span_id) AS parent_span_id, name, kind, service, \
              arrow_cast(start_time, 'Int64') AS start_ns, duration_ns, status_code, status_message, \
@@ -1645,7 +1713,7 @@ mod trace_properties {
                 }).prop_shuffle())
             }),
         ) {
-            prop_assert_eq!(parse_trace_spans(&Value::Array(rows).to_string()).unwrap(), sorted(&spans));
+            prop_assert_eq!(parse_trace_spans(&status_attribute(), &Value::Array(rows).to_string()).unwrap(), sorted(&spans));
         }
 
         #[test]
@@ -1677,7 +1745,7 @@ mod trace_properties {
                     (Just(spans[pick].clone()), Just(rows).prop_shuffle())
                 }),
         ) {
-            let error = parse_trace_spans(&Value::Array(rows).to_string()).unwrap_err().to_string();
+            let error = parse_trace_spans(&status_attribute(), &Value::Array(rows).to_string()).unwrap_err().to_string();
             prop_assert!(error.contains(span.trace_id.as_str()) && error.contains(span.span_id.as_str()), "{}", error);
             prop_assert!(error.contains("an earlier row of the same span"), "{}", error);
         }
@@ -1691,18 +1759,18 @@ mod trace_properties {
             key in prop_oneof![Just("events"), Just("kind"), Just("status_code"), Just("duration_ns"), Just("name"), Just("revision")],
             replacement in prop_oneof![Just(Value::Null), any::<i64>().prop_map(Value::from), any::<String>().prop_map(Value::from), Just(json!("[{\"name\":\"exception\",\"attributes\":[]}]"))],
         ) {
-            let _ = parse_trace_spans(&value.to_string());
+            let _ = parse_trace_spans(&status_attribute(), &value.to_string());
             let mut changed = value;
             if let Some(row) = changed.as_array_mut().and_then(|rows| rows.first_mut()) {
                 row[key] = replacement;
             }
-            let _ = parse_trace_spans(&changed.to_string());
+            let _ = parse_trace_spans(&status_attribute(), &changed.to_string());
         }
 
         #[test]
         fn the_trace_sql_differs_only_in_the_trace_id(id in "[0-9a-fA-F]{32}") {
-            let sql = TraceQuery { trace_id: id.parse().unwrap() }.imbh_sql();
-            let reference = TraceQuery { trace_id: "0123456789abcdef0123456789abcdef".parse().unwrap() }.imbh_sql();
+            let sql = TraceQuery { trace_id: id.parse().unwrap() }.imbh_sql(&AttributeNames::default());
+            let reference = TraceQuery { trace_id: "0123456789abcdef0123456789abcdef".parse().unwrap() }.imbh_sql(&AttributeNames::default());
             let lower = id.to_ascii_lowercase();
             prop_assert_eq!(sql.replace(&lower, "ID"), reference.replace("0123456789abcdef0123456789abcdef", "ID"));
             prop_assert!(sql.ends_with(&format!("WHERE trace_id = X'{lower}'")), "{}", sql);

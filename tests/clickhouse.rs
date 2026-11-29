@@ -173,8 +173,11 @@ fn every_value_reaches_clickhouse_as_a_query_parameter_and_none_in_the_sql() {
         ("database", "otel"),
         ("deployment", "checkout"),
         ("namespace", "demo"),
+        ("revision_attribute", "k8s.pod.label.pod-template-hash"),
         ("route", "GET /checkout"),
         ("run_id", "smoke-42"),
+        ("run_id_attribute", "revgate.run_id"),
+        ("status_attribute", "http.response.status_code"),
         ("table", "otel_traces"),
     ]
     .map(|(k, v)| (k.to_owned(), v.to_owned()))
@@ -187,7 +190,17 @@ fn every_value_reaches_clickhouse_as_a_query_parameter_and_none_in_the_sql() {
         "{:?}",
         query.url_fields
     );
-    for value in [BASELINE, CANDIDATE, "otel", "demo", "smoke-42", "/checkout"] {
+    for value in [
+        BASELINE,
+        CANDIDATE,
+        "otel",
+        "demo",
+        "smoke-42",
+        "/checkout",
+        "pod-template-hash",
+        "revgate.run_id",
+        "http.response.status_code",
+    ] {
         assert!(
             !query.sql.contains(value),
             "{value} is in the SQL: {}",
@@ -202,6 +215,43 @@ fn every_value_reaches_clickhouse_as_a_query_parameter_and_none_in_the_sql() {
         );
     }
     assert!(query.sql.ends_with(" FORMAT JSON"), "{}", query.sql);
+}
+
+#[test]
+fn the_attribute_flags_reach_clickhouse_as_query_parameters() {
+    let fake = clickhouse(
+        rows(BASELINE, 100, 0)
+            .into_iter()
+            .chain(rows(CANDIDATE, 100, 0))
+            .collect(),
+    );
+    let mut args = compare_args(&fake.url);
+    args.extend(
+        [
+            "--revision-attribute",
+            "k8s.pod.label.app.kubernetes.io/version",
+            "--status-attribute",
+            "status",
+        ]
+        .map(String::from),
+    );
+
+    let output = run(
+        &args,
+        &[("REVGATE_RUN_ID_ATTRIBUTE", "test.run".to_owned())],
+    );
+
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let query = &fake.clickhouse_queries()[0];
+    assert_eq!(
+        query.param("revision_attribute"),
+        Some("k8s.pod.label.app.kubernetes.io/version")
+    );
+    assert_eq!(query.param("run_id_attribute"), Some("test.run"));
+    assert_eq!(query.param("status_attribute"), Some("status"));
+    for name in ["app.kubernetes.io", "test.run", "'status'"] {
+        assert!(!query.sql.contains(name), "{name}: {}", query.sql);
+    }
 }
 
 #[test]
@@ -554,7 +604,10 @@ fn revisions_reads_clickhouse_with_the_filters_as_parameters() {
             ("database", "otel"),
             ("deployment", "checkout"),
             ("namespace", "demo"),
+            ("revision_attribute", "k8s.pod.label.pod-template-hash"),
             ("run_id", "smoke-42"),
+            ("run_id_attribute", "revgate.run_id"),
+            ("status_attribute", "http.response.status_code"),
             ("table", "otel_traces"),
         ]
         .map(|(k, v)| (k.to_owned(), v.to_owned()))

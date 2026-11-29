@@ -79,6 +79,70 @@ impl FromStr for Identifier {
     }
 }
 
+/// The key of a span or resource attribute: 1 to 255 ASCII letters, digits, `.`, `_`, `-`,
+/// and `/`, such as `http.response.status_code` or a label key with a prefix,
+/// `k8s.pod.label.app.kubernetes.io/version`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttributeName(String);
+
+impl AttributeName {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl FromStr for AttributeName {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        if value.is_empty() || value.len() > 255 {
+            return Err("an attribute name must be 1 to 255 characters long".to_owned());
+        }
+        if !value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/'))
+        {
+            return Err("an attribute name may only contain [A-Za-z0-9._/-]".to_owned());
+        }
+        Ok(Self(value.to_owned()))
+    }
+}
+
+impl fmt::Display for AttributeName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// The attributes of a SERVER span that hold what revgate reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttributeNames {
+    /// The resource attribute that holds the revision.
+    pub revision: AttributeName,
+    /// The span attribute that holds the run ID.
+    pub run_id: AttributeName,
+    /// The span attribute that holds the HTTP status code.
+    pub status: AttributeName,
+}
+
+/// The resource attribute of the revision unless `--revision-attribute` names another.
+pub const REVISION_ATTRIBUTE: &str = "k8s.pod.label.pod-template-hash";
+/// The span attribute of the run ID unless `--run-id-attribute` names another.
+pub const RUN_ID_ATTRIBUTE: &str = "revgate.run_id";
+/// The span attribute of the HTTP status unless `--status-attribute` names another.
+pub const STATUS_ATTRIBUTE: &str = "http.response.status_code";
+
+impl Default for AttributeNames {
+    fn default() -> Self {
+        let name = |value: &str| AttributeName(value.to_owned());
+        Self {
+            revision: name(REVISION_ATTRIBUTE),
+            run_id: name(RUN_ID_ATTRIBUTE),
+            status: name(STATUS_ATTRIBUTE),
+        }
+    }
+}
+
 /// An HTTP route as it appears in a SERVER span name, such as `GET /checkout`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Route(String);
@@ -519,6 +583,45 @@ mod tests {
     }
 
     #[test]
+    fn an_attribute_name_is_a_dotted_key_and_may_hold_a_label_key_with_a_slash() {
+        for name in [
+            "status",
+            "http.response.status_code",
+            "k8s.pod.label.pod-template-hash",
+            "k8s.pod.label.app.kubernetes.io/version",
+            "revgate.run_id",
+            &"a".repeat(255),
+        ] {
+            assert_eq!(name.parse::<AttributeName>().unwrap().as_str(), name);
+        }
+        for name in [
+            "",
+            &"a".repeat(256),
+            "a b",
+            "a'b",
+            "a\"b",
+            "a\\b",
+            "a[0]",
+            "{run_id:String}",
+            "caf\u{e9}",
+            "a\u{0}",
+        ] {
+            assert!(
+                name.parse::<AttributeName>().is_err(),
+                "{name:?} was accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn the_default_attributes_are_the_names_that_revgate_always_read() {
+        let names = AttributeNames::default();
+        assert_eq!(names.revision.as_str(), "k8s.pod.label.pod-template-hash");
+        assert_eq!(names.run_id.as_str(), "revgate.run_id");
+        assert_eq!(names.status.as_str(), "http.response.status_code");
+    }
+
+    #[test]
     fn a_max_delta_is_digits_with_an_optional_fraction_of_up_to_nine_digits() {
         for value in [
             "0",
@@ -834,6 +937,22 @@ mod properties {
             token_rule::<Namespace>(&value, 63)?;
             token_rule::<DeploymentName>(&value, 253)?;
             token_rule::<RunId>(&value, 128)?;
+        }
+
+        #[test]
+        fn an_attribute_name_is_accepted_exactly_when_it_has_allowed_characters_and_length(
+            value in prop_oneof![candidates(), "[A-Za-z0-9./_-]{0,260}", "[a-z./' \\[\\]{}:]{0,12}"],
+        ) {
+            let valid = (1..=255).contains(&value.len())
+                && value.chars().all(|c| is_token_char(c) || c == '/');
+            match value.parse::<AttributeName>() {
+                Ok(name) => {
+                    prop_assert!(valid, "accepted {value:?}");
+                    prop_assert_eq!(name.as_str(), value.as_str());
+                    prop_assert!(sql_safe(name.as_str()));
+                }
+                Err(_) => prop_assert!(!valid, "rejected {value:?}"),
+            }
         }
 
         #[test]

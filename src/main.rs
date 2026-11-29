@@ -33,11 +33,13 @@ fn open(args: &StoreArgs) -> Box<dyn TraceStore> {
         StoreKind::Imbh => Box::new(imbh::Client::new(
             &args.imbh_url,
             args.imbh_ca_file.as_ref(),
+            args.attributes(),
         )),
         StoreKind::Clickhouse => Box::new(clickhouse::Client::new(
             &args.clickhouse_url,
             args.clickhouse_ca_file.as_ref(),
             args.clickhouse_table(),
+            args.attributes(),
             args.clickhouse_login.clone(),
         )),
     }
