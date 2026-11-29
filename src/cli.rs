@@ -1,14 +1,18 @@
 //! The argument boundary. Every value is parsed into a domain type here, once.
 
+use std::ffi::OsStr;
 use std::num::NonZeroU64;
 use std::time::Duration;
 
-use clap::builder::{FalseyValueParser, NonEmptyStringValueParser};
+use clap::builder::{FalseyValueParser, NonEmptyStringValueParser, TypedValueParser};
 use clap::error::ErrorKind;
 use clap::{ArgAction, Args, CommandFactory, Parser, Subcommand, ValueEnum};
 
-use crate::domain::{DeploymentName, MaxDeltaPp, Namespace, Revision, Route, RunId, TraceId};
-use crate::imbh::{CaCertificates, DoctorQuery, RevisionQuery, SpanQuery, TraceQuery};
+use crate::clickhouse::{self, Login, Table};
+use crate::domain::{
+    DeploymentName, Identifier, MaxDeltaPp, Namespace, Revision, Route, RunId, TraceId,
+};
+use crate::store::{CaCertificates, DoctorQuery, RevisionQuery, SpanQuery, TraceQuery};
 use crate::target::{Header, Plan, Url};
 
 #[derive(Debug, Parser)]
@@ -74,6 +78,91 @@ fn parse_imbh_url(value: &str) -> Result<String, String> {
 }
 
 const DEFAULT_IMBH_URL: &str = "http://127.0.0.1:4318";
+const DEFAULT_CLICKHOUSE_URL: &str = "http://127.0.0.1:8123";
+
+/// Parses `--clickhouse-url` into a `clickhouse::Url` with an error that does not repeat the
+/// value, as the error of a `value_parser` function would.
+#[derive(Debug, Clone, Copy)]
+struct ClickHouseUrlParser;
+
+impl TypedValueParser for ClickHouseUrlParser {
+    type Value = clickhouse::Url;
+
+    fn parse_ref(
+        &self,
+        cmd: &clap::Command,
+        _arg: Option<&clap::Arg>,
+        value: &OsStr,
+    ) -> Result<Self::Value, clap::Error> {
+        value
+            .to_str()
+            .ok_or("ClickHouse URL is not UTF-8")
+            .and_then(str::parse)
+            .map_err(|rule| {
+                clap::Error::raw(ErrorKind::InvalidValue, format!("{rule}\n")).with_cmd(cmd)
+            })
+    }
+}
+
+/// A store of OpenTelemetry spans that revgate reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum StoreKind {
+    /// imbhd, at `--imbh-url`.
+    Imbh,
+    /// The table of the OpenTelemetry Collector `clickhouse` exporter, at `--clickhouse-url`.
+    Clickhouse,
+}
+
+/// Where the spans are read from.
+#[derive(Debug, Args)]
+pub struct StoreArgs {
+    /// The store of the spans.
+    #[arg(long, env = "REVGATE_STORE", value_enum, default_value_t = StoreKind::Imbh)]
+    pub store: StoreKind,
+    /// Base URL of imbhd, starting with `http://` or `https://`.
+    #[arg(long, env = "REVGATE_IMBH_URL", default_value = DEFAULT_IMBH_URL, value_parser = parse_imbh_url)]
+    pub imbh_url: String,
+    /// PEM file of the CA certificates that an `https://` imbhd must chain to, at most 1 MiB.
+    /// They replace the Mozilla root certificates built into revgate.
+    #[arg(long, env = "REVGATE_IMBH_CA_FILE", value_name = "PATH", value_parser = CaCertificates::read)]
+    pub imbh_ca_file: Option<CaCertificates>,
+    /// Base URL of the ClickHouse HTTP interface, starting with `http://` or `https://`,
+    /// without a user, a password, or a query. The user and the password come from
+    /// `REVGATE_CLICKHOUSE_USER` and `REVGATE_CLICKHOUSE_PASSWORD` and travel in headers.
+    #[arg(long, env = "REVGATE_CLICKHOUSE_URL", value_name = "URL", default_value = DEFAULT_CLICKHOUSE_URL, value_parser = ClickHouseUrlParser)]
+    pub clickhouse_url: clickhouse::Url,
+    /// PEM file of the CA certificates that an `https://` ClickHouse must chain to, at most
+    /// 1 MiB. They replace the Mozilla root certificates built into revgate.
+    #[arg(long, env = "REVGATE_CLICKHOUSE_CA_FILE", value_name = "PATH", value_parser = CaCertificates::read)]
+    pub clickhouse_ca_file: Option<CaCertificates>,
+    /// ClickHouse database of the span table, as the `database` setting of the exporter.
+    #[arg(
+        long,
+        env = "REVGATE_CLICKHOUSE_DATABASE",
+        value_name = "NAME",
+        default_value = "otel"
+    )]
+    pub clickhouse_database: Identifier,
+    /// ClickHouse span table, as the `traces_table_name` setting of the exporter.
+    #[arg(
+        long,
+        env = "REVGATE_CLICKHOUSE_TABLE",
+        value_name = "NAME",
+        default_value = "otel_traces"
+    )]
+    pub clickhouse_table: Identifier,
+    #[arg(skip)]
+    pub clickhouse_login: Login,
+}
+
+impl StoreArgs {
+    pub fn clickhouse_table(&self) -> Table {
+        Table {
+            database: self.clickhouse_database.clone(),
+            table: self.clickhouse_table.clone(),
+        }
+    }
+}
 
 const MAX_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
 
@@ -114,13 +203,8 @@ fn parse_timeout(value: &str) -> Result<Duration, String> {
 
 #[derive(Debug, Args)]
 pub struct CompareArgs {
-    /// Base URL of imbhd, starting with `http://` or `https://`.
-    #[arg(long, env = "REVGATE_IMBH_URL", default_value = DEFAULT_IMBH_URL, value_parser = parse_imbh_url)]
-    pub imbh_url: String,
-    /// PEM file of the CA certificates that an `https://` imbhd must chain to, at most 1 MiB.
-    /// They replace the Mozilla root certificates built into revgate.
-    #[arg(long, env = "REVGATE_IMBH_CA_FILE", value_name = "PATH", value_parser = CaCertificates::read)]
-    pub imbh_ca_file: Option<CaCertificates>,
+    #[command(flatten)]
+    pub store: StoreArgs,
     /// Kubernetes namespace of the Deployment.
     #[arg(long)]
     pub namespace: Namespace,
@@ -171,13 +255,8 @@ impl CompareArgs {
 
 #[derive(Debug, Args)]
 pub struct RevisionsArgs {
-    /// Base URL of imbhd, starting with `http://` or `https://`.
-    #[arg(long, env = "REVGATE_IMBH_URL", default_value = DEFAULT_IMBH_URL, value_parser = parse_imbh_url)]
-    pub imbh_url: String,
-    /// PEM file of the CA certificates that an `https://` imbhd must chain to, at most 1 MiB.
-    /// They replace the Mozilla root certificates built into revgate.
-    #[arg(long, env = "REVGATE_IMBH_CA_FILE", value_name = "PATH", value_parser = CaCertificates::read)]
-    pub imbh_ca_file: Option<CaCertificates>,
+    #[command(flatten)]
+    pub store: StoreArgs,
     /// Kubernetes namespace of the Deployment.
     #[arg(long)]
     pub namespace: Namespace,
@@ -218,13 +297,8 @@ impl RevisionsArgs {
 
 #[derive(Debug, Args)]
 pub struct DoctorArgs {
-    /// Base URL of imbhd, starting with `http://` or `https://`.
-    #[arg(long, env = "REVGATE_IMBH_URL", default_value = DEFAULT_IMBH_URL, value_parser = parse_imbh_url)]
-    pub imbh_url: String,
-    /// PEM file of the CA certificates that an `https://` imbhd must chain to, at most 1 MiB.
-    /// They replace the Mozilla root certificates built into revgate.
-    #[arg(long, env = "REVGATE_IMBH_CA_FILE", value_name = "PATH", value_parser = CaCertificates::read)]
-    pub imbh_ca_file: Option<CaCertificates>,
+    #[command(flatten)]
+    pub store: StoreArgs,
     /// Kubernetes namespace of the Deployment.
     #[arg(long)]
     pub namespace: Namespace,
@@ -258,13 +332,8 @@ impl DoctorArgs {
 pub struct TraceArgs {
     /// The trace ID: 32 hexadecimal digits.
     pub trace_id: TraceId,
-    /// Base URL of imbhd, starting with `http://` or `https://`.
-    #[arg(long, env = "REVGATE_IMBH_URL", default_value = DEFAULT_IMBH_URL, value_parser = parse_imbh_url)]
-    pub imbh_url: String,
-    /// PEM file of the CA certificates that an `https://` imbhd must chain to, at most 1 MiB.
-    /// They replace the Mozilla root certificates built into revgate.
-    #[arg(long, env = "REVGATE_IMBH_CA_FILE", value_name = "PATH", value_parser = CaCertificates::read)]
-    pub imbh_ca_file: Option<CaCertificates>,
+    #[command(flatten)]
+    pub store: StoreArgs,
     /// Time limit for the whole command, such as `30s` or `2m`, at most `24h`.
     #[arg(long, default_value = "30s", value_parser = parse_timeout)]
     pub timeout: Duration,
@@ -350,10 +419,32 @@ impl SendArgs {
 
 const KUBERNETES: bool = cfg!(feature = "kubernetes");
 
+impl Command {
+    fn store_mut(&mut self) -> Option<&mut StoreArgs> {
+        match self {
+            Self::Compare(args) => Some(&mut args.store),
+            Self::Revisions(args) => Some(&mut args.store),
+            Self::Doctor(args) => Some(&mut args.store),
+            Self::Trace(args) => Some(&mut args.store),
+            Self::Send(_) | Self::Schema { .. } => None,
+        }
+    }
+}
+
 impl Cli {
     /// Parses the process arguments, exiting with code 2 on any argument error.
     pub fn parse_args() -> Self {
-        let cli = Self::parse();
+        let mut cli = Self::parse();
+        if let Some(store) = cli.command.store_mut()
+            && store.store == StoreKind::Clickhouse
+        {
+            match Login::from_env() {
+                Ok(login) => store.clickhouse_login = login,
+                Err(message) => Self::command()
+                    .error(ErrorKind::InvalidValue, message)
+                    .exit(),
+            }
+        }
         if let Command::Revisions(args) = &cli.command {
             if args.cluster && !KUBERNETES {
                 Self::command()

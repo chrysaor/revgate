@@ -20,6 +20,7 @@ use serde_json::Value;
 
 pub struct Recorded {
     pub request_line: String,
+    pub headers: Vec<(String, String)>,
     pub body: String,
     pub arrived: Instant,
 }
@@ -117,12 +118,106 @@ impl FakeImbh {
     }
 }
 
+pub fn clickhouse_body(rows: Vec<Value>) -> String {
+    serde_json::json!({
+        "meta": [],
+        "data": rows,
+        "rows": 0,
+        "statistics": {"elapsed": 0.001, "rows_read": 0, "bytes_read": 0},
+    })
+    .to_string()
+}
+
+pub struct ClickHouseQuery {
+    pub path: String,
+    pub sql: String,
+    pub url_fields: Vec<(String, String)>,
+    pub headers: Vec<(String, String)>,
+}
+
+impl ClickHouseQuery {
+    pub fn param(&self, name: &str) -> Option<&str> {
+        let key = format!("param_{name}");
+        self.url_fields
+            .iter()
+            .find(|(k, _)| *k == key)
+            .map(|(_, v)| v.as_str())
+    }
+
+    pub fn params(&self) -> Vec<(String, String)> {
+        self.url_fields
+            .iter()
+            .filter_map(|(k, v)| Some((k.strip_prefix("param_")?.to_owned(), v.clone())))
+            .collect()
+    }
+
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' => {
+                out.push(u8::from_str_radix(&text[i + 1..i + 3], 16).unwrap());
+                i += 3;
+            }
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            other => {
+                out.push(other);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).unwrap()
+}
+
+impl FakeImbh {
+    pub fn clickhouse_queries(&self) -> Vec<ClickHouseQuery> {
+        self.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|request| {
+                let mut parts = request.request_line.split(' ');
+                assert_eq!(parts.next(), Some("POST"), "{}", request.request_line);
+                let target = parts.next().unwrap();
+                let (path, query) = target.split_once('?').unwrap_or((target, ""));
+                ClickHouseQuery {
+                    path: path.to_owned(),
+                    sql: request.body.clone(),
+                    url_fields: query
+                        .split('&')
+                        .filter(|field| !field.is_empty())
+                        .map(|field| {
+                            let (k, v) = field.split_once('=').unwrap_or((field, ""));
+                            (percent_decode(k), percent_decode(v))
+                        })
+                        .collect(),
+                    headers: request.headers.clone(),
+                }
+            })
+            .collect()
+    }
+}
+
 fn read_request(stream: &mut impl Read) -> io::Result<Recorded> {
     let mut reader = BufReader::new(stream);
     let mut request_line = String::new();
     reader.read_line(&mut request_line)?;
     let arrived = Instant::now();
     let mut content_length = 0;
+    let mut headers = Vec::new();
     loop {
         let mut line = String::new();
         reader.read_line(&mut line)?;
@@ -130,16 +225,18 @@ fn read_request(stream: &mut impl Read) -> io::Result<Recorded> {
         if line.is_empty() {
             break;
         }
-        if let Some((name, value)) = line.split_once(':')
-            && name.eq_ignore_ascii_case("content-length")
-        {
-            content_length = value.trim().parse().unwrap();
+        if let Some((name, value)) = line.split_once(':') {
+            if name.eq_ignore_ascii_case("content-length") {
+                content_length = value.trim().parse().unwrap();
+            }
+            headers.push((name.to_ascii_lowercase(), value.trim().to_owned()));
         }
     }
     let mut body = vec![0; content_length];
     reader.read_exact(&mut body)?;
     Ok(Recorded {
         request_line: request_line.trim_end().to_owned(),
+        headers,
         body: String::from_utf8(body).unwrap(),
         arrived,
     })
@@ -164,6 +261,13 @@ pub fn run_with_env(args: &[String], vars: &[(&str, &str)]) -> Output {
         .args(args)
         .env_remove("REVGATE_IMBH_URL")
         .env_remove("REVGATE_IMBH_CA_FILE")
+        .env_remove("REVGATE_STORE")
+        .env_remove("REVGATE_CLICKHOUSE_URL")
+        .env_remove("REVGATE_CLICKHOUSE_CA_FILE")
+        .env_remove("REVGATE_CLICKHOUSE_DATABASE")
+        .env_remove("REVGATE_CLICKHOUSE_TABLE")
+        .env_remove("REVGATE_CLICKHOUSE_USER")
+        .env_remove("REVGATE_CLICKHOUSE_PASSWORD")
         .env_remove("REVGATE_CLUSTER")
         .env_remove("KUBERNETES_SERVICE_HOST")
         .env_remove("KUBERNETES_SERVICE_PORT")

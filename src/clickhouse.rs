@@ -1,0 +1,885 @@
+//! The boundary to the HTTP interface of ClickHouse: the SQL that reads the table of the
+//! OpenTelemetry Collector `clickhouse` exporter, the query parameters that carry every
+//! value, the credentials in headers, and the rows of `FORMAT JSON`.
+
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::fmt;
+use std::str::FromStr;
+use std::time::Duration;
+
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+
+use crate::diagnosis::ObservedSpans;
+use crate::domain::{Identifier, ServerSpan, TimedSpan};
+use crate::rows::{self, Event, ObservedRow, Row, TimedRow, TraceRow};
+use crate::store::{
+    self, CaCertificates, DoctorQuery, QueryError, RevisionQuery, SpanQuery, TraceQuery, TraceStore,
+};
+use crate::trace::TraceSpan;
+
+const STORE: &str = "ClickHouse";
+
+/// The environment variable that holds the ClickHouse user.
+pub const USER_VARIABLE: &str = "REVGATE_CLICKHOUSE_USER";
+/// The environment variable that holds the ClickHouse password.
+pub const PASSWORD_VARIABLE: &str = "REVGATE_CLICKHOUSE_PASSWORD";
+
+/// The table of spans: `otel.otel_traces` unless the flags name another.
+#[derive(Debug, Clone)]
+pub struct Table {
+    pub database: Identifier,
+    pub table: Identifier,
+}
+
+/// A query for ClickHouse. The SQL is built from constant text alone, and every value
+/// reaches the server as the query parameter `param_<name>` that the SQL names as
+/// `{name:Type}`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Statement {
+    pub sql: String,
+    pub params: Vec<(&'static str, String)>,
+}
+
+impl Statement {
+    fn new(table: &Table, parts: &[&'static str]) -> Self {
+        let mut sql = parts.concat();
+        sql.push_str(" FORMAT JSON");
+        Self {
+            sql,
+            params: vec![
+                ("database", table.database.as_str().to_owned()),
+                ("table", table.table.as_str().to_owned()),
+            ],
+        }
+    }
+
+    fn with(mut self, name: &'static str, value: &str) -> Self {
+        self.params.push((name, value.to_owned()));
+        self
+    }
+}
+
+/// ClickHouse reads the value of a query parameter in its escaped text format, where a
+/// backslash starts an escape sequence. Doubling each backslash makes the value arrive as it
+/// is.
+pub fn param_value(value: &str) -> String {
+    value.replace('\\', "\\\\")
+}
+
+const COMPARE_SQL: &str = "SELECT TraceId AS trace_id, SpanId AS span_id, \
+     ResourceAttributes['k8s.pod.label.pod-template-hash'] AS revision, \
+     SpanAttributes['http.response.status_code'] AS http_status \
+     FROM {database:Identifier}.{table:Identifier} \
+     WHERE SpanKind = 'Server' \
+     AND SpanName = {route:String} \
+     AND ResourceAttributes['k8s.namespace.name'] = {namespace:String} \
+     AND ResourceAttributes['k8s.deployment.name'] = {deployment:String} \
+     AND SpanAttributes['revgate.run_id'] = {run_id:String} \
+     AND ResourceAttributes['k8s.pod.label.pod-template-hash'] IN ({baseline:String}, {candidate:String})";
+
+const REVISIONS_SQL: &str = "SELECT TraceId AS trace_id, SpanId AS span_id, \
+     ResourceAttributes['k8s.pod.label.pod-template-hash'] AS revision, \
+     SpanAttributes['http.response.status_code'] AS http_status, \
+     toUnixTimestamp64Nano(Timestamp) AS start_ns \
+     FROM {database:Identifier}.{table:Identifier} \
+     WHERE SpanKind = 'Server' \
+     AND ResourceAttributes['k8s.namespace.name'] = {namespace:String} \
+     AND ResourceAttributes['k8s.deployment.name'] = {deployment:String} \
+     AND mapContains(ResourceAttributes, 'k8s.pod.label.pod-template-hash')";
+
+const DOCTOR_SQL: &str = "SELECT TraceId AS trace_id, SpanId AS span_id, \
+     leftUTF8(SpanName, 513) AS name, \
+     leftUTF8(ResourceAttributes['k8s.pod.label.pod-template-hash'], 64) AS revision, \
+     mapContains(SpanAttributes, 'revgate.run_id') AS has_run_id, \
+     SpanAttributes['http.response.status_code'] AS http_status \
+     FROM {database:Identifier}.{table:Identifier} \
+     WHERE SpanKind = 'Server' \
+     AND ResourceAttributes['k8s.namespace.name'] = {namespace:String} \
+     AND ResourceAttributes['k8s.deployment.name'] = {deployment:String}";
+
+const TRACE_SQL: &str = "SELECT TraceId AS trace_id, SpanId AS span_id, \
+     nullIf(ParentSpanId, '') AS parent_span_id, SpanName AS name, upper(SpanKind) AS kind, \
+     if(mapContains(ResourceAttributes, 'service.name'), ResourceAttributes['service.name'], NULL) AS service, \
+     toUnixTimestamp64Nano(Timestamp) AS start_ns, \
+     if(Duration < 9223372036854775808, Duration, 0) AS duration_ns, \
+     upper(StatusCode) AS status_code, nullIf(StatusMessage, '') AS status_message, \
+     SpanAttributes['http.response.status_code'] AS http_status, \
+     if(mapContains(ResourceAttributes, 'k8s.pod.label.pod-template-hash'), \
+     ResourceAttributes['k8s.pod.label.pod-template-hash'], NULL) AS revision, \
+     arrayZip(Events.Name, Events.Attributes) AS events \
+     FROM {database:Identifier}.{table:Identifier} \
+     WHERE TraceId = {trace_id:String}";
+
+const RUN_ID_FILTER: &str = " AND SpanAttributes['revgate.run_id'] = {run_id:String}";
+const ROUTE_FILTER: &str = " AND SpanName = {route:String}";
+const NO_OR_SAME_RUN_ID_FILTER: &str = " AND (NOT mapContains(SpanAttributes, 'revgate.run_id') \
+     OR SpanAttributes['revgate.run_id'] = {run_id:String})";
+const DOCTOR_ORDER: &str = " ORDER BY Timestamp DESC LIMIT 10001";
+
+impl SpanQuery {
+    /// The statement of this query for ClickHouse.
+    pub fn clickhouse_sql(&self, table: &Table) -> Statement {
+        Statement::new(table, &[COMPARE_SQL])
+            .with("route", self.route.as_str())
+            .with("namespace", self.namespace.as_str())
+            .with("deployment", self.deployment.as_str())
+            .with("run_id", self.run_id.as_str())
+            .with("baseline", self.baseline.as_str())
+            .with("candidate", self.candidate.as_str())
+    }
+}
+
+impl RevisionQuery {
+    /// The statement of this query for ClickHouse.
+    pub fn clickhouse_sql(&self, table: &Table) -> Statement {
+        let run_id = self.run_id.as_ref().map(|run_id| run_id.as_str());
+        let route = self.route.as_ref().map(|route| route.as_str());
+        let parts = [
+            REVISIONS_SQL,
+            run_id.map_or("", |_| RUN_ID_FILTER),
+            route.map_or("", |_| ROUTE_FILTER),
+        ];
+        let statement = Statement::new(table, &parts)
+            .with("namespace", self.namespace.as_str())
+            .with("deployment", self.deployment.as_str());
+        let statement = match run_id {
+            Some(run_id) => statement.with("run_id", run_id),
+            None => statement,
+        };
+        match route {
+            Some(route) => statement.with("route", route),
+            None => statement,
+        }
+    }
+}
+
+impl DoctorQuery {
+    /// The statement of this query for ClickHouse.
+    pub fn clickhouse_sql(&self, table: &Table) -> Statement {
+        let run_id = self.run_id.as_ref().map(|run_id| run_id.as_str());
+        let route = self.route.as_ref().map(|route| route.as_str());
+        let parts = [
+            DOCTOR_SQL,
+            route.map_or("", |_| ROUTE_FILTER),
+            run_id.map_or("", |_| NO_OR_SAME_RUN_ID_FILTER),
+            DOCTOR_ORDER,
+        ];
+        let statement = Statement::new(table, &parts)
+            .with("namespace", self.namespace.as_str())
+            .with("deployment", self.deployment.as_str());
+        let statement = match route {
+            Some(route) => statement.with("route", route),
+            None => statement,
+        };
+        match run_id {
+            Some(run_id) => statement.with("run_id", run_id),
+            None => statement,
+        }
+    }
+}
+
+impl TraceQuery {
+    /// The statement of this query for ClickHouse.
+    pub fn clickhouse_sql(&self, table: &Table) -> Statement {
+        Statement::new(table, &[TRACE_SQL]).with("trace_id", self.trace_id.as_str())
+    }
+}
+
+/// The body of a `FORMAT JSON` answer. Its other fields are the column types and the
+/// statistics of the query.
+#[derive(Deserialize)]
+struct Answer<R> {
+    data: Vec<R>,
+}
+
+fn decode_rows<R: DeserializeOwned>(body: &str) -> Result<Vec<R>, QueryError> {
+    serde_json::from_str::<Answer<R>>(body)
+        .map(|answer| answer.data)
+        .map_err(|e| {
+            QueryError::new(format!(
+                "ClickHouse response is not a JSON answer of span rows: {e}"
+            ))
+        })
+}
+
+/// Parses a `FORMAT JSON` answer of `SpanQuery::clickhouse_sql` with `rows::spans`.
+pub fn parse_spans(body: &str) -> Result<Vec<ServerSpan>, QueryError> {
+    rows::spans(STORE, decode_rows::<Row>(body)?)
+}
+
+/// Parses a `FORMAT JSON` answer of `RevisionQuery::clickhouse_sql` with `rows::timed_spans`.
+pub fn parse_timed_spans(body: &str) -> Result<Vec<TimedSpan>, QueryError> {
+    rows::timed_spans(STORE, decode_rows::<TimedRow>(body)?)
+}
+
+/// Parses a `FORMAT JSON` answer of `DoctorQuery::clickhouse_sql` with `rows::observed_spans`.
+pub fn parse_observed_spans(body: &str) -> Result<ObservedSpans, QueryError> {
+    rows::observed_spans(STORE, decode_rows::<ObservedRow>(body)?)
+}
+
+/// The exporter stores the events of a span as arrays of names and of attribute maps, which
+/// `arrayZip` pairs into one array of `[name, attributes]`. Every attribute value is text.
+type Events = Vec<(String, BTreeMap<String, String>)>;
+
+fn events(events: Events) -> Result<Vec<Event>, String> {
+    Ok(events
+        .into_iter()
+        .map(|(name, attributes)| Event {
+            name: Some(name),
+            attributes: attributes
+                .into_iter()
+                .map(|(key, value)| (key, serde_json::Value::String(value)))
+                .collect(),
+        })
+        .collect())
+}
+
+/// Parses a `FORMAT JSON` answer of `TraceQuery::clickhouse_sql` with `rows::trace_spans`.
+pub fn parse_trace_spans(body: &str) -> Result<Vec<TraceSpan>, QueryError> {
+    rows::trace_spans(STORE, decode_rows::<TraceRow<Events>>(body)?, events)
+}
+
+/// The base URL of the ClickHouse HTTP interface. It starts with `http://` or `https://`,
+/// names a host, and holds no user, password, query, or fragment, so no secret rides in it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Url(String);
+
+#[cfg(feature = "tls")]
+const URL_SCHEMES: &[&str] = &["http://", "https://"];
+#[cfg(feature = "tls")]
+const URL_RULE: &str = "ClickHouse URL must start with http:// or https://, name a host, \
+     and hold no user, password, query, or fragment";
+#[cfg(not(feature = "tls"))]
+const URL_SCHEMES: &[&str] = &["http://"];
+#[cfg(not(feature = "tls"))]
+const URL_RULE: &str = "ClickHouse URL must start with http://, name a host, \
+     and hold no user, password, query, or fragment: this build of revgate has no TLS support";
+
+impl Url {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl FromStr for Url {
+    type Err = &'static str;
+
+    /// The error never repeats the value, which may hold a password.
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let host = URL_SCHEMES
+            .iter()
+            .find_map(|scheme| value.strip_prefix(scheme))
+            .ok_or(URL_RULE)?;
+        if host.is_empty() || host.starts_with('/') || value.contains(['@', '?', '#']) {
+            return Err(URL_RULE);
+        }
+        Ok(Self(value.to_owned()))
+    }
+}
+
+/// The user and the password for ClickHouse, from `REVGATE_CLICKHOUSE_USER` and
+/// `REVGATE_CLICKHOUSE_PASSWORD`. An unset or empty variable sends no header, and ClickHouse
+/// then uses its `default` user or an empty password. `Debug` hides both values.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Login {
+    user: Option<String>,
+    password: Option<String>,
+}
+
+impl fmt::Debug for Login {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let shown = |value: &Option<String>| if value.is_some() { "set" } else { "unset" };
+        f.debug_struct("Login")
+            .field("user", &shown(&self.user))
+            .field("password", &shown(&self.password))
+            .finish()
+    }
+}
+
+fn credential(name: &str, value: Option<OsString>) -> Result<Option<String>, String> {
+    let Some(value) = value.filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    let text = value
+        .into_string()
+        .map_err(|_| format!("{name} is not UTF-8"))?;
+    if text.chars().any(char::is_control) {
+        return Err(format!("{name} must not contain control characters"));
+    }
+    Ok(Some(text))
+}
+
+impl Login {
+    /// Takes the values of the two variables. A value that is not UTF-8 or holds a control
+    /// character is an error that names the variable and not its value.
+    pub fn new(user: Option<OsString>, password: Option<OsString>) -> Result<Self, String> {
+        Ok(Self {
+            user: credential(USER_VARIABLE, user)?,
+            password: credential(PASSWORD_VARIABLE, password)?,
+        })
+    }
+
+    /// Reads the two variables of the process.
+    pub fn from_env() -> Result<Self, String> {
+        Self::new(
+            std::env::var_os(USER_VARIABLE),
+            std::env::var_os(PASSWORD_VARIABLE),
+        )
+    }
+}
+
+/// The client of one ClickHouse HTTP interface.
+pub struct Client {
+    agent: ureq::Agent,
+    url: String,
+    table: Table,
+    login: Login,
+}
+
+impl Client {
+    pub fn new(
+        url: &Url,
+        ca_certificates: Option<&CaCertificates>,
+        table: Table,
+        login: Login,
+    ) -> Self {
+        Self {
+            agent: store::agent(ca_certificates),
+            url: format!("{}/", url.as_str().trim_end_matches('/')),
+            table,
+            login,
+        }
+    }
+
+    /// Sends the SQL as the body of a POST, the values as `param_<name>`, and the
+    /// credentials as `X-ClickHouse-User` and `X-ClickHouse-Key`.
+    fn post(&self, statement: Statement, timeout: Duration) -> Result<String, QueryError> {
+        let mut request = self
+            .agent
+            .post(&self.url)
+            .content_type("text/plain; charset=utf-8");
+        for (name, value) in &statement.params {
+            request = request.query(format!("param_{name}"), param_value(value));
+        }
+        if let Some(user) = &self.login.user {
+            request = request.header("X-ClickHouse-User", user);
+        }
+        if let Some(password) = &self.login.password {
+            request = request.header("X-ClickHouse-Key", password);
+        }
+        store::send(STORE, &self.url, request, &statement.sql, timeout)
+    }
+}
+
+impl TraceStore for Client {
+    fn name(&self) -> &'static str {
+        STORE
+    }
+
+    fn spans(&self, query: &SpanQuery, timeout: Duration) -> Result<Vec<ServerSpan>, QueryError> {
+        parse_spans(&self.post(query.clickhouse_sql(&self.table), timeout)?)
+    }
+
+    fn timed_spans(
+        &self,
+        query: &RevisionQuery,
+        timeout: Duration,
+    ) -> Result<Vec<TimedSpan>, QueryError> {
+        parse_timed_spans(&self.post(query.clickhouse_sql(&self.table), timeout)?)
+    }
+
+    fn observed_spans(
+        &self,
+        query: &DoctorQuery,
+        timeout: Duration,
+    ) -> Result<ObservedSpans, QueryError> {
+        parse_observed_spans(&self.post(query.clickhouse_sql(&self.table), timeout)?)
+    }
+
+    fn trace_spans(
+        &self,
+        query: &TraceQuery,
+        timeout: Duration,
+    ) -> Result<Vec<TraceSpan>, QueryError> {
+        parse_trace_spans(&self.post(query.clickhouse_sql(&self.table), timeout)?)
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+mod tests {
+    use std::os::unix::ffi::OsStringExt;
+
+    use serde_json::json;
+
+    use super::*;
+    use crate::domain::{SpanId, TraceId};
+    use crate::store::DOCTOR_ROW_LIMIT;
+    use crate::trace::{Exception, SpanKind, SpanStatus};
+
+    fn table() -> Table {
+        Table {
+            database: "otel".parse().unwrap(),
+            table: "otel_traces".parse().unwrap(),
+        }
+    }
+
+    fn answer(rows: serde_json::Value) -> String {
+        json!({"meta": [], "data": rows, "rows": 0}).to_string()
+    }
+
+    fn doctor_query(run_id: Option<&str>, route: Option<&str>) -> DoctorQuery {
+        DoctorQuery {
+            namespace: "demo".parse().unwrap(),
+            deployment: "checkout".parse().unwrap(),
+            run_id: run_id.map(|r| r.parse().unwrap()),
+            route: route.map(|r| r.parse().unwrap()),
+        }
+    }
+
+    #[test]
+    fn a_parameter_value_doubles_each_backslash_and_keeps_every_other_character() {
+        assert_eq!(
+            param_value("GET /o'b\\r\\N\t\"+"),
+            "GET /o'b\\\\r\\\\N\t\"+"
+        );
+        assert_eq!(param_value(""), "");
+    }
+
+    #[test]
+    fn the_doctor_sql_reads_one_row_past_the_limit_and_one_character_past_each_bound() {
+        let sql = doctor_query(None, None).clickhouse_sql(&table()).sql;
+        assert!(sql.contains(&format!("LIMIT {} FORMAT JSON", DOCTOR_ROW_LIMIT + 1)));
+        assert!(sql.contains("leftUTF8(SpanName, 513)"));
+        assert!(sql.contains("'k8s.pod.label.pod-template-hash'], 64)"));
+    }
+
+    #[test]
+    fn the_doctor_filters_follow_the_where_clause_and_come_before_the_order() {
+        let statement = doctor_query(Some("smoke-42"), Some("GET /")).clickhouse_sql(&table());
+        let sql = &statement.sql;
+        let route = sql.find(ROUTE_FILTER).unwrap();
+        let run_id = sql.find(NO_OR_SAME_RUN_ID_FILTER).unwrap();
+        assert!(sql.find("k8s.deployment.name").unwrap() < route);
+        assert!(route < run_id);
+        assert!(run_id < sql.find(DOCTOR_ORDER).unwrap());
+        assert_eq!(
+            &statement.params[4..],
+            [
+                ("route", "GET /".to_owned()),
+                ("run_id", "smoke-42".to_owned())
+            ]
+        );
+    }
+
+    #[test]
+    fn a_url_starts_with_http_or_https_and_names_a_host_without_secrets() {
+        for url in [
+            "http://127.0.0.1:8123",
+            "http://clickhouse",
+            "http://clickhouse:8123/",
+            "http://proxy/clickhouse",
+            "https://clickhouse.example:8443",
+        ] {
+            assert_eq!(url.parse::<Url>().unwrap().as_str(), url);
+        }
+        for url in [
+            "",
+            "http://",
+            "https://",
+            "http:///path",
+            "clickhouse:8123",
+            "ftp://clickhouse",
+            "HTTP://clickhouse",
+            "http://user:secret@clickhouse",
+            "http://secret@clickhouse",
+            "http://clickhouse/?password=secret",
+            "http://clickhouse/#secret",
+            "http://clickhouse/a@b",
+        ] {
+            let error = url.parse::<Url>().unwrap_err();
+            assert_eq!(error, URL_RULE, "{url}");
+        }
+    }
+
+    #[test]
+    fn a_client_queries_the_root_path_of_the_url() {
+        for url in ["http://clickhouse:8123", "http://clickhouse:8123/"] {
+            let client = Client::new(&url.parse().unwrap(), None, table(), Login::default());
+            assert_eq!(client.url, "http://clickhouse:8123/");
+        }
+    }
+
+    #[test]
+    fn a_login_takes_the_values_and_an_empty_or_missing_value_is_none() {
+        let login = Login::new(Some("reader".into()), Some("p w".into())).unwrap();
+        assert_eq!(login.user.as_deref(), Some("reader"));
+        assert_eq!(login.password.as_deref(), Some("p w"));
+        assert_eq!(Login::new(Some("".into()), None).unwrap(), Login::default());
+    }
+
+    #[test]
+    fn a_login_value_that_is_not_utf_8_or_holds_a_control_character_names_only_its_variable() {
+        let not_utf_8 = OsString::from_vec(vec![b's', 0xff]);
+        assert_eq!(
+            Login::new(None, Some(not_utf_8)).unwrap_err(),
+            "REVGATE_CLICKHOUSE_PASSWORD is not UTF-8"
+        );
+        assert_eq!(
+            Login::new(Some("secret\n".into()), None).unwrap_err(),
+            "REVGATE_CLICKHOUSE_USER must not contain control characters"
+        );
+        assert_eq!(
+            Login::new(None, Some("secret\u{85}".into())).unwrap_err(),
+            "REVGATE_CLICKHOUSE_PASSWORD must not contain control characters"
+        );
+    }
+
+    #[test]
+    fn the_debug_form_of_a_login_shows_which_values_are_set_and_neither_value() {
+        let login = Login::new(Some("reader".into()), Some("secret".into())).unwrap();
+        assert_eq!(
+            format!("{login:?}"),
+            "Login { user: \"set\", password: \"set\" }"
+        );
+        assert_eq!(
+            format!("{:?}", Login::default()),
+            "Login { user: \"unset\", password: \"unset\" }"
+        );
+    }
+
+    #[test]
+    fn the_rows_are_the_data_of_the_answer() {
+        let body = answer(json!([{
+            "trace_id": "A".repeat(32), "span_id": "1".repeat(16),
+            "revision": "rev", "http_status": "503"
+        }]));
+        let spans = parse_spans(&body).unwrap();
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].trace_id.as_str(), "a".repeat(32));
+        assert_eq!(spans[0].http_status.code(), 503);
+    }
+
+    #[test]
+    fn an_answer_that_is_not_an_object_with_data_is_an_error_that_names_clickhouse() {
+        for body in ["[]", "{}", "not json", "{\"data\": {}}"] {
+            let error = parse_spans(body).unwrap_err().to_string();
+            assert!(
+                error.starts_with("ClickHouse response is not a JSON answer of span rows: "),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_doctor_row_counts_the_run_id_from_map_contains() {
+        let row = |has_run_id: u8| {
+            json!({
+                "trace_id": "a".repeat(32), "span_id": "1".repeat(16), "name": "GET /",
+                "revision": "", "has_run_id": has_run_id, "http_status": ""
+            })
+        };
+        let spans = parse_observed_spans(&answer(json!([row(1)]))).unwrap();
+        assert!(spans.spans[0].has_run_id);
+        assert_eq!(spans.spans[0].revision, None);
+        assert_eq!(spans.spans[0].http_status, None);
+        let spans = parse_observed_spans(&answer(json!([row(0)]))).unwrap();
+        assert!(!spans.spans[0].has_run_id);
+    }
+
+    #[test]
+    fn the_events_of_a_trace_row_are_pairs_of_a_name_and_text_attributes() {
+        let body = answer(json!([{
+            "trace_id": "a".repeat(32), "span_id": "1".repeat(16), "parent_span_id": null,
+            "name": "GET /", "kind": "SERVER", "service": "checkout", "start_ns": 7,
+            "duration_ns": 3, "status_code": "ERROR", "status_message": null,
+            "http_status": "500", "revision": "rev",
+            "events": [
+                ["exception", {"exception.type": "E", "exception.message": "42"}],
+                ["", {"exception.message": "not an exception"}],
+                ["exception", {}],
+            ],
+        }]));
+        let spans = parse_trace_spans(&body).unwrap();
+        assert_eq!(spans.len(), 1);
+        let span = &spans[0];
+        assert_eq!(span.trace_id, "a".repeat(32).parse::<TraceId>().unwrap());
+        assert_eq!(span.span_id, "1".repeat(16).parse::<SpanId>().unwrap());
+        assert_eq!(span.kind, SpanKind::Server);
+        assert_eq!(span.status, SpanStatus::Error);
+        assert_eq!(
+            span.exceptions,
+            vec![
+                Exception {
+                    type_name: Some("E".to_owned()),
+                    message: Some("42".to_owned())
+                },
+                Exception {
+                    type_name: None,
+                    message: None
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn events_that_are_not_pairs_of_a_name_and_text_attributes_are_an_error() {
+        for events in [
+            json!(null),
+            json!("[]"),
+            json!([["exception"]]),
+            json!([["exception", {"exception.message": 42}]]),
+        ] {
+            let body = answer(json!([{
+                "trace_id": "a".repeat(32), "span_id": "1".repeat(16), "parent_span_id": null,
+                "name": "GET /", "kind": "SERVER", "service": null, "start_ns": 7,
+                "duration_ns": 3, "status_code": "UNSET", "status_message": null,
+                "http_status": "", "revision": null, "events": events,
+            }]));
+            assert!(parse_trace_spans(&body).is_err(), "{body}");
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+mod properties {
+    use std::collections::BTreeSet;
+
+    use proptest::prelude::*;
+    use proptest::test_runner::Config;
+
+    use super::*;
+    use crate::domain::{Route, TraceId};
+
+    fn config() -> Config {
+        Config {
+            failure_persistence: None,
+            ..Config::default()
+        }
+    }
+
+    fn token<T: FromStr<Err = String> + fmt::Debug>() -> impl Strategy<Value = T> {
+        "[A-Za-z0-9._-]{1,63}".prop_map(|s| s.parse().unwrap())
+    }
+
+    fn identifier() -> impl Strategy<Value = Identifier> {
+        "[A-Za-z0-9_]{1,40}".prop_map(|s| s.parse().unwrap())
+    }
+
+    fn route() -> impl Strategy<Value = Route> {
+        prop_oneof![any::<String>(), "[ -~]{1,40}", "('|\\\\|[a-z /{}]){1,20}"]
+            .prop_filter_map("not a route", |s| s.parse().ok())
+    }
+
+    fn table() -> impl Strategy<Value = Table> {
+        (identifier(), identifier()).prop_map(|(database, table)| Table { database, table })
+    }
+
+    fn span_query() -> impl Strategy<Value = SpanQuery> {
+        (token(), token(), token(), route(), token(), token()).prop_map(
+            |(namespace, deployment, run_id, route, baseline, candidate)| SpanQuery {
+                namespace,
+                deployment,
+                run_id,
+                route,
+                baseline,
+                candidate,
+            },
+        )
+    }
+
+    fn revision_query() -> impl Strategy<Value = RevisionQuery> {
+        (
+            token(),
+            token(),
+            proptest::option::of(token()),
+            proptest::option::of(route()),
+        )
+            .prop_map(|(namespace, deployment, run_id, route)| RevisionQuery {
+                namespace,
+                deployment,
+                run_id,
+                route,
+            })
+    }
+
+    fn doctor_query() -> impl Strategy<Value = DoctorQuery> {
+        revision_query().prop_map(|q| DoctorQuery {
+            namespace: q.namespace,
+            deployment: q.deployment,
+            run_id: q.run_id,
+            route: q.route,
+        })
+    }
+
+    fn trace_query() -> impl Strategy<Value = TraceQuery> {
+        any::<u128>().prop_map(|id| TraceQuery {
+            trace_id: TraceId::from(id),
+        })
+    }
+
+    fn statements() -> impl Strategy<Value = (Statement, Statement)> {
+        prop_oneof![
+            (span_query(), table(), table())
+                .prop_map(|(q, a, b)| (q.clickhouse_sql(&a), q.clickhouse_sql(&b))),
+            (revision_query(), table(), table())
+                .prop_map(|(q, a, b)| (q.clickhouse_sql(&a), q.clickhouse_sql(&b))),
+            (doctor_query(), table(), table())
+                .prop_map(|(q, a, b)| (q.clickhouse_sql(&a), q.clickhouse_sql(&b))),
+            (trace_query(), table(), table())
+                .prop_map(|(q, a, b)| (q.clickhouse_sql(&a), q.clickhouse_sql(&b))),
+        ]
+    }
+
+    fn placeholders(sql: &str) -> BTreeSet<String> {
+        sql.split('{')
+            .skip(1)
+            .filter_map(|part| part.split_once(':').map(|(name, _)| name.to_owned()))
+            .collect()
+    }
+
+    fn unescape(value: &str) -> String {
+        value.replace("\\\\", "\\")
+    }
+
+    proptest! {
+        #![proptest_config(config())]
+
+        #[test]
+        fn a_parameter_value_reads_back_as_the_value(value in any::<String>()) {
+            prop_assert_eq!(unescape(&param_value(&value)), value.clone());
+            prop_assert!(
+                param_value(&value).split("\\\\").all(|part| !part.contains('\\'))
+            );
+        }
+
+        #[test]
+        fn every_placeholder_has_one_parameter_and_no_value_is_in_the_sql(
+            (statement, _) in statements(),
+        ) {
+            let names: Vec<&str> = statement.params.iter().map(|(name, _)| *name).collect();
+            let unique: BTreeSet<String> = names.iter().map(|n| (*n).to_owned()).collect();
+            prop_assert_eq!(unique.len(), names.len());
+            prop_assert_eq!(placeholders(&statement.sql), unique);
+            prop_assert!(statement.sql.ends_with(" FORMAT JSON"));
+        }
+
+        #[test]
+        fn the_sql_of_a_query_is_the_same_text_for_any_table(
+            (one, other) in statements(),
+        ) {
+            prop_assert_eq!(&one.sql, &other.sql);
+            prop_assert_eq!(&one.params[2..], &other.params[2..]);
+        }
+
+        #[test]
+        fn the_sql_of_compare_is_one_text_for_every_value(a in span_query(), b in span_query(), t in table()) {
+            let (one, other) = (a.clickhouse_sql(&t), b.clickhouse_sql(&t));
+            prop_assert_eq!(&one.sql, &other.sql);
+            prop_assert_eq!(
+                one.params,
+                vec![
+                    ("database", t.database.as_str().to_owned()),
+                    ("table", t.table.as_str().to_owned()),
+                    ("route", a.route.as_str().to_owned()),
+                    ("namespace", a.namespace.as_str().to_owned()),
+                    ("deployment", a.deployment.as_str().to_owned()),
+                    ("run_id", a.run_id.as_str().to_owned()),
+                    ("baseline", a.baseline.as_str().to_owned()),
+                    ("candidate", a.candidate.as_str().to_owned()),
+                ]
+            );
+        }
+
+        #[test]
+        fn the_sql_of_revisions_depends_only_on_which_filters_are_given(
+            a in revision_query(), b in revision_query(), t in table(),
+        ) {
+            let (one, other) = (a.clickhouse_sql(&t), b.clickhouse_sql(&t));
+            let same_filters = a.run_id.is_some() == b.run_id.is_some()
+                && a.route.is_some() == b.route.is_some();
+            prop_assert_eq!(one.sql == other.sql, same_filters);
+            let mut expected = vec![
+                ("database", t.database.as_str().to_owned()),
+                ("table", t.table.as_str().to_owned()),
+                ("namespace", a.namespace.as_str().to_owned()),
+                ("deployment", a.deployment.as_str().to_owned()),
+            ];
+            expected.extend(a.run_id.as_ref().map(|r| ("run_id", r.as_str().to_owned())));
+            expected.extend(a.route.as_ref().map(|r| ("route", r.as_str().to_owned())));
+            prop_assert_eq!(one.params, expected);
+        }
+
+        #[test]
+        fn the_sql_of_doctor_depends_only_on_which_filters_are_given(
+            a in doctor_query(), b in doctor_query(), t in table(),
+        ) {
+            let (one, other) = (a.clickhouse_sql(&t), b.clickhouse_sql(&t));
+            let same_filters = a.run_id.is_some() == b.run_id.is_some()
+                && a.route.is_some() == b.route.is_some();
+            prop_assert_eq!(one.sql == other.sql, same_filters);
+            prop_assert_eq!(one.sql.contains(ROUTE_FILTER), a.route.is_some());
+            prop_assert_eq!(one.sql.contains(NO_OR_SAME_RUN_ID_FILTER), a.run_id.is_some());
+            let order = format!("{DOCTOR_ORDER} FORMAT JSON");
+            prop_assert!(one.sql.ends_with(&order));
+        }
+
+        #[test]
+        fn the_sql_of_trace_carries_the_trace_id_as_a_parameter(q in trace_query(), t in table()) {
+            let statement = q.clickhouse_sql(&t);
+            let sql = format!("{TRACE_SQL} FORMAT JSON");
+            prop_assert_eq!(&statement.sql, &sql);
+            prop_assert_eq!(
+                statement.params.last(),
+                Some(&("trace_id", q.trace_id.as_str().to_owned()))
+            );
+        }
+
+        #[test]
+        fn a_url_error_never_repeats_the_url(url in any::<String>()) {
+            if let Err(error) = url.parse::<Url>() {
+                prop_assert_eq!(error, URL_RULE);
+            }
+        }
+
+        #[test]
+        fn an_accepted_url_has_no_user_query_or_fragment(url in "(https?://)?[a-z@?#:/.]{0,12}") {
+            if let Ok(parsed) = url.parse::<Url>() {
+                prop_assert!(!parsed.as_str().contains(['@', '?', '#']));
+                prop_assert!(URL_SCHEMES.iter().any(|s| parsed.as_str().starts_with(s)));
+            }
+        }
+
+        #[test]
+        fn a_login_error_never_repeats_the_value(user in any::<String>(), password in any::<String>()) {
+            if let Err(error) = Login::new(Some(user.clone().into()), Some(password.clone().into())) {
+                for value in [&user, &password] {
+                    if value.chars().count() > 3 {
+                        prop_assert!(!error.contains(value.as_str()));
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn parse_trace_spans_never_panics_on_any_text(body in any::<String>()) {
+            let _ = parse_trace_spans(&body);
+            let _ = parse_spans(&body);
+            let _ = parse_timed_spans(&body);
+            let _ = parse_observed_spans(&body);
+        }
+    }
+}

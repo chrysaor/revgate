@@ -1,0 +1,328 @@
+//! The rows that a trace store answers with, and the rules that turn them into typed spans.
+//! The SQL of every store selects the same columns with the same meaning, so the stores share
+//! these parsers and the rule that keeps one row per `(trace_id, span_id)`.
+
+use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
+
+use serde::{Deserialize, Deserializer};
+
+use crate::diagnosis::{ObservedSpan, ObservedSpans};
+use crate::domain::{HttpStatus, Revision, ServerSpan, SpanId, StartTime, TimedSpan, TraceId};
+use crate::store::{DOCTOR_ROW_LIMIT, QueryError};
+use crate::trace::{Exception, SpanKind, SpanStatus, TraceSpan};
+
+pub const STATUS_CODE_ATTRIBUTE: &str = "http.response.status_code";
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum StatusValue {
+    Number(f64),
+    Text(String),
+}
+
+/// The status column: a JSON number, a text, or null. imbhd answers with the `f64` of
+/// `json_get_num` or null. ClickHouse answers with the text of the attribute, which the
+/// Collector exporter stores for every type of value, and the empty string for a missing
+/// attribute. A text is the number that Rust's `f64` parser reads from it, or none.
+fn status_value<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<f64>, D::Error> {
+    Ok(match Option::<StatusValue>::deserialize(deserializer)? {
+        Some(StatusValue::Number(number)) => Some(number),
+        Some(StatusValue::Text(text)) => text.parse().ok(),
+        None => None,
+    })
+}
+
+/// A row of the query of `compare`.
+#[derive(Deserialize)]
+pub struct Row {
+    trace_id: String,
+    span_id: String,
+    revision: String,
+    #[serde(default, deserialize_with = "status_value")]
+    http_status: Option<f64>,
+}
+
+/// A row of the query of `revisions`: a row of `compare` and the start in nanoseconds since
+/// the Unix epoch.
+#[derive(Deserialize)]
+pub struct TimedRow {
+    #[serde(flatten)]
+    row: Row,
+    start_ns: i64,
+}
+
+/// A row of the query of `doctor`, with each value reduced to what a check reads.
+#[derive(Deserialize)]
+pub struct ObservedRow {
+    trace_id: String,
+    span_id: String,
+    name: String,
+    revision: Option<String>,
+    has_run_id: i64,
+    #[serde(default, deserialize_with = "status_value")]
+    http_status: Option<f64>,
+}
+
+/// A row of the query of `trace`. `events` holds the events of the span in the form of the
+/// store, which the store turns into `Event` values.
+#[derive(Deserialize)]
+pub struct TraceRow<E> {
+    trace_id: String,
+    span_id: String,
+    parent_span_id: Option<String>,
+    name: String,
+    kind: String,
+    service: Option<String>,
+    start_ns: i64,
+    duration_ns: u64,
+    status_code: String,
+    status_message: Option<String>,
+    #[serde(default, deserialize_with = "status_value")]
+    http_status: Option<f64>,
+    revision: Option<String>,
+    events: E,
+}
+
+/// An event of a span. imbhd stores it as a JSON object and leaves out the name of an event
+/// without a name and the attributes of an event without attributes.
+#[derive(Deserialize)]
+pub struct Event {
+    pub name: Option<String>,
+    #[serde(default)]
+    pub attributes: serde_json::Map<String, serde_json::Value>,
+}
+
+/// A status must be a whole number from 100 to 599.
+fn http_status(value: Option<f64>) -> Result<HttpStatus, String> {
+    let value = value.ok_or_else(|| {
+        format!("{STATUS_CODE_ATTRIBUTE} is missing, or is neither a number nor a numeric string")
+    })?;
+    if value.fract() != 0.0 || !(0.0..=f64::from(u16::MAX)).contains(&value) {
+        return Err(format!(
+            "{STATUS_CODE_ATTRIBUTE} is not a whole number from 100 to 599: {value}"
+        ));
+    }
+    HttpStatus::try_from(value as u16).map_err(|e| format!("{STATUS_CODE_ATTRIBUTE}: {e}"))
+}
+
+fn parse_row(row: Row) -> Result<ServerSpan, String> {
+    Ok(ServerSpan {
+        trace_id: row.trace_id.parse::<TraceId>()?,
+        span_id: row.span_id.parse::<SpanId>()?,
+        revision: row.revision.parse::<Revision>()?,
+        http_status: http_status(row.http_status)?,
+    })
+}
+
+fn parse_timed_row(timed: TimedRow) -> Result<TimedSpan, String> {
+    Ok(TimedSpan {
+        span: parse_row(timed.row)?,
+        start_time: StartTime::from_unix_nanos(timed.start_ns),
+    })
+}
+
+fn describe_span(span: &ServerSpan) -> String {
+    format!(
+        "revision {} and status {}",
+        span.revision,
+        span.http_status.code()
+    )
+}
+
+fn describe_timed_span(timed: &TimedSpan) -> String {
+    format!(
+        "revision {}, status {}, and start time {}",
+        timed.span.revision,
+        timed.span.http_status.code(),
+        timed.start_time
+    )
+}
+
+/// Parses rows into one record per `(trace_id, span_id)`, ordered by those IDs. Rows that
+/// repeat a record give one record. Rows that share the IDs and differ are an error that
+/// names the store, the row, and both records.
+fn distinct<R, T: PartialEq>(
+    store: &str,
+    rows: Vec<R>,
+    parse: impl Fn(R) -> Result<T, String>,
+    ids: impl Fn(&T) -> (TraceId, SpanId),
+    describe: impl Fn(&T) -> String,
+) -> Result<Vec<T>, QueryError> {
+    let mut records = BTreeMap::new();
+    for (index, row) in rows.into_iter().enumerate() {
+        let record =
+            parse(row).map_err(|e| QueryError::new(format!("{store} row {index}: {e}")))?;
+        match records.entry(ids(&record)) {
+            Entry::Vacant(entry) => {
+                entry.insert(record);
+            }
+            Entry::Occupied(entry) if entry.get() == &record => {}
+            Entry::Occupied(entry) => {
+                let ((trace_id, span_id), earlier) = (entry.key(), entry.get());
+                return Err(QueryError::new(format!(
+                    "{store} row {index}: trace_id {} span_id {} has {}, \
+                     and an earlier row of the same span has {}",
+                    trace_id.as_str(),
+                    span_id.as_str(),
+                    describe(&record),
+                    describe(earlier),
+                )));
+            }
+        }
+    }
+    Ok(records.into_values().collect())
+}
+
+/// One span per `(trace_id, span_id)` of the rows of `compare`, ordered by those IDs. Rows
+/// that repeat a span with the same revision and status give one span. Rows that share the
+/// IDs and differ in revision or status are an error.
+pub fn spans(store: &str, rows: Vec<Row>) -> Result<Vec<ServerSpan>, QueryError> {
+    let ids = |span: &ServerSpan| (span.trace_id.clone(), span.span_id.clone());
+    distinct(store, rows, parse_row, ids, describe_span)
+}
+
+/// One span per `(trace_id, span_id)` of the rows of `revisions`, with the rules of `spans`.
+/// Rows of one span that differ in start time are also an error.
+pub fn timed_spans(store: &str, rows: Vec<TimedRow>) -> Result<Vec<TimedSpan>, QueryError> {
+    let ids = |timed: &TimedSpan| (timed.span.trace_id.clone(), timed.span.span_id.clone());
+    distinct(store, rows, parse_timed_row, ids, describe_timed_span)
+}
+
+fn parse_observed_row(row: ObservedRow) -> Result<ObservedSpan, String> {
+    Ok(ObservedSpan {
+        trace_id: row.trace_id.parse::<TraceId>()?,
+        span_id: row.span_id.parse::<SpanId>()?,
+        name: row.name,
+        revision: row.revision.and_then(|r| r.parse::<Revision>().ok()),
+        has_run_id: match row.has_run_id {
+            0 => false,
+            1 => true,
+            other => return Err(format!("has_run_id must be 0 or 1, got {other}")),
+        },
+        http_status: http_status(row.http_status).ok(),
+    })
+}
+
+fn describe_observed_span(span: &ObservedSpan) -> String {
+    format!(
+        "revision {}, {} run ID, status {}, and name {:?}",
+        span.revision
+            .as_ref()
+            .map_or_else(|| "none".to_owned(), Revision::to_string),
+        if span.has_run_id { "a" } else { "no" },
+        span.http_status
+            .map_or_else(|| "none".to_owned(), |s| s.code().to_string()),
+        span.name
+    )
+}
+
+/// One span per `(trace_id, span_id)` of the rows of `doctor`, ordered by those IDs. A missing
+/// or malformed revision, run ID, or status is an observation. Rows past `DOCTOR_ROW_LIMIT`
+/// are dropped and mark the result truncated. Rows of one span that differ are an error.
+pub fn observed_spans(
+    store: &str,
+    mut rows: Vec<ObservedRow>,
+) -> Result<ObservedSpans, QueryError> {
+    let truncated = rows.len() > DOCTOR_ROW_LIMIT;
+    rows.truncate(DOCTOR_ROW_LIMIT);
+    let ids = |span: &ObservedSpan| (span.trace_id.clone(), span.span_id.clone());
+    let spans = distinct(store, rows, parse_observed_row, ids, describe_observed_span)?;
+    Ok(ObservedSpans { spans, truncated })
+}
+
+/// The OpenTelemetry span kinds in upper case.
+fn span_kind(text: &str) -> Result<SpanKind, String> {
+    match text {
+        "UNSPECIFIED" => Ok(SpanKind::Unspecified),
+        "INTERNAL" => Ok(SpanKind::Internal),
+        "SERVER" => Ok(SpanKind::Server),
+        "CLIENT" => Ok(SpanKind::Client),
+        "PRODUCER" => Ok(SpanKind::Producer),
+        "CONSUMER" => Ok(SpanKind::Consumer),
+        _ => Err("kind is not an OpenTelemetry span kind".to_owned()),
+    }
+}
+
+/// The OpenTelemetry status codes in upper case.
+fn span_status(text: &str) -> Result<SpanStatus, String> {
+    match text {
+        "UNSET" => Ok(SpanStatus::Unset),
+        "OK" => Ok(SpanStatus::Ok),
+        "ERROR" => Ok(SpanStatus::Error),
+        _ => Err("status_code is not an OpenTelemetry status code".to_owned()),
+    }
+}
+
+/// The text of an attribute: a JSON string as it is, any other value as its JSON text.
+fn attribute_text(value: Option<&serde_json::Value>) -> Option<String> {
+    value.map(|value| match value {
+        serde_json::Value::String(text) => text.clone(),
+        other => other.to_string(),
+    })
+}
+
+/// The `exception` events, in their stored order.
+fn exceptions(events: Vec<Event>) -> Vec<Exception> {
+    events
+        .into_iter()
+        .filter(|event| event.name.as_deref() == Some("exception"))
+        .map(|event| Exception {
+            type_name: attribute_text(event.attributes.get("exception.type")),
+            message: attribute_text(event.attributes.get("exception.message")),
+        })
+        .collect()
+}
+
+fn parse_trace_row<E>(
+    row: TraceRow<E>,
+    events: &impl Fn(E) -> Result<Vec<Event>, String>,
+) -> Result<TraceSpan, String> {
+    Ok(TraceSpan {
+        trace_id: row.trace_id.parse::<TraceId>()?,
+        span_id: row.span_id.parse::<SpanId>()?,
+        parent_span_id: row
+            .parent_span_id
+            .map(|id| id.parse::<SpanId>())
+            .transpose()?,
+        name: row.name,
+        kind: span_kind(&row.kind)?,
+        service: row.service,
+        start_time: StartTime::from_unix_nanos(row.start_ns),
+        duration_ns: row.duration_ns,
+        status: span_status(&row.status_code)?,
+        status_message: row.status_message,
+        http_status: row
+            .http_status
+            .map(|status| http_status(Some(status)))
+            .transpose()?,
+        revision: row
+            .revision
+            .map(|revision| revision.parse::<Revision>())
+            .transpose()?,
+        exceptions: exceptions(events(row.events)?),
+    })
+}
+
+/// Names the fields of a span that hold no text from the app.
+fn describe_trace_span(span: &TraceSpan) -> String {
+    format!(
+        "start time {}, duration {} ns, and {} exceptions",
+        span.start_time,
+        span.duration_ns,
+        span.exceptions.len()
+    )
+}
+
+/// One span per `(trace_id, span_id)` of the rows of `trace`, ordered by those IDs. `events`
+/// reads the events of a row. Rows that repeat a span give one span. Rows that share the IDs
+/// and differ in any field are an error. An error names no text that the app wrote.
+pub fn trace_spans<E>(
+    store: &str,
+    rows: Vec<TraceRow<E>>,
+    events: impl Fn(E) -> Result<Vec<Event>, String>,
+) -> Result<Vec<TraceSpan>, QueryError> {
+    let ids = |span: &TraceSpan| (span.trace_id.clone(), span.span_id.clone());
+    let parse = |row| parse_trace_row(row, &events);
+    distinct(store, rows, parse, ids, describe_trace_span)
+}

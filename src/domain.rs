@@ -54,6 +54,31 @@ token_type!(Namespace, "namespace", 63);
 token_type!(DeploymentName, "deployment", 253);
 token_type!(RunId, "run id", 128);
 
+/// The name of a ClickHouse database or table: 1 to 255 ASCII letters, digits, and
+/// underscores. ClickHouse receives it as an `Identifier` query parameter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Identifier(String);
+
+impl Identifier {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl FromStr for Identifier {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        if value.is_empty() || value.len() > 255 {
+            return Err("a ClickHouse name must be 1 to 255 characters long".to_owned());
+        }
+        if !value.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return Err("a ClickHouse name may only contain [A-Za-z0-9_]".to_owned());
+        }
+        Ok(Self(value.to_owned()))
+    }
+}
+
 /// An HTTP route as it appears in a SERVER span name, such as `GET /checkout`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Route(String);
@@ -471,6 +496,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_identifier_is_1_to_255_ascii_letters_digits_and_underscores() {
+        for name in ["otel", "otel_traces", "_", "T2", &"a".repeat(255)] {
+            assert_eq!(name.parse::<Identifier>().unwrap().as_str(), name);
+        }
+        for name in [
+            "",
+            &"a".repeat(256),
+            "otel.otel_traces",
+            "otel-traces",
+            "a b",
+            "x;DROP",
+            "t`",
+            "t'",
+            "t\"",
+            "t\\",
+            "caf\u{e9}",
+            "\u{0}",
+        ] {
+            assert!(name.parse::<Identifier>().is_err(), "{name:?} was accepted");
+        }
+    }
+
+    #[test]
     fn a_max_delta_is_digits_with_an_optional_fraction_of_up_to_nine_digits() {
         for value in [
             "0",
@@ -692,6 +740,23 @@ mod properties {
         Config {
             failure_persistence: None,
             ..Config::default()
+        }
+    }
+
+    proptest! {
+        #![proptest_config(config())]
+
+        #[test]
+        fn an_accepted_identifier_holds_only_its_characters(name in "\\PC{0,8}") {
+            if let Ok(identifier) = name.parse::<Identifier>() {
+                prop_assert_eq!(identifier.as_str(), name.as_str());
+                prop_assert!(name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
+            }
+        }
+
+        #[test]
+        fn a_name_of_its_characters_is_an_identifier(name in "[A-Za-z0-9_]{1,255}") {
+            prop_assert!(name.parse::<Identifier>().is_ok());
         }
     }
 

@@ -933,6 +933,95 @@ mod over_tls {
         assert_eq!(imbh.request_count(), 3);
     }
 
+    fn clickhouse_behind_tls(server: Arc<ServerConfig>) -> FakeImbh {
+        let mut spans = rows(BASELINE, 100, |_| false);
+        spans.extend(rows(CANDIDATE, 100, |_| false));
+        let body = common::clickhouse_body(spans);
+        FakeImbh::listen(
+            "https",
+            move |tcp| {
+                let connection =
+                    ServerConnection::new(Arc::clone(&server)).map_err(io::Error::other)?;
+                Ok(StreamOwned::new(connection, tcp))
+            },
+            move |_| (200, body.clone()),
+        )
+    }
+
+    fn clickhouse_args(url: &str, flag: &str, ca_file: &Path) -> Vec<String> {
+        let mut args = base_args(None);
+        args.extend(
+            [
+                "--store",
+                "clickhouse",
+                "--clickhouse-url",
+                url,
+                flag,
+                ca_file.to_str().unwrap(),
+            ]
+            .map(String::from),
+        );
+        args
+    }
+
+    #[test]
+    fn a_ca_file_lets_compare_judge_clickhouse_behind_tls_with_the_password_in_a_header() {
+        let authority = Authority::new("revgate test CA");
+        let clickhouse = clickhouse_behind_tls(authority.server_for("127.0.0.1"));
+        let ca_file = file("ca-clickhouse.pem", authority.pem().as_bytes());
+        let url = clickhouse.url.clone();
+        let login = [
+            ("REVGATE_CLICKHOUSE_USER", "reader"),
+            ("REVGATE_CLICKHOUSE_PASSWORD", "tls-secret"),
+        ];
+
+        let flag = run_with_env(
+            &clickhouse_args(&url, "--clickhouse-ca-file", &ca_file),
+            &login,
+        );
+        let mut args = base_args(None);
+        args.extend(["--store", "clickhouse", "--clickhouse-url", &url].map(String::from));
+        let variable = run_with_env(
+            &args,
+            &[
+                login[0],
+                login[1],
+                ("REVGATE_CLICKHOUSE_CA_FILE", ca_file.to_str().unwrap()),
+            ],
+        );
+
+        for output in [flag, variable] {
+            assert_eq!(output.status.code(), Some(0), "{output:?}");
+            assert_eq!(json_stdout(&output)["status"], "pass");
+        }
+        let queries = clickhouse.clickhouse_queries();
+        assert_eq!(queries.len(), 2);
+        for query in queries {
+            assert_eq!(query.header("x-clickhouse-key"), Some("tls-secret"));
+            assert_eq!(query.param("table"), Some("otel_traces"));
+        }
+    }
+
+    #[test]
+    fn the_imbh_ca_file_does_not_make_clickhouse_trusted() {
+        let authority = Authority::new("revgate test CA");
+        let clickhouse = clickhouse_behind_tls(authority.server_for("127.0.0.1"));
+        let ca_file = file("ca-clickhouse-imbh.pem", authority.pem().as_bytes());
+
+        let error = query_error(&run(&clickhouse_args(
+            &clickhouse.url,
+            "--imbh-ca-file",
+            &ca_file,
+        )));
+
+        assert!(error.starts_with("ClickHouse request to "), "{error}");
+        assert!(
+            error.contains("invalid peer certificate: UnknownIssuer"),
+            "{error}"
+        );
+        assert_eq!(clickhouse.request_count(), 0);
+    }
+
     #[test]
     fn a_certificate_from_an_untrusted_ca_is_a_query_failure_with_exit_4() {
         let imbh = imbh_behind_tls(Authority::new("revgate test CA").server_for("127.0.0.1"));

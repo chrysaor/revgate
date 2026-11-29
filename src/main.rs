@@ -6,27 +6,45 @@ use std::time::Instant;
 use revgate::cli::{
     Cli, Command, CompareArgs, DoctorArgs, RevisionsArgs, SchemaName, SendArgs, TraceArgs,
 };
+use revgate::cli::{StoreArgs, StoreKind};
+use revgate::clickhouse;
 #[cfg(feature = "kubernetes")]
 use revgate::cluster;
 use revgate::diagnosis::{Check, Diagnosis};
 #[cfg(feature = "kubernetes")]
 use revgate::domain::ClusterView;
 use revgate::domain::RevisionSummary;
-use revgate::imbh::{self, Client};
+use revgate::imbh;
 use revgate::report::{
     self, COMPARE_SCHEMA, DOCTOR_SCHEMA, EXIT_INTERNAL, REVISIONS_SCHEMA, Report, SEND_SCHEMA,
     TRACE_SCHEMA,
 };
 use revgate::send::SendTally;
+use revgate::store::{self, TraceStore};
 use revgate::target;
 use revgate::trace::TraceView;
 use revgate::verdict::{evidence, judge};
 
+fn open(args: &StoreArgs) -> Box<dyn TraceStore> {
+    match args.store {
+        StoreKind::Imbh => Box::new(imbh::Client::new(
+            &args.imbh_url,
+            args.imbh_ca_file.as_ref(),
+        )),
+        StoreKind::Clickhouse => Box::new(clickhouse::Client::new(
+            &args.clickhouse_url,
+            args.clickhouse_ca_file.as_ref(),
+            args.clickhouse_table(),
+            args.clickhouse_login.clone(),
+        )),
+    }
+}
+
 fn compare(args: &CompareArgs) -> Report {
-    let client = Client::new(&args.imbh_url, args.imbh_ca_file.as_ref());
+    let client = open(&args.store);
     let query = args.span_query();
-    match imbh::poll(
-        &client,
+    match store::poll(
+        client.as_ref(),
         &query,
         args.expected_per_revision,
         args.timeout,
@@ -57,9 +75,9 @@ fn compare(args: &CompareArgs) -> Report {
 
 fn revisions(args: &RevisionsArgs) -> Report {
     #[cfg(feature = "kubernetes")]
-    let deadline = Instant::now() + args.timeout - imbh::closing_reserve(args.timeout);
-    let client = Client::new(&args.imbh_url, args.imbh_ca_file.as_ref());
-    match imbh::query_once(&client, &args.revision_query(), args.timeout) {
+    let deadline = Instant::now() + args.timeout - store::closing_reserve(args.timeout);
+    let client = open(&args.store);
+    match store::query_once(client.as_ref(), &args.revision_query(), args.timeout) {
         Ok(spans) => {
             let summaries = RevisionSummary::from_spans(&spans);
             eprintln!(
@@ -108,8 +126,8 @@ fn cluster_revisions(
 }
 
 fn doctor(args: &DoctorArgs) -> Report {
-    let client = Client::new(&args.imbh_url, args.imbh_ca_file.as_ref());
-    match imbh::observe_once(&client, &args.doctor_query(), args.timeout) {
+    let client = open(&args.store);
+    match store::observe_once(client.as_ref(), &args.doctor_query(), args.timeout) {
         Ok(observed) => {
             let diagnosis = Diagnosis::of(&observed, &Check::all(args.run_id.is_some()));
             let report = report::doctor(&diagnosis);
@@ -133,13 +151,13 @@ fn doctor(args: &DoctorArgs) -> Report {
 }
 
 fn trace(args: &TraceArgs) -> Report {
-    let client = Client::new(&args.imbh_url, args.imbh_ca_file.as_ref());
+    let client = open(&args.store);
     let trace_id = args.trace_id.as_str();
-    match imbh::query_trace(&client, &args.trace_query(), args.timeout) {
+    match store::query_trace(client.as_ref(), &args.trace_query(), args.timeout) {
         Ok(spans) => {
             let view = TraceView::from_spans(args.trace_id.clone(), spans);
             if view.span_count == 0 {
-                eprintln!("revgate: trace {trace_id}: no spans in IMBH");
+                eprintln!("revgate: trace {trace_id}: no spans in {}", client.name());
             } else {
                 eprintln!("revgate: trace {trace_id}: {} spans", view.span_count);
             }
