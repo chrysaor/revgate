@@ -7,7 +7,7 @@ use clap::error::ErrorKind;
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 
 use crate::domain::{DeploymentName, MaxDeltaPp, Namespace, Revision, Route, RunId};
-use crate::imbh::SpanQuery;
+use crate::imbh::{RevisionQuery, SpanQuery};
 
 #[derive(Debug, Parser)]
 #[command(name = "revgate", version, about)]
@@ -20,6 +20,8 @@ pub struct Cli {
 pub enum Command {
     /// Compare the HTTP 5xx rate of a candidate revision against a baseline revision.
     Compare(Box<CompareArgs>),
+    /// List the revisions of a Deployment that served SERVER spans, oldest first.
+    Revisions(RevisionsArgs),
     /// Print the JSON Schema of a command's output.
     Schema {
         #[arg(value_enum)]
@@ -30,6 +32,7 @@ pub enum Command {
 #[derive(Debug, Clone, Copy, ValueEnum)]
 pub enum SchemaName {
     Compare,
+    Revisions,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -43,6 +46,8 @@ fn parse_imbh_url(value: &str) -> Result<String, String> {
         _ => Err("IMBH URL must start with http:// and name a host".to_owned()),
     }
 }
+
+const DEFAULT_IMBH_URL: &str = "http://127.0.0.1:4318";
 
 const MAX_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
 
@@ -84,7 +89,7 @@ fn parse_timeout(value: &str) -> Result<Duration, String> {
 #[derive(Debug, Args)]
 pub struct CompareArgs {
     /// Base URL of imbhd.
-    #[arg(long, env = "REVGATE_IMBH_URL", default_value = "http://127.0.0.1:4318", value_parser = parse_imbh_url)]
+    #[arg(long, env = "REVGATE_IMBH_URL", default_value = DEFAULT_IMBH_URL, value_parser = parse_imbh_url)]
     pub imbh_url: String,
     /// Kubernetes namespace of the Deployment.
     #[arg(long)]
@@ -130,6 +135,39 @@ impl CompareArgs {
             route: self.route.clone(),
             baseline: self.baseline.clone(),
             candidate: self.candidate.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+pub struct RevisionsArgs {
+    /// Base URL of imbhd.
+    #[arg(long, env = "REVGATE_IMBH_URL", default_value = DEFAULT_IMBH_URL, value_parser = parse_imbh_url)]
+    pub imbh_url: String,
+    /// Kubernetes namespace of the Deployment.
+    #[arg(long)]
+    pub namespace: Namespace,
+    /// Name of the Deployment.
+    #[arg(long)]
+    pub deployment: DeploymentName,
+    /// Count only the spans of this test run, recorded in the `revgate.run_id` span attribute.
+    #[arg(long)]
+    pub run_id: Option<RunId>,
+    /// Count only the SERVER spans with this name, `{method} {http.route}`.
+    #[arg(long)]
+    pub route: Option<Route>,
+    /// Time limit for the whole command, such as `30s` or `2m`, at most `24h`.
+    #[arg(long, default_value = "30s", value_parser = parse_timeout)]
+    pub timeout: Duration,
+}
+
+impl RevisionsArgs {
+    pub fn revision_query(&self) -> RevisionQuery {
+        RevisionQuery {
+            namespace: self.namespace.clone(),
+            deployment: self.deployment.clone(),
+            run_id: self.run_id.clone(),
+            route: self.route.clone(),
         }
     }
 }
