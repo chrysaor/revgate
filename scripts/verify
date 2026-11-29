@@ -876,7 +876,7 @@ journeys() {
 	twins=1
 	checked_trace trace-not-found "$(python3 -I -c 'import os; print(os.urandom(16).hex())')" --status not_found
 
-	renamed_trace="$(python3 -I -c 'import hashlib; print(hashlib.sha256(b"journey-renamed/bbbbbbbbbb/0").digest()[:16].hex())')"
+	renamed_trace="$(python3 -I -c 'import hashlib; print(hashlib.sha256(b"renamed/journey-renamed/bbbbbbbbbb/0").digest()[:16].hex())')"
 	for flags in with without; do
 		count=$((count + 1))
 		dir="$root/trace-renamed-status-$flags-flag"

@@ -177,8 +177,8 @@ def run_next(c, binary, text):
         return
     words = shlex.split(lines[0])
     done = subprocess.run([binary] + words[1:], capture_output=True, timeout=60)
-    ran = done.returncode != 2 and bool(json.loads(done.stdout or b"null"))
-    c.expect(ran, f"the next command runs with exit {done.returncode}: {lines[0]}")
+    ran = done.returncode in (0, 1, 3) and bool(json.loads(done.stdout or b"null"))
+    c.expect(ran, f"the next command runs and ends in a verdict, exit {done.returncode}: {lines[0]}")
 
 
 def values(args):
