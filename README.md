@@ -4,11 +4,39 @@
 
 `revgate` tells an agent or a CI job whether a new revision of a Kubernetes Deployment returns more HTTP 5xx responses than the revision before it.
 
-You send the same test requests to both revisions. `revgate` reads the OpenTelemetry traces of those requests from [IMBH](https://github.com/moriyoshi/imbh) or from the ClickHouse table of the OpenTelemetry Collector `clickhouse` exporter, compares the 5xx rates, and prints one JSON object with a verdict and the trace IDs of failed requests.
+You send the same test requests to both revisions. `revgate` reads the OpenTelemetry traces of those requests from [IMBH](https://github.com/moriyoshi/imbh) or from the ClickHouse table of the OpenTelemetry Collector `clickhouse` exporter, compares the 5xx rates, and prints one JSON object with a verdict and the trace IDs of failed requests. At a terminal it prints the same report as text.
 
 The tool stays small by default: it reads traces and needs no cluster access. What costs more, such as a Kubernetes mode or an MCP server for agents, is opt-in. See [the direction](docs/design.md#direction).
 
 The project is at an early stage. `compare`, `revisions`, `doctor`, `trace`, and `send` pass their tests against a fake `imbhd`, against a real `imbhd` 0.9.0 and a real ClickHouse behind a real Collector with spans that a script sends, and on kind clusters with Kubernetes 1.37.0 and 1.35.8, where a sample app on a real Deployment records the spans during rolling updates. See [the design](docs/design.md), [the architecture](docs/architecture.md), and [the tests](docs/testing.md).
+
+At a terminal, `revgate compare` prints the verdict first and ends with the command to run next. This is the output of a run on kind, where the candidate failed 10 of 100 requests:
+
+```text
+$ revgate compare --imbh-url http://127.0.0.1:31461 --namespace demo --deployment checkout \
+    --route 'GET /checkout' --run-id kind-regression-20261129T130220 \
+    --baseline 596f88bcfc --candidate 6f84cbbccd --expected-per-revision 100 --max-delta-pp 5 --timeout 60s
+revgate: query 1: baseline 596f88bcfc observed 100/100, candidate 6f84cbbccd observed 100/100
+REGRESSION  the 5xx rate of the candidate rose by more than the allowance
+
+  revision    requests  5xx    rate
+  596f88bcfc       100    0   0.00%  baseline
+  6f84cbbccd       100   10  10.00%  candidate
+
+  difference  +10 pp
+  allowed     5 pp
+  expected    100 spans per revision
+
+  evidence
+    14d54121a7942cd3b06a37162e22147e  HTTP 500
+    21d710929cf44b3f8d589d56b380b7f8  HTTP 500
+    22980f610c55eb7a4ff48874f2ca9683  HTTP 500
+
+next
+  revgate trace 14d54121a7942cd3b06a37162e22147e --imbh-url http://127.0.0.1:31461
+```
+
+The first line is progress on stderr. A pipe, a file, or an agent gets the same report as one JSON object, and `--output json` or `--output text` chooses one. The status word is colored on a terminal, unless `NO_COLOR` is set.
 
 ## Why
 
@@ -26,7 +54,7 @@ A rollout that finishes is not a rollout that works. `kubectl rollout status` re
  revgate compare ──one SQL query, repeated until both sides are complete──▶ imbhd
         │
         ▼
- one JSON object on stdout and an exit code
+ one report on stdout, JSON or text, and an exit code
 ```
 
 1. Pause the rollout while both revisions serve, or keep the old revision next to the new one.
