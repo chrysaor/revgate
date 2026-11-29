@@ -114,7 +114,17 @@ revgate compare \
 
 The command writes the JSON object to stdout and progress logs to stderr. It never prompts, and it ends within `--timeout`.
 
-`--imbh-url` accepts only `http://` addresses in this version. You can set it with the `REVGATE_IMBH_URL` environment variable instead.
+`--imbh-url` accepts `http://` and `https://` addresses. You can set it with the `REVGATE_IMBH_URL` environment variable instead.
+
+Over `https://`, `revgate` verifies the certificate of the server and its host name, and there is no option to turn the check off. By default it trusts the Mozilla root certificates built into the binary, not the trust store of the system. When a private CA signs the certificate of the proxy in front of `imbhd`, pass that CA as a PEM file of at most 1 MiB with `--imbh-ca-file` or `REVGATE_IMBH_CA_FILE`. The file replaces the built-in roots, as `curl --cacert` does:
+
+```sh
+revgate compare --imbh-url https://imbh.internal.example --imbh-ca-file ca.pem ...
+```
+
+A file that cannot be read or holds no PEM certificate is an argument error with exit code 2. A certificate that the roots do not trust, a certificate for another host name, and a failed handshake are `query_failed` with exit code 4, and `error` names the cause, such as `invalid peer certificate: UnknownIssuer`.
+
+TLS is the default feature `tls`. `cargo install revgate --locked --no-default-features` builds a smaller binary without it, which rejects `https://` with exit code 2.
 
 | Exit code | Status | Meaning |
 | --- | --- | --- |
@@ -168,7 +178,7 @@ env:
 
 - It compares HTTP 5xx responses only. Latency, 4xx responses, and gRPC status codes are not part of the verdict.
 - One command judges one route. Run it once per route.
-- It reads traces from IMBH only, over `http://`.
+- It reads traces from IMBH only, over `http://` or `https://`. It sends no credentials, so a proxy that asks for a token or a client certificate rejects it.
 - It counts every span that it finds, so the app must keep every trace of a test run.
 - It does not send traffic and it does not change the rollout. Your script does both.
 - It is not a statistical test. With 100 requests per revision, one failed request moves the rate by one percentage point. Choose `--expected-per-revision` and `--max-delta-pp` with that in mind.
