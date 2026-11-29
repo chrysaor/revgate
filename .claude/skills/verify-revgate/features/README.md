@@ -11,7 +11,7 @@ This directory is the maintained source for verifying what a user of `revgate` c
 
 ## Driving conventions
 
-- Run every `compare` through `scripts/verify compare --`, every `revisions` through `scripts/verify revisions --`, and every `trace` through `scripts/verify trace`. The helper adds `--imbh-url` and keeps the evidence.
+- Run every `compare` through `scripts/verify compare --`, every `revisions` through `scripts/verify revisions --`, every `trace` through `scripts/verify trace`, and the built `revgate send` with the URL of the stand-in app or of the Service. The helper adds `--imbh-url` and keeps the evidence.
 - Use a new run ID for each ad hoc case, so spans of an earlier case do not count.
 - The baseline revision is `aaaaaaaaaa` and the candidate revision is `bbbbbbbbbb` in every `scripts/verify` recipe. On kind, the revisions are the hashes that the cluster assigns, and `rollouts.txt` lists them.
 - Treat every command as literal. Keep quoted values and flags unchanged.
@@ -35,6 +35,7 @@ Each feature file starts with an H1 title and one paragraph that describes the b
 - [List revisions](./list-revisions.md) covers `revisions`, its order, its filters, and `schema revisions`.
 - [Check the spans](./check-the-spans.md) covers `doctor`, each of its checks, no span, `truncated`, and `schema doctor`.
 - [Read a trace](./read-a-trace.md) covers `trace`, its bounds, untrusted text, `not_found`, and `schema trace`.
+- [Send the test requests](./send-requests.md) covers `send`, its tally, `incomplete`, header rules, and `schema send`.
 - [Output schema](./output-schema.md) covers `schema compare` and the shape of each status.
 - [Query failures](./query-failures.md) covers exit code 4.
 - [Connect over TLS](./connect-over-tls.md) covers `https://`, `--imbh-ca-file`, and the build without TLS.

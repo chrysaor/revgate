@@ -10,6 +10,8 @@ url="http://127.0.0.1:$port"
 proxy_image="${REVGATE_VERIFY_PROXY_IMAGE:-nginx:1.31.10-alpine-slim}"
 tls_port="${REVGATE_VERIFY_TLS_PORT:-$((port + 1))}"
 tls_url="https://localhost:$tls_port"
+app_port="${REVGATE_VERIFY_APP_PORT:-$((port + 2))}"
+app_url="http://127.0.0.1:$app_port"
 proxy="$name-tls"
 network="$name-net"
 tls_dir=".verify/$name-tls"
@@ -40,12 +42,14 @@ usage: scripts/verify <command>
   send --trace <seed> <children>  send one failing trace of a root and <children> spans with
                                   exception events and hostile text, and resend two of its spans
   trace <trace-id>                run revgate trace against the instance and keep evidence
-  journeys                        run every scripted journey and print PASS or FAIL per journey
+  journeys                        run every scripted journey and print PASS or FAIL per journey;
+                                  the send journeys start a stand-in app at $app_url that
+                                  answers as two revisions and posts its SERVER spans to imbhd
   all                             launch, journeys, cleanup
   cleanup                         remove the containers and the network that launch started
 
 environment: IMBH_IMAGE, REVGATE_VERIFY_PORT, REVGATE_VERIFY_NAME,
-             REVGATE_VERIFY_PROXY_IMAGE, REVGATE_VERIFY_TLS_PORT
+             REVGATE_VERIFY_PROXY_IMAGE, REVGATE_VERIFY_TLS_PORT, REVGATE_VERIFY_APP_PORT
 EOF
 }
 
@@ -266,6 +270,26 @@ run_trace() {
 	set -e
 	echo "$code" >"$dir/exit-code.txt"
 	return 0
+}
+
+run_send() {
+	send_dir="$1"
+	shift
+	printf 'revgate send' >"$send_dir/command.txt"
+	for arg in "$@"; do
+		printf " '%s'" "$arg" >>"$send_dir/command.txt"
+	done
+	echo >>"$send_dir/command.txt"
+	set +e
+	"$bin" send "$@" >"$send_dir/stdout.json" 2>"$send_dir/stderr.txt"
+	code=$?
+	set -e
+	echo "$code" >"$send_dir/exit-code.txt"
+	return 0
+}
+
+app_healthy() {
+	curl --silent --fail --max-time 2 "$app_url/healthz" >/dev/null 2>&1
 }
 
 trace() {
@@ -595,6 +619,102 @@ journeys() {
 		echo "FAIL  schema-trace (want the bytes of schema/trace.v1.json)" | tee -a "$summary"
 		failed=$((failed + 1))
 	fi
+
+	python3 -I scripts/kind-traffic.py app --port "$app_port" --imbh-url "$url" \
+		--baseline aaaaaaaaaa --candidate bbbbbbbbbb >"$root/send-app.txt" 2>&1 &
+	app_pid=$!
+	trap 'kill "$app_pid" 2>/dev/null || true' EXIT
+	tries=0
+	until app_healthy; do
+		tries=$((tries + 1))
+		if [ "$tries" -gt 60 ]; then
+			echo "the stand-in app did not answer at $app_url"
+			cat "$root/send-app.txt"
+			exit 1
+		fi
+		sleep 0.25
+	done
+
+	count=$((count + 1))
+	journey_dir="$root/send-then-compare"
+	mkdir -p "$journey_dir/sequential" "$journey_dir/concurrent" "$journey_dir/compare"
+	run_send "$journey_dir/sequential" --url "$app_url/checkout?i=7" --run-id journey-send --count 100 --timeout 60s
+	run_send "$journey_dir/concurrent" --url "$app_url/checkout?i=7" --run-id journey-send --count 100 \
+		--concurrency 8 --timeout 60s
+	if python3 -I scripts/kind-traffic.py wait "$url" journey-send 200 --timeout 30 >"$journey_dir/stored.txt"; then
+		expected="$(python3 -I scripts/kind-traffic.py expected --revisions aaaaaaaaaa,bbbbbbbbbb \
+			"$journey_dir/sequential/stdout.json" "$journey_dir/concurrent/stdout.json")"
+		run_compare "$journey_dir/compare" --namespace demo --deployment checkout --baseline aaaaaaaaaa \
+			--candidate bbbbbbbbbb --run-id journey-send --route 'GET /checkout' \
+			--expected-per-revision "$expected" --max-delta-pp 5 --timeout 10s
+		python3 -I scripts/kind-traffic.py sent "$url" journey-send \
+			--sent "$journey_dir/sequential/stdout.json,$journey_dir/sequential/exit-code.txt" \
+			--sent "$journey_dir/concurrent/stdout.json,$journey_dir/concurrent/exit-code.txt" \
+			--report "$journey_dir/compare/stdout.json" --exit-code "$journey_dir/compare/exit-code.txt" \
+			--baseline aaaaaaaaaa --candidate bbbbbbbbbb --status regression --min-observed 100 \
+			>"$journey_dir/check.txt" && checked=0 || checked=$?
+	else
+		echo "FAIL  imbhd did not hold the 200 spans of journey-send" >"$journey_dir/check.txt"
+		checked=1
+	fi
+	if [ "$checked" -eq 0 ]; then
+		echo "PASS  send-then-compare" | tee -a "$summary"
+	else
+		echo "FAIL  send-then-compare (see $journey_dir/check.txt)" | tee -a "$summary"
+		grep '^FAIL' "$journey_dir/check.txt" || true
+		failed=$((failed + 1))
+	fi
+
+	send_journey() {
+		id="$1"
+		want_code="$2"
+		want_text="$3"
+		shift 3
+		count=$((count + 1))
+		dir="$root/$id"
+		mkdir -p "$dir"
+		run_send "$dir" --run-id journey-send-other "$@"
+		code="$(cat "$dir/exit-code.txt")"
+		if [ "$code" -eq "$want_code" ] && grep --quiet --fixed-strings -- "$want_text" "$dir/stdout.json" &&
+			! grep --quiet --fixed-strings -- "$SEND_SECRET" "$dir/stdout.json" "$dir/stderr.txt"; then
+			echo "PASS  $id" | tee -a "$summary"
+		else
+			echo "FAIL  $id (exit $code, want exit $want_code and $want_text, and no header value)" | tee -a "$summary"
+			failed=$((failed + 1))
+		fi
+	}
+
+	SEND_SECRET="secret-$(python3 -I -c 'import os; print(os.urandom(8).hex())')"
+	closed_port="$(python3 -I -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')"
+	send_journey send-unreachable 8 '"status":"incomplete","run_id":"journey-send-other","requested":3,"sent":3,"answered":0' \
+		--url "http://127.0.0.1:$closed_port/checkout" --count 3 --header "authorization=Bearer $SEND_SECRET" --timeout 5s
+	send_journey tls-send-untrusted-ca 8 'invalid peer certificate: UnknownIssuer' \
+		--url "$tls_url/health" --count 1 --header "authorization=Bearer $SEND_SECRET" --timeout 5s
+
+	count=$((count + 1))
+	dir="$root/send-reject-header"
+	mkdir -p "$dir"
+	run_send "$dir" --url "$app_url/checkout" --run-id journey-send-other --count 1 --header "x-revgate-run-id=other"
+	if [ "$(cat "$dir/exit-code.txt")" -eq 2 ] && [ ! -s "$dir/stdout.json" ] &&
+		python3 -I scripts/kind-traffic.py wait "$url" journey-send-other 0 --timeout 0 >"$dir/stored.txt"; then
+		echo "PASS  send-reject-header" | tee -a "$summary"
+	else
+		echo "FAIL  send-reject-header (want exit 2, empty stdout, and no span of journey-send-other)" | tee -a "$summary"
+		failed=$((failed + 1))
+	fi
+
+	count=$((count + 1))
+	dir="$root/schema-send"
+	mkdir -p "$dir"
+	"$bin" schema send >"$dir/stdout.json"
+	if python3 -I -c 'import json, sys; json.load(open(sys.argv[1]))' "$dir/stdout.json" && cmp -s "$dir/stdout.json" schema/send.v1.json; then
+		echo "PASS  schema-send" | tee -a "$summary"
+	else
+		echo "FAIL  schema-send (want the bytes of schema/send.v1.json)" | tee -a "$summary"
+		failed=$((failed + 1))
+	fi
+	kill "$app_pid" 2>/dev/null || true
+	wait "$app_pid" 2>/dev/null || true
 
 	echo "journeys: $count, failed: $failed, image: $image" | tee -a "$summary"
 	echo "evidence in $root"

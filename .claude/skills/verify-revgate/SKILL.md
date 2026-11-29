@@ -5,7 +5,7 @@ description: "Prove behavior of the revgate CLI by running the built binary agai
 
 # Verify revgate
 
-`revgate` is a command-line tool. Its user is an agent or a CI job that runs `revgate revisions`, `revgate compare`, `revgate doctor`, and `revgate trace` and reads one JSON object and an exit code. This skill runs the built binary against a real `imbhd` and keeps what it printed. Unit tests and the fake `imbhd` in `tests/` do not prove that the SQL runs on IMBH. A journey against the real server does.
+`revgate` is a command-line tool. Its user is an agent or a CI job that runs `revgate send`, `revgate revisions`, `revgate compare`, `revgate doctor`, and `revgate trace` and reads one JSON object and an exit code. This skill runs the built binary against a real `imbhd` and keeps what it printed. Unit tests and the fake `imbhd` in `tests/` do not prove that the SQL runs on IMBH. A journey against the real server does.
 
 There are two paths, each behind one helper:
 
@@ -94,7 +94,7 @@ Run every scripted journey:
 scripts/verify journeys
 ```
 
-It prints `PASS` or `FAIL` per journey and ends with `journeys: 46, failed: 0, image: ...`. The journeys are the features in `features/`. `scripts/verify all` runs `launch`, `journeys`, and `cleanup` in one step, and CI runs it on every pull request.
+It prints `PASS` or `FAIL` per journey and ends with `journeys: 51, failed: 0, image: ...`. The journeys are the features in `features/`. `scripts/verify all` runs `launch`, `journeys`, and `cleanup` in one step, and CI runs it on every pull request.
 
 ### On kind
 
@@ -102,9 +102,9 @@ It prints `PASS` or `FAIL` per journey and ends with `journeys: 46, failed: 0, i
 scripts/verify-kind journeys
 ```
 
-The kind journeys drive the cluster the way a release does. Each step sets `FAIL_PERCENT` and `ROLLOUT` on the checkout Deployment with `kubectl set env`, waits for `kubectl rollout status` and for the Pods of every other revision to be deleted, and reads the new revision from the `pod-template-hash` label of the ReplicaSet. `scripts/kind-traffic.py send` then sends `GET /checkout?i=<n>` with the run ID and a `traceparent`, and logs the real status, the `x-revgate-revision` response header, and the trace ID of every request. After `compare`, `scripts/kind-traffic.py check` compares the tallies, the status, the exit code, `delta_pp`, and every `evidence` trace ID with that log. `kind-trace` runs `trace` on an `evidence` trace ID, and `scripts/kind-traffic.py trace` compares the report with the rows that `imbhd` stores and with the exception message that the sample app records for the logged request. A difference is a `FAIL`.
+The kind journeys drive the cluster the way a release does. Each step sets `FAIL_PERCENT` and `ROLLOUT` on the checkout Deployment with `kubectl set env`, waits for `kubectl rollout status` and for the Pods of every other revision to be deleted, and reads the new revision from the `pod-template-hash` label of the ReplicaSet. `scripts/kind-traffic.py send` then sends `GET /checkout?i=<n>` with the run ID and a `traceparent`, and logs the real status, the `x-revgate-revision` response header, and the trace ID of every request. After `compare`, `scripts/kind-traffic.py check` compares the tallies, the status, the exit code, `delta_pp`, and every `evidence` trace ID with that log. `kind-send` sends a run with `revgate send` alone, and `scripts/kind-traffic.py sent` compares its output with the spans that `imbhd` stores and with the report of `compare`. `kind-trace` runs `trace` on an `evidence` trace ID, and `scripts/kind-traffic.py trace` compares the report with the rows that `imbhd` stores and with the exception message that the sample app records for the logged request. A difference is a `FAIL`.
 
-It ends with `journeys: 9, failed: 0, kubernetes: v1.37.0, node image: ...`. `scripts/verify-kind all` runs `launch`, `journeys`, and `cleanup`, and exits with the first failure. CI runs it for Kubernetes 1.37.0 and 1.35.8.
+It ends with `journeys: 10, failed: 0, kubernetes: v1.37.0, node image: ...`. `scripts/verify-kind all` runs `launch`, `journeys`, and `cleanup`, and exits with the first failure. CI runs it for Kubernetes 1.37.0 and 1.35.8.
 
 ## Evidence
 
@@ -159,7 +159,7 @@ Cleanup removes the two containers and the network that `launch` started. It ref
 - `scripts/verify` is the entry point of the container path. With no argument it prints its usage.
 - `scripts/send-spans.py <url> <run-id> <rev:count:5xx>...` encodes the OTLP protobuf request by hand and posts it to `/v1/traces`. `scripts/verify send` calls it.
 - `scripts/verify-kind` is the entry point of the kind path. With no argument it prints its usage.
-- `scripts/kind-traffic.py` sends requests to the sample app (`send`), waits for spans in `imbhd` (`wait`), posts stored spans again with their IDs (`resend`, which reuses the encoder of `send-spans.py`), times a command (`timed`), and compares a report or the stored spans with the sender log (`check`, `attributes`). `cluster-revisions` compares a `revisions --cluster` report with the report of the same run without `--cluster` and with the ReplicaSets that `kubectl` read. `revisions` compares a `revisions` report with the counts and start times that `imbhd` computes itself, and optionally with a sender log and a ReplicaSet list. `doctor` compares a `doctor` report with the expected checks and asks `imbhd` whether each named trace holds a span that breaks the rule. `scripts/verify` uses it too.
+- `scripts/kind-traffic.py` sends requests to the sample app (`send`), waits for spans in `imbhd` (`wait`), posts stored spans again with their IDs (`resend`, which reuses the encoder of `send-spans.py`), times a command (`timed`), and compares a report or the stored spans with the sender log (`check`, `attributes`). `cluster-revisions` compares a `revisions --cluster` report with the report of the same run without `--cluster` and with the ReplicaSets that `kubectl` read. `revisions` compares a `revisions` report with the counts and start times that `imbhd` computes itself, and optionally with a sender log and a ReplicaSet list. `doctor` compares a `doctor` report with the expected checks and asks `imbhd` whether each named trace holds a span that breaks the rule. `app` is the stand-in app of the `send` journeys of `scripts/verify`, `sent` compares the output of `send` with the stored spans and with a `compare` report, and `expected` prints the smallest `answered` of the given revisions. `scripts/verify` uses it too.
 - `scripts/check.sh` runs formatting, the comment check, clippy, and the tests. It needs no Docker.
 
 ## Rules that bound verification

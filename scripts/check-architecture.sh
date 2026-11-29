@@ -3,7 +3,7 @@ set -eu
 
 cd "$(dirname -- "$0")/.."
 
-core="src/domain.rs src/verdict.rs src/report.rs src/diagnosis.rs src/trace.rs"
+core="src/domain.rs src/verdict.rs src/report.rs src/diagnosis.rs src/trace.rs src/send.rs"
 fail=0
 
 report() {
@@ -14,8 +14,8 @@ report() {
 	fi
 }
 
-report "the core depends on the shell (crate::cli, crate::imbh, crate::cluster):" \
-	"$(grep -nE 'crate::(cli|imbh|cluster)' $core || true)"
+report "the core depends on the shell (crate::cli, crate::imbh, crate::cluster, crate::target):" \
+	"$(grep -nE 'crate::(cli|imbh|cluster|target)' $core || true)"
 report "the core depends on an I/O crate (clap, ureq, kube, k8s_openapi, tokio):" \
 	"$(grep -nE '^use (clap|ureq|kube|k8s_openapi|tokio)|(clap|ureq|kube|k8s_openapi|tokio)::' $core || true)"
 report "the core does I/O (std::net, fs, io, env, process, thread, time, print macros):" \
@@ -28,6 +28,8 @@ report "src/diagnosis.rs depends on a module other than domain:" \
 	"$(grep -nE 'crate::' src/diagnosis.rs | grep -vE 'crate::domain' || true)"
 report "src/trace.rs depends on a module other than domain:" \
 	"$(grep -nE 'crate::' src/trace.rs | grep -vE 'crate::domain' || true)"
+report "src/send.rs depends on a module other than domain and verdict:" \
+	"$(grep -nE 'crate::' src/send.rs | grep -vE 'crate::(domain|verdict)' || true)"
 
 [ "$fail" -eq 0 ] && echo "architecture: PASS"
 exit "$fail"

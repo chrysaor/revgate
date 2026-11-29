@@ -1,4 +1,4 @@
-import argparse, datetime, importlib.util, json, os, pathlib, subprocess, sys, time, unicodedata, urllib.error, urllib.request
+import argparse, datetime, http.server, importlib.util, json, os, pathlib, subprocess, sys, threading, time, unicodedata, urllib.error, urllib.request
 
 ROUTE = "GET /checkout"
 EXIT_CODES = {"pass": 0, "regression": 1, "inconclusive": 3}
@@ -354,6 +354,116 @@ def doctor(args):
     return checks.finish()
 
 
+def app(args):
+    encoder = load_encoder()
+    lock = threading.Lock()
+    counts = {"requests": 0, "candidate": 0}
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *_):
+            pass
+
+        def answer(self, status, revision):
+            self.send_response(status)
+            if revision:
+                self.send_header("x-revgate-revision", revision)
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"ok")
+
+        def do_GET(self):
+            if self.path == "/healthz":
+                return self.answer(200, None)
+            with lock:
+                index = counts["requests"]
+                counts["requests"] += 1
+                if index % 2 == 0:
+                    revision, status = args.baseline, 200
+                else:
+                    revision = args.candidate
+                    status = 500 if counts["candidate"] % 10 == 0 else 200
+                    counts["candidate"] += 1
+            _, trace_id, parent, _ = self.headers.get("traceparent", "").split("-")
+            attrs = {"http.request.method": "GET", "http.route": "/checkout", "http.response.status_code": status}
+            if self.headers.get("x-revgate-run-id"):
+                attrs["revgate.run_id"] = self.headers["x-revgate-run-id"]
+            now = time.time_ns()
+            span = encoder.encode_span(bytes.fromhex(trace_id), os.urandom(8), bytes.fromhex(parent), ROUTE, KINDS["SERVER"],
+                                       attrs, now, now + 1_000_000)
+            resource = {"service.name": "checkout", "k8s.namespace.name": "demo", "k8s.deployment.name": "checkout",
+                        "k8s.pod.label.pod-template-hash": revision}
+            encoder.post(args.imbh_url, encoder.request(resource, [span], "checkout"))
+            self.answer(status, revision)
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
+    print(f"app: answers at http://127.0.0.1:{args.port}, alternating {args.baseline} and {args.candidate}, "
+          f"every tenth {args.candidate} response 500, spans to {args.imbh_url}", flush=True)
+    server.serve_forever()
+
+
+def sent(args):
+    checks = Checks()
+    totals, evidence = {}, []
+    for item in args.sent:
+        path, exit_path = item.split(",")
+        report = json.load(open(path))
+        exit_code = int(open(exit_path).read())
+        checks.expect(report.get("status") == "ok" and exit_code == 0,
+                      f"{path}: status {report.get('status')}, exit code {exit_code}, want ok and 0")
+        checks.expect(report.get("run_id") == args.run_id, f"{path}: run_id is {report.get('run_id')}, want {args.run_id}")
+        checks.expect(report.get("requested") == report.get("sent") == report.get("answered"),
+                      f"{path}: requested {report.get('requested')}, sent {report.get('sent')}, answered {report.get('answered')}")
+        listed = report.get("revisions", [])
+        checks.expect(sum(e.get("answered", 0) for e in listed) == report.get("answered") and report.get("truncated") is False,
+                      f"{path}: the revisions add up to answered {report.get('answered')} and nothing is left out")
+        for entry in listed:
+            revision = entry.get("revision")
+            checks.expect(revision in (args.baseline, args.candidate),
+                          f"{path}: revision {revision} answered, want {args.baseline} or {args.candidate}")
+            statuses = entry.get("statuses", {})
+            checks.expect(sum(statuses.values()) == entry.get("answered"), f"{path}: the statuses of {revision} add up to its answered")
+            total = totals.setdefault(revision, {"observed": 0, "http_5xx": 0})
+            total["observed"] += entry.get("answered", 0)
+            total["http_5xx"] += sum(n for code, n in statuses.items() if code.startswith("5"))
+            if revision == args.candidate:
+                evidence.extend(entry.get("evidence", []))
+    for revision in (args.baseline, args.candidate):
+        seen = totals.get(revision, {"observed": 0})["observed"]
+        checks.expect(seen >= args.min_observed, f"{revision} answered {seen} requests, the journey needs at least {args.min_observed}")
+    stored = stored_revisions(args.imbh_url, args.run_id, ROUTE)
+    checks.expect(sorted(stored) == sorted(totals), f"imbhd holds spans of {sorted(stored)}, send saw {sorted(totals)}")
+    for revision, total in sorted(totals.items()):
+        row = stored.get(revision, {})
+        checks.expect(row.get("stored") == row.get("observed") == total["observed"] and row.get("http_5xx") == total["http_5xx"],
+                      f"{revision}: imbhd stores {row.get('stored')} rows of {row.get('observed')} spans with http_5xx "
+                      f"{row.get('http_5xx')}; send counted {total['observed']} responses with http_5xx {total['http_5xx']}")
+    report = json.load(open(args.report))
+    exit_code = int(open(args.exit_code).read())
+    checks.expect(report.get("status") == args.status, f"compare status is {report.get('status')}, want {args.status}")
+    checks.expect(exit_code == EXIT_CODES[args.status], f"compare exit code is {exit_code}, want {EXIT_CODES[args.status]}")
+    for side, revision in (("baseline", args.baseline), ("candidate", args.candidate)):
+        got = report.get(side, {})
+        total = totals.get(revision, {"observed": 0, "http_5xx": 0})
+        checks.expect(got.get("revision") == revision and got.get("observed") == total["observed"]
+                      and got.get("http_5xx") == total["http_5xx"],
+                      f"{side} {revision}: compare observed {got.get('observed')}, http_5xx {got.get('http_5xx')}; "
+                      f"send counted {total['observed']}, http_5xx {total['http_5xx']}")
+    want = sorted(evidence, key=lambda e: e["trace_id"])[:3]
+    checks.expect(report.get("evidence") == want, f"compare evidence {report.get('evidence')} is the first three "
+                                                   f"candidate 5xx trace IDs that send printed: {want}")
+    return checks.finish()
+
+
+def expected(args):
+    totals = {}
+    for path in args.reports:
+        for entry in json.load(open(path)).get("revisions", []):
+            totals[entry.get("revision")] = totals.get(entry.get("revision"), 0) + entry.get("answered", 0)
+    print(min(totals.get(revision, 0) for revision in args.revisions))
+
+
 TRACE_EXIT_CODES = {"ok": 0, "not_found": 6}
 MAX_SPANS, MAX_EXCEPTIONS, NAME_LIMIT, MESSAGE_LIMIT = 64, 4, 256, 1024
 HIDDEN = {"\u061c", "\u200e", "\u200f", "\u2028", "\u2029"} | {chr(c) for c in range(0x202A, 0x202F)} | {chr(c) for c in range(0x2066, 0x206A)}
@@ -571,6 +681,30 @@ def main():
     p.add_argument("--log", help="a sender log of the checkout app that holds the trace")
     p.add_argument("--fail-percent", type=int, help="FAIL_PERCENT of the revision that served the trace")
     p.set_defaults(func=trace)
+
+    p = commands.add_parser("app", help="answer GET requests as two revisions and post the SERVER span of each to imbhd")
+    p.add_argument("--port", type=int, required=True)
+    p.add_argument("--imbh-url", required=True)
+    p.add_argument("--baseline", required=True)
+    p.add_argument("--candidate", required=True)
+    p.set_defaults(func=app)
+
+    p = commands.add_parser("sent", help="compare revgate send reports with imbhd and with a compare report of the run")
+    p.add_argument("imbh_url")
+    p.add_argument("run_id")
+    p.add_argument("--sent", action="append", required=True, help="<send report>,<exit code file>")
+    p.add_argument("--report", required=True, help="the compare report")
+    p.add_argument("--exit-code", required=True, help="the exit code file of compare")
+    p.add_argument("--baseline", required=True)
+    p.add_argument("--candidate", required=True)
+    p.add_argument("--status", required=True, choices=sorted(EXIT_CODES))
+    p.add_argument("--min-observed", type=int, default=1)
+    p.set_defaults(func=sent)
+
+    p = commands.add_parser("expected", help="print the fewest responses that one of the revisions gave across send reports")
+    p.add_argument("--revisions", required=True, type=lambda value: value.split(","))
+    p.add_argument("reports", nargs="+")
+    p.set_defaults(func=expected)
 
     args = parser.parse_args()
     sys.exit(args.func(args) or 0)

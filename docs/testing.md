@@ -10,7 +10,7 @@ This document explains how `revgate` is tested: what each layer proves, what it 
 | Dependency checks | `deny.toml` | `cargo deny check` | cargo-deny 0.20.2, network |
 | Unit tests | `mod tests` in `src/*.rs` | `cargo test --lib` | Rust |
 | Property tests | `mod properties` in `src/*.rs` | `cargo test --lib` | Rust |
-| Contract tests | `tests/compare.rs`, `tests/revisions.rs`, `tests/doctor.rs`, `tests/trace.rs`, `tests/cluster.rs`, `tests/common/mod.rs` | `cargo test --tests`, and `cargo test --tests --features kubernetes` for `tests/cluster.rs` | Rust |
+| Contract tests | `tests/compare.rs`, `tests/revisions.rs`, `tests/doctor.rs`, `tests/trace.rs`, `tests/send.rs`, `tests/cluster.rs`, `tests/common/mod.rs` | `cargo test --tests`, and `cargo test --tests --features kubernetes` for `tests/cluster.rs` | Rust |
 | Mutation tests | `.cargo/mutants.toml` | `scripts/mutants.sh` | cargo-mutants 27.1.0 |
 | Real `imbhd` | `scripts/verify` | `scripts/verify all` | Docker, Python 3, `openssl` |
 | Reproduction on kind | `scripts/verify-kind` | `scripts/verify-kind all` | Docker, Python 3, kind v0.33.0 |
@@ -37,10 +37,11 @@ A property test states a rule for every value that a strategy generates, with [p
 
 | Module | Properties |
 | --- | --- |
-| `domain` | Each constructor accepts exactly the documented characters and lengths and never panics. Trace and span IDs are stored in lowercase, and parsing is idempotent. An allowance is accepted exactly when it is a plain decimal with at most 9 fraction digits that fits in a `u64` without the point, and it keeps its exact digits. An HTTP status is accepted exactly from 100 to 599. Tallies count the spans of each revision. A start time prints as RFC 3339 that reads back as the same instant, and start times sort as their text sorts. Revision summaries count every span once and do not depend on the order of the spans. |
+| `domain` | Each constructor accepts exactly the documented characters and lengths and never panics. Trace and span IDs are stored in lowercase, and parsing is idempotent. An allowance is accepted exactly when it is a plain decimal with at most 9 fraction digits that fits in a `u64` without the point, and it keeps its exact digits. An HTTP status is accepted exactly from 100 to 599. Tallies count the spans of each revision. A start time prints as RFC 3339 that reads back as the same instant, and start times sort as their text sorts. Revision summaries count every span once and do not depend on the order of the spans. A trace ID made from a number is that number in 32 lowercase hexadecimal digits. |
 | `verdict` | `judge` agrees with exact rational arithmetic for any `u64` counts and any accepted allowance, also at the smallest allowance that passes, and the sign of `delta_pp` is the sign of the increase. A revision with fewer spans than expected is inconclusive. An increase equal to the allowance passes. One more candidate failure never improves the verdict, and one more baseline failure never worsens it. `evidence` holds at most three failures, ordered by trace ID, taken from the input, whatever the input order. |
 | `diagnosis` | A span name passes `span_name` exactly when it is a route with a method in capital letters and a path. Each check counts the spans that break its rule and names the first three distinct trace IDs among them in order, whatever the order of the spans, and no check runs on no span. |
-| `report` | Every report matches `schema/compare.v1.json`, `schema/revisions.v1.json`, `schema/doctor.v1.json`, or `schema/trace.v1.json`, a `revisions` report keeps each summary in order, a `doctor` report keeps each check in order, a `trace` report keeps each span of the view, and its status and exit code follow the table in [the design](design.md#output-contract). |
+| `send` | A tally counts every outcome once, as answered or not, and the statuses of each revision add up to its answered count. It keeps at most 16 labelled revisions, those with the most responses, in revision order, and sets `truncated` exactly when it left one out. The evidence of each revision is the three 5xx responses with the lowest trace IDs. None of this depends on the order of the answers. |
+| `report` | Every report matches `schema/compare.v1.json`, `schema/revisions.v1.json`, `schema/doctor.v1.json`, `schema/trace.v1.json`, or `schema/send.v1.json`, a `revisions` report keeps each summary in order, a `doctor` report keeps each check in order, a `trace` report keeps each span of the view, and its status and exit code follow the table in [the design](design.md#output-contract). |
 | `trace` | A text keeps the longest prefix of its characters, with the hidden ones replaced by U+FFFD, that fits its byte limit, and is marked cut exactly when it lost a character. A view keeps at most 64 spans in order, counts every span, keeps the earliest spans of each group, and keeps only failing spans when it leaves out a failing one. Each kept span is its original with its text bounded. A view does not depend on the order of the spans. |
 | `imbh` | `sql_literal` gives one SQL string literal that reads back as its input. The text of `SpanQuery::sql` outside its literals does not depend on the arguments. `parse_spans` never panics on any text, any JSON, or a row with one or more bad fields, resent or reordered rows give the same spans and tallies, and rows that share a trace ID and a span ID and differ in revision or status fail in every order. The same holds for `parse_timed_spans`, which accepts a row exactly when `parse_spans` accepts it and its start time is a whole number, and also fails on rows of one span that differ in start time. The text of `RevisionQuery::sql` and of `DoctorQuery::sql` outside its literals depends only on the filters given. `parse_observed_spans` never panics on any JSON, keeps the revision and the status of every row that `parse_spans` accepts, gives the same spans for resent or reordered rows, and fails in every order on rows of one span that differ. `TraceQuery::sql` differs only in the trace ID. `parse_trace_spans` reads rows back as their spans whatever the case of the IDs, the other events, and the resent rows, fails on rows of one span that differ in any field, and never panics. |
 
@@ -50,15 +51,17 @@ A property does not prove that the SQL runs on IMBH, or that the lexer in the te
 
 ### Contract tests
 
-`tests/compare.rs`, `tests/revisions.rs`, `tests/doctor.rs`, and `tests/trace.rs` run the built binary against a fake `imbhd` in the test process. `tests/common/mod.rs` holds the fake and the helpers that they share. They prove the contract of the CLI: the stdout object, the exit code, the time limit, and the request that `imbhd` receives. Every stdout object is validated against the schema of its command with the [jsonschema](https://docs.rs/jsonschema/0.63.2/jsonschema/) crate, and the schema itself is validated against the draft 2020-12 meta-schema.
+`tests/compare.rs`, `tests/revisions.rs`, `tests/doctor.rs`, and `tests/trace.rs` run the built binary against a fake `imbhd` in the test process. `tests/send.rs` runs it against a fake app under test, a TCP server that records each request and answers with a status, headers, and a delay that the test chooses. `tests/common/mod.rs` holds the fake and the helpers that they share. They prove the contract of the CLI: the stdout object, the exit code, the time limit, and the request that `imbhd` receives. Every stdout object is validated against the schema of its command with the [jsonschema](https://docs.rs/jsonschema/0.63.2/jsonschema/) crate, and the schema itself is validated against the draft 2020-12 meta-schema.
 
 The fake answers what the test tells it to. It does not prove that the SQL runs on IMBH or that IMBH returns rows in that shape.
 
 The fake can also listen behind TLS with rustls. The tests in `mod over_tls` create a CA and a server certificate with ECDSA P-256 keys from `ring` each time they run, so the repository holds no private key. They prove that `compare` judges an `https://` `imbhd` with `--imbh-ca-file` or `REVGATE_IMBH_CA_FILE`, that a certificate from another CA and a certificate for another host are exit code 4, that a server that never answers the TLS handshake still ends within `--timeout`, and that a CA file that cannot be read, is larger than 1 MiB, or holds no certificate is exit code 2. The certificates are built in the test with a small DER encoder, because `rcgen` needs the `time` crate, and every version of `time` without the advisory RUSTSEC-2026-0009 needs Rust 1.88, above the MSRV of 1.85.
 
+`tests/send.rs` proves the requests that `send` sends: the run ID and a different `traceparent` on each, the method and the headers of `--header`, no framing header on GET and `content-length: 0` on POST, one connection per request, a 302 that is not followed, and at most `--concurrency` requests in flight, which the fake counts. It proves the tally of each revision against what the fake answered, exit code 8 for an app that is unreachable, answers with a status outside 100 to 599, or answers too slowly, and that no header value and no URL reach stdout or stderr. Over TLS it proves only that the first bytes on the wire are a TLS handshake: the certificate check is the one of the IMBH client, which `mod over_tls` of `tests/compare.rs` and the journey `tls-send-untrusted-ca` of `scripts/verify` cover.
+
 `tests/trace.rs` also sends span text with quotes, line breaks, control characters, a bidirectional override, and 5000 bytes, and checks that the output stays one JSON object with that text inside its strings and that stderr does not show it.
 
-Nine tests measure wall time, eight in a build without TLS, because the contract says the command ends within `--timeout`. They are the only tests that depend on the speed of the machine. The first start of the binary in a test process took 300 to 350 ms on macOS on 2026-11-29, and later starts took 2 to 5 ms, so `common::warm_up` runs `revgate --version` once, and a test that measures time calls it before it starts the clock. The binary with the `kubernetes` feature is larger, and its first start made a test of 2 seconds take 2.5 seconds when the clock started first. The tests of a slow `imbhd` use `--timeout 3s` and measure from the first request that the fake records, which leaves the whole closing reserve of 250 ms as margin. Prefer a request count or the stdout object to a clock in a new test.
+Ten tests measure wall time in the default build, nine in a build without TLS, and two more of `tests/cluster.rs` in the build with the `kubernetes` feature, because the contract says the command ends within `--timeout`. They are the only tests that depend on the speed of the machine. The first start of the binary in a test process took 300 to 350 ms on macOS on 2026-11-29, and later starts took 2 to 5 ms, so `common::warm_up` runs `revgate --version` once, and a test that measures time calls it before it starts the clock. The binary with the `kubernetes` feature is larger, and its first start made a test of 2 seconds take 2.5 seconds when the clock started first. The tests of a slow `imbhd` use `--timeout 3s` and measure from the first request that the fake records, which leaves the whole closing reserve of 250 ms as margin. The test of a slow app in `tests/send.rs` also uses `--timeout 3s` and measures from the request that the fake app records. A bound on the whole command failed 4 of 25 runs on a loaded machine on 2026-11-29: the first request arrived 1.1 to 2.4 s after the test started the process, and the command still ended 2.75 s after it. `the_largest_count_and_concurrency_are_accepted` needs 64 connections to open within the 1.8 s before the deadline of `--timeout 2s`, and the fake holds each one for 8 s. Prefer a request count or the stdout object to a clock in a new test.
 
 ### Mutation tests
 
@@ -74,7 +77,7 @@ CI runs every mutant on every pull request and on `main`, in eight jobs that eac
 
 ### The build without TLS
 
-`scripts/check.sh` runs `cargo clippy --no-default-features` on every target and `cargo test --no-default-features --test compare without_tls`. The test proves that this build rejects `https://` and `--imbh-ca-file` with exit code 2 and says that it has no TLS support. The other contract tests use `http://` and run in the default build only.
+`scripts/check.sh` runs `cargo clippy --no-default-features` on every target and `cargo test --no-default-features --test compare --test send without_tls`. The tests prove that this build rejects `https://` in `--imbh-url` and `--url`, and `--imbh-ca-file`, with exit code 2 and says that it has no TLS support. The other contract tests use `http://` and run in the default build only.
 
 ### The Kubernetes mode
 
@@ -86,7 +89,7 @@ The fake proves the contract of the CLI and how `kube` behaves. The journey `kin
 
 ### Real `imbhd`
 
-`scripts/verify all` starts `imbhd` 0.9.0 in Docker, sends spans over OTLP/HTTP, and runs the built CLI. It proves the SQL and the row parser against the server. It also starts `nginx:1.31.10-alpine-slim` on the same Docker network as a proxy that terminates TLS in front of `imbhd`, with a CA and a server certificate that `openssl` creates for the run. The journey `tls-private-ca` proves a `pass` through the proxy with `--imbh-ca-file`, and `tls-untrusted-ca` proves exit code 4 without it. The commands work with OpenSSL 3 on the Ubuntu runner and with LibreSSL 3.3.6, the `openssl` of macOS. [The design](design.md#what-scriptsverify-all-confirms-against-a-real-imbhd) lists the facts it confirmed.
+`scripts/verify all` starts `imbhd` 0.9.0 in Docker, sends spans over OTLP/HTTP, and runs the built CLI. It proves the SQL and the row parser against the server. It also starts `nginx:1.31.10-alpine-slim` on the same Docker network as a proxy that terminates TLS in front of `imbhd`, with a CA and a server certificate that `openssl` creates for the run. The journey `tls-private-ca` proves a `pass` through the proxy with `--imbh-ca-file`, and `tls-untrusted-ca` proves exit code 4 without it. The last journeys start `scripts/kind-traffic.py app`, a stand-in app on the host that answers as two revisions and posts the SERVER span of each request to `imbhd`, and prove that `send` and then `compare` judge a run without any other sender, and that the counts of `send` match the spans that `imbhd` stored. The commands work with OpenSSL 3 on the Ubuntu runner and with LibreSSL 3.3.6, the `openssl` of macOS. [The design](design.md#what-scriptsverify-all-confirms-against-a-real-imbhd) lists the facts it confirmed.
 
 ### Reproduction on kind
 
@@ -116,6 +119,8 @@ While the repository is private, the macOS check runs only on a push to `main`, 
 | TLS or the CA file | A contract test in `mod over_tls` of `tests/compare.rs`, and a journey in `scripts/verify`. |
 | The SQL or row parsing | A property in `src/imbh.rs`, and a journey in `scripts/verify`. |
 | The Kubernetes mode | A unit test or a property of `replica_set_revisions` in `src/cluster.rs` or of `ClusterView::join` in `src/domain.rs`, a contract test in `tests/cluster.rs` with the fake API server, and the journey `kind-revisions-cluster`. |
+| The requests of `send` | A contract test in `tests/send.rs` with the fake app, and a journey in `scripts/verify`. |
+| A rule of the tally of `send` | A unit test or a property in `src/send.rs`. |
 | Rollouts, the sample app, or `deploy/kind/` | A journey in `scripts/verify-kind`. |
 
 ## Start with a failing test
@@ -146,12 +151,13 @@ Write the result in the description of the release pull request: the number of t
 
 ## Excluded mutants
 
-`.cargo/mutants.toml` excludes three mutants.
+`.cargo/mutants.toml` excludes four mutants.
 
 | Mutant | Why it is excluded |
 | --- | --- |
 | `src/imbh.rs`: replace `<` with `<=` in `poll` | The loop condition `Instant::now() + interval < deadline` and its `<=` form differ only when the sum equals the deadline to the nanosecond, which no test can arrange. The `<=` form then sleeps once more, finds no time left, and ends with the same observation. |
 | `src/imbh.rs`: replace `CaCertificates::read` with `Ok(Default::default())`, and `CaCertificates::trust` with `Default::default()` | The `read` and `trust` of the build without TLS are code that the default build does not compile, so no test of the default build reaches them. The build without TLS rejects both mutants, because `CaCertificates` is an empty enum there, and neither it nor `ConfigBuilder<AgentScope>` implements `Default`. The patterns also match `read` and `trust` of the default build, whose same mutants are unviable for the same reason. |
+| `src/target.rs`: replace `\|` with `^` in `trace_context` | The two halves of the trace ID are a `u64` shifted 64 bits left and a `u64`, so no bit is set in both. Exclusive or and inclusive or then give the same number for every input. |
 
 ## Limits
 

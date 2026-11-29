@@ -8,7 +8,7 @@ You send the same test requests to both revisions. `revgate` reads the OpenTelem
 
 The tool stays small by default: it reads traces and needs no cluster access. What costs more, such as a Kubernetes mode or an MCP server for agents, is opt-in. See [the direction](docs/design.md#direction).
 
-The project is at an early stage. `compare`, `revisions`, and `doctor` pass their tests against a fake `imbhd`, against a real `imbhd` 0.9.0 with spans that a script sends, and on kind clusters with Kubernetes 1.37.0 and 1.35.8, where a sample app on a real Deployment records the spans during rolling updates. See [the design](docs/design.md), [the architecture](docs/architecture.md), and [the tests](docs/testing.md).
+The project is at an early stage. `compare`, `revisions`, `doctor`, `trace`, and `send` pass their tests against a fake `imbhd`, against a real `imbhd` 0.9.0 with spans that a script sends, and on kind clusters with Kubernetes 1.37.0 and 1.35.8, where a sample app on a real Deployment records the spans during rolling updates. See [the design](docs/design.md), [the architecture](docs/architecture.md), and [the tests](docs/testing.md).
 
 ## Why
 
@@ -19,7 +19,7 @@ A rollout that finishes is not a rollout that works. `kubectl rollout status` re
 ## How it works
 
 ```text
- test sender ──requests with x-revgate-run-id──▶ Service ──▶ Pods of the baseline revision
+ revgate send ──requests with x-revgate-run-id──▶ Service ──▶ Pods of the baseline revision
                                                         └──▶ Pods of the candidate revision
                                                                     │ one SERVER span per request
                                                                     ▼
@@ -30,7 +30,7 @@ A rollout that finishes is not a rollout that works. `kubectl rollout status` re
 ```
 
 1. Pause the rollout while both revisions serve, or keep the old revision next to the new one.
-2. Send test requests with a run ID that no other run uses. The app copies the ID to the span attribute `revgate.run_id`.
+2. Send test requests with a run ID that no other run uses, with `revgate send` or a sender of your own. The app copies the ID to the span attribute `revgate.run_id`.
 3. Run `revgate revisions` to read the two revisions that served the run.
 4. Run `revgate compare` with the two revisions and the fewest spans you expect from each.
 5. Act on the exit code. Continue the rollout on 0, roll back on 1, and treat every other code as no answer.
@@ -54,6 +54,55 @@ cargo install revgate --locked
 [The releases](https://github.com/chrysaor/revgate/releases) have archives with a built binary for Linux on x86-64 and ARM64 and for macOS on Apple silicon. Each archive has a `.sha256` file.
 
 The build needs Rust 1.95 or later.
+
+## Send the test requests
+
+`revgate send` sends the requests of a test run, so a script needs no other sender. Each request carries the run ID in `x-revgate-run-id` and a `traceparent` of its own, and each opens its own connection, so kube-proxy spreads the requests over the Pods of both revisions.
+
+```sh
+revgate send --url 'http://127.0.0.1:14330/checkout?i=5' --run-id smoke-42 --count 100 --concurrency 4 --timeout 60s
+```
+
+This is the output for the sample app on kind during a paused rollout, where the candidate fails every request with `i=5`:
+
+```json
+{
+	"schema_version": 1,
+	"status": "ok",
+	"run_id": "smoke-42",
+	"requested": 100,
+	"sent": 100,
+	"answered": 100,
+	"truncated": false,
+	"revisions": [
+		{
+			"revision": "5b75b7b4c",
+			"answered": 36,
+			"statuses": {"500": 36},
+			"evidence": [
+				{"trace_id": "0034dcf672e3ac6204687aeafa845224", "http_status": 500},
+				{"trace_id": "074a76447716279febd4a33f3ca062bb", "http_status": 500},
+				{"trace_id": "081c890376a7accc03503f106576d986", "http_status": 500}
+			]
+		},
+		{"revision": "85c9496494", "answered": 64, "statuses": {"200": 64}, "evidence": []}
+	]
+}
+```
+
+- A revision is the `x-revgate-revision` response header, when the app sets it. Responses without it count under `"revision": null`. `answered` of a revision is the count of spans that `compare` will observe, so the smaller one is a good `--expected-per-revision`.
+- `--method` (GET by default) and `--header name=value` shape the requests. No request has a body. A redirect is counted, not followed, so the run ID and your headers never reach another host. Header values never appear in the output.
+- `--timeout` bounds the whole command. No request starts after it runs out.
+- It is not a load generator: it has no rate and measures no latency.
+
+| Exit code | Status | Meaning |
+| --- | --- | --- |
+| 0 | `ok` | Every request got a response, whatever its status. A 5xx is for `compare` to judge. |
+| 2 | none | An argument is missing or malformed, such as a header that revgate sets itself. |
+| 5 | none | revgate could not encode or write its report. |
+| 8 | `incomplete` | Some requests got no response, or the timeout ran out first. `error` says why. Sending again with the same run ID adds to the run. |
+
+Print the JSON Schema of the output with `revgate schema send`. The same schema is in [`schema/send.v1.json`](schema/send.v1.json).
 
 ## List the revisions
 
@@ -299,7 +348,7 @@ Print the JSON Schema of the output with `revgate schema doctor`. The same schem
 - One command judges one route. Run it once per route.
 - It reads traces from IMBH only, over `http://` or `https://`. It sends no credentials, so a proxy that asks for a token or a client certificate rejects it.
 - It counts every span that it finds, so the app must keep every trace of a test run.
-- It does not send traffic and it does not change the rollout. Your script does both.
+- `send` sends test requests, not load, to one URL. Nothing in revgate changes the rollout. Your script does that.
 - It is not a statistical test. With 100 requests per revision, one failed request moves the rate by one percentage point. Choose `--expected-per-revision` and `--max-delta-pp` with that in mind.
 
 ## Contribute
