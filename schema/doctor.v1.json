@@ -1,0 +1,154 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/chrysaor/revgate/blob/main/schema/doctor.v1.json",
+  "title": "revgate doctor output",
+  "description": "The single JSON object that `revgate doctor` writes to stdout. Exit codes: 0 ok, 1 checks_failed, 4 query_failed. Exit code 5 means that revgate could not write this object.",
+  "type": "object",
+  "required": ["schema_version", "status"],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "status": { "enum": ["ok", "checks_failed", "query_failed"] }
+  },
+  "oneOf": [
+    {
+      "description": "Spans were found and every check passed.",
+      "type": "object",
+      "required": ["schema_version", "status", "truncated", "checks"],
+      "additionalProperties": false,
+      "properties": {
+        "schema_version": { "const": 1 },
+        "status": { "const": "ok" },
+        "truncated": { "$ref": "#/$defs/truncated" },
+        "checks": {
+          "type": "array",
+          "prefixItems": [{ "$ref": "#/$defs/spans_found_ok" }],
+          "items": { "$ref": "#/$defs/span_check_ok" },
+          "minItems": 2,
+          "maxItems": 5
+        }
+      }
+    },
+    {
+      "description": "No span was found, so spans_found is the only check.",
+      "type": "object",
+      "required": ["schema_version", "status", "truncated", "checks"],
+      "additionalProperties": false,
+      "properties": {
+        "schema_version": { "const": 1 },
+        "status": { "const": "checks_failed" },
+        "truncated": { "const": false },
+        "checks": {
+          "type": "array",
+          "prefixItems": [{ "$ref": "#/$defs/spans_found_failed" }],
+          "items": false
+        }
+      }
+    },
+    {
+      "description": "Spans were found and at least one of them breaks a check.",
+      "type": "object",
+      "required": ["schema_version", "status", "truncated", "checks"],
+      "additionalProperties": false,
+      "properties": {
+        "schema_version": { "const": 1 },
+        "status": { "const": "checks_failed" },
+        "truncated": { "$ref": "#/$defs/truncated" },
+        "checks": {
+          "type": "array",
+          "prefixItems": [{ "$ref": "#/$defs/spans_found_ok" }],
+          "items": { "$ref": "#/$defs/span_check" },
+          "contains": { "$ref": "#/$defs/span_check_failed" },
+          "minItems": 2,
+          "maxItems": 5
+        }
+      }
+    },
+    {
+      "description": "The IMBH request failed, answered with a non-2xx status, or returned rows that could not be parsed.",
+      "type": "object",
+      "required": ["schema_version", "status", "error"],
+      "additionalProperties": false,
+      "properties": {
+        "schema_version": { "const": 1 },
+        "status": { "const": "query_failed" },
+        "error": { "type": "string" }
+      }
+    }
+  ],
+  "$defs": {
+    "truncated": {
+      "description": "True when IMBH held more than 10000 matching rows. The checks then cover the 10000 rows with the latest start times.",
+      "type": "boolean"
+    },
+    "spans_found_ok": {
+      "description": "SERVER spans of the Deployment exist, of the route when --route is given, and of the run or without a run ID when --run-id is given.",
+      "type": "object",
+      "required": ["name", "result", "spans"],
+      "additionalProperties": false,
+      "properties": {
+        "name": { "const": "spans_found" },
+        "result": { "const": "ok" },
+        "spans": {
+          "description": "Distinct spans read, counted once per (trace_id, span_id).",
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
+    "spans_found_failed": {
+      "description": "No SERVER span matched. The other checks have nothing to check and are not listed.",
+      "type": "object",
+      "required": ["name", "result", "spans"],
+      "additionalProperties": false,
+      "properties": {
+        "name": { "const": "spans_found" },
+        "result": { "const": "failed" },
+        "spans": { "const": 0 }
+      }
+    },
+    "span_check": {
+      "oneOf": [
+        { "$ref": "#/$defs/span_check_ok" },
+        { "$ref": "#/$defs/span_check_failed" }
+      ]
+    },
+    "span_check_ok": {
+      "description": "Every span read follows the rule.",
+      "type": "object",
+      "required": ["name", "result", "failing", "trace_ids"],
+      "additionalProperties": false,
+      "properties": {
+        "name": { "$ref": "#/$defs/span_check_name" },
+        "result": { "const": "ok" },
+        "failing": { "const": 0 },
+        "trace_ids": { "type": "array", "maxItems": 0 }
+      }
+    },
+    "span_check_failed": {
+      "description": "At least one span read breaks the rule.",
+      "type": "object",
+      "required": ["name", "result", "failing", "trace_ids"],
+      "additionalProperties": false,
+      "properties": {
+        "name": { "$ref": "#/$defs/span_check_name" },
+        "result": { "const": "failed" },
+        "failing": {
+          "description": "Spans that break the rule.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "trace_ids": {
+          "description": "The first distinct trace IDs, in order, of the spans that break the rule.",
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 3,
+          "items": { "type": "string", "pattern": "^[0-9a-f]{32}$" }
+        }
+      }
+    },
+    "span_check_name": {
+      "description": "revision_hash: the resource attribute k8s.pod.label.pod-template-hash is a revision that --baseline and --candidate accept. run_id, listed only with --run-id: the span attribute revgate.run_id is a string. status_code: http.response.status_code is a whole number from 100 to 599. span_name: the span name is {method} {route}, a method in capital letters, one space, and a route that starts with /. The checks come in this order.",
+      "enum": ["revision_hash", "run_id", "status_code", "span_name"]
+    }
+  }
+}
