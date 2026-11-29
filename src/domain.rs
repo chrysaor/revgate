@@ -735,7 +735,13 @@ mod properties {
         }
 
         #[test]
-        fn an_http_status_is_accepted_exactly_from_100_to_599(code in prop_oneof![any::<u16>(), 90u16..610]) {
+        fn an_http_status_is_accepted_exactly_from_100_to_599(
+            code in prop_oneof![
+                any::<u16>(),
+                90u16..610,
+                proptest::sample::select(vec![99u16, 100, 599, 600]),
+            ],
+        ) {
             let valid = (100..600).contains(&code);
             match HttpStatus::try_from(code) {
                 Ok(status) => {
@@ -844,6 +850,21 @@ mod properties {
             -100_000_000_000_000_000i64..100_000_000_000_000_000,
             (-106_751i64..=106_751, -1i64..=1)
                 .prop_map(|(day, offset)| (day * DAY).saturating_add(offset)),
+            (
+                prop_oneof![
+                    1680i64..2260,
+                    proptest::sample::select(vec![1700i64, 1800, 1900, 2000, 2100, 2200]),
+                ],
+                58i64..=60,
+                -1i64..=1,
+            )
+                .prop_map(|(year, day_of_year, offset)| {
+                    let between: i64 = (year.min(1970)..year.max(1970))
+                        .map(|y| if is_leap(y) { 366 } else { 365 })
+                        .sum();
+                    let new_year = if year >= 1970 { between } else { -between };
+                    (new_year + day_of_year) * DAY + offset
+                }),
         ]
     }
 

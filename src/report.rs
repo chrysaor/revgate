@@ -798,7 +798,7 @@ mod trace_properties {
 
         #[test]
         fn every_trace_report_matches_its_schema_and_keeps_each_span_of_the_view(
-            spans in trace_spans(80),
+            spans in prop_oneof![1 => Just(Vec::new()), 9 => trace_spans(80)],
         ) {
             let view = TraceView::from_spans(trace_id(), spans);
             let report = trace(&view);

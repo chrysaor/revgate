@@ -406,14 +406,36 @@ mod properties {
         }
 
         #[test]
-        fn a_method_and_route_name_is_a_route_with_a_capital_method_and_a_path(value in name()) {
-            let want = value.parse::<Route>().is_ok()
-                && value.split_once(' ').is_some_and(|(method, route)| {
-                    !method.is_empty()
-                        && method.bytes().all(|b| b.is_ascii_uppercase())
-                        && route.starts_with('/')
-                });
-            prop_assert_eq!(is_method_and_route(&value), want, "{:?}", value);
+        fn a_name_passes_exactly_when_its_method_its_separator_and_its_route_are_valid(
+            (method, method_ok) in prop_oneof![
+                "[A-Z]{1,8}".prop_map(|method| (method, true)),
+                prop_oneof![Just(String::new()), "[A-Z]{0,3}[a-z0-9.]{1,3}[A-Z]{0,3}"]
+                    .prop_map(|method| (method, false)),
+            ],
+            (separator, separator_ok) in prop_oneof![
+                3 => Just((" ", true)),
+                1 => Just(("", false)),
+                1 => Just(("  ", false)),
+                1 => Just(("\t", false)),
+            ],
+            (route, route_ok) in prop_oneof![
+                "/[a-z0-9/{}:.-]{0,12}".prop_map(|route| (route, true)),
+                prop_oneof![
+                    Just(String::new()),
+                    "[a-z]{1,4}[a-z/]{0,6}",
+                    "/[a-z]{0,4}[\\x00-\\x1f\\x7f]",
+                    "/a{512,520}",
+                ]
+                .prop_map(|route| (route, false)),
+            ],
+        ) {
+            let name = format!("{method}{separator}{route}");
+            prop_assert_eq!(
+                is_method_and_route(&name),
+                method_ok && separator_ok && route_ok,
+                "{:?}",
+                name
+            );
         }
 
         #[test]

@@ -309,7 +309,7 @@ mod tests {
     use super::spans::span;
     use super::*;
 
-    const HIDDEN: [char; 15] = [
+    pub(super) const HIDDEN: [char; 15] = [
         '\u{061c}', '\u{200e}', '\u{200f}', '\u{2028}', '\u{2029}', '\u{202a}', '\u{202b}',
         '\u{202c}', '\u{202d}', '\u{202e}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
         '\u{85}',
@@ -564,6 +564,7 @@ mod properties {
     use proptest::test_runner::Config;
 
     use super::spans::trace_spans;
+    use super::tests::HIDDEN;
     use super::*;
 
     fn config() -> Config {
@@ -574,17 +575,19 @@ mod properties {
     }
 
     fn is_hidden(c: char) -> bool {
-        c.is_control()
-            || matches!(
-                c,
-                '\u{061c}'
-                    | '\u{200e}'
-                    | '\u{200f}'
-                    | '\u{2028}'
-                    | '\u{2029}'
-                    | '\u{202a}'..='\u{202e}'
-                    | '\u{2066}'..='\u{2069}'
-            )
+        c.is_control() || HIDDEN.contains(&c)
+    }
+
+    fn any_text() -> impl Strategy<Value = String> {
+        proptest::collection::vec(
+            prop_oneof![
+                4 => any::<char>(),
+                1 => proptest::sample::select(HIDDEN.to_vec()),
+                1 => prop_oneof![0u8..0x20, Just(0x7f), 0x80u8..0xa0].prop_map(char::from),
+            ],
+            0..60,
+        )
+        .prop_map(String::from_iter)
     }
 
     fn shown(text: &str) -> String {
@@ -622,7 +625,7 @@ mod properties {
 
         #[test]
         fn a_bounded_text_is_the_longest_shown_prefix_within_the_limit(
-            text in prop_oneof![any::<String>(), "\\PC{0,30}[\\x00-\\x1f\\x7f\u{2028}\u{202e}]{1,3}\\PC{0,30}"],
+            text in any_text(),
             limit in prop_oneof![0usize..80, 0usize..2000],
         ) {
             let (got, cut) = bound_text(&text, limit);
