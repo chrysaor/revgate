@@ -1138,6 +1138,54 @@ mod properties {
         })
     }
 
+    pub(super) fn near_row() -> impl Strategy<Value = Value> {
+        fn field(valid: BoxedStrategy<Value>) -> impl Strategy<Value = Option<Value>> {
+            prop_oneof![
+                6 => valid.prop_map(Some),
+                1 => prop_oneof![
+                    Just(Value::Null),
+                    any::<i64>().prop_map(Value::from),
+                    "[ -~]{0,8}".prop_map(Value::from),
+                    Just(Value::from(500.5)),
+                    Just(Value::Array(Vec::new())),
+                ]
+                .prop_map(Some),
+                1 => Just(None),
+            ]
+        }
+        (
+            field("[0-9a-fA-F]{32}".prop_map(Value::from).boxed()),
+            field("[0-9a-fA-F]{16}".prop_map(Value::from).boxed()),
+            field("[A-Za-z0-9._-]{1,12}".prop_map(Value::from).boxed()),
+            field(
+                prop_oneof![
+                    100u16..600,
+                    proptest::sample::select(vec![99u16, 100, 599, 600]),
+                ]
+                .prop_map(|status| Value::from(f64::from(status)))
+                .boxed(),
+            ),
+        )
+            .prop_map(|(trace_id, span_id, revision, http_status)| {
+                let fields = [
+                    ("trace_id", trace_id),
+                    ("span_id", span_id),
+                    ("revision", revision),
+                    ("http_status", http_status),
+                ];
+                Value::Object(
+                    fields
+                        .into_iter()
+                        .filter_map(|(key, value)| Some((key.to_owned(), value?)))
+                        .collect(),
+                )
+            })
+    }
+
+    pub(super) fn any_row() -> impl Strategy<Value = Value> {
+        prop_oneof![json_value(), near_row()]
+    }
+
     proptest! {
         #![proptest_config(config())]
 
@@ -1179,7 +1227,7 @@ mod properties {
         }
 
         #[test]
-        fn parse_spans_never_panics_on_any_json(value in json_value()) {
+        fn parse_spans_never_panics_on_any_json(value in any_row()) {
             let _ = parse_spans(&value.to_string());
             let _ = parse_spans(&Value::Array(vec![value]).to_string());
         }
@@ -1254,24 +1302,33 @@ mod properties {
         }
 
         #[test]
-        fn parse_timed_spans_never_panics_on_any_json(value in json_value()) {
+        fn parse_timed_spans_never_panics_on_any_json(value in any_row()) {
             let _ = parse_timed_spans(&value.to_string());
             let _ = parse_timed_spans(&Value::Array(vec![value]).to_string());
         }
 
         #[test]
-        fn a_timed_row_is_accepted_only_when_parse_spans_accepts_it(
-            value in json_value(),
-            start_ns in prop_oneof![Just(Value::Null), any::<i64>().prop_map(Value::from)],
+        fn a_timed_row_is_accepted_exactly_when_parse_spans_accepts_it_and_its_start_time_is_whole(
+            row in near_row(),
+            start_ns in prop_oneof![
+                4 => any::<i64>().prop_map(Value::from),
+                1 => Just(Value::Null),
+                1 => Just(Value::from(1.5)),
+                1 => "[0-9]{1,19}".prop_map(Value::from),
+            ],
         ) {
-            let mut value = value;
-            if let Value::Object(map) = &mut value {
-                map.insert("start_ns".to_owned(), start_ns);
-            }
-            let body = Value::Array(vec![value]).to_string();
-            if let Ok(timed) = parse_timed_spans(&body) {
-                let spans: Vec<ServerSpan> = timed.into_iter().map(|t| t.span).collect();
-                prop_assert_eq!(Ok(spans), parse_spans(&body));
+            let whole = start_ns.is_i64();
+            let mut row = row;
+            row["start_ns"] = start_ns;
+            let body = Value::Array(vec![row]).to_string();
+            let plain = parse_spans(&body);
+            match parse_timed_spans(&body) {
+                Ok(timed) => {
+                    prop_assert!(whole, "{}", body);
+                    let spans: Vec<ServerSpan> = timed.into_iter().map(|t| t.span).collect();
+                    prop_assert_eq!(Ok(spans), plain);
+                }
+                Err(_) => prop_assert!(plain.is_err() || !whole, "{}", body),
             }
         }
 
@@ -1605,7 +1662,7 @@ mod doctor_properties {
     use proptest::test_runner::Config;
     use serde_json::{Value, json};
 
-    use super::properties::{json_value, route, split_literals, token};
+    use super::properties::{any_row, near_row, route, split_literals, token};
     use super::*;
 
     fn config() -> Config {
@@ -1704,23 +1761,21 @@ mod doctor_properties {
         }
 
         #[test]
-        fn parse_observed_spans_never_panics_on_any_json(value in json_value()) {
+        fn parse_observed_spans_never_panics_on_any_json(value in any_row()) {
             let _ = parse_observed_spans(&value.to_string());
             let _ = parse_observed_spans(&Value::Array(vec![value]).to_string());
         }
 
         #[test]
         fn a_row_that_parse_spans_accepts_keeps_its_revision_and_status(
-            value in json_value(),
+            row in near_row(),
             name in "[ -~]{0,12}",
             has_run_id in 0i64..2,
         ) {
-            let mut value = value;
-            if let Value::Object(map) = &mut value {
-                map.insert("name".to_owned(), Value::from(name));
-                map.insert("has_run_id".to_owned(), Value::from(has_run_id));
-            }
-            let body = Value::Array(vec![value]).to_string();
+            let mut row = row;
+            row["name"] = Value::from(name);
+            row["has_run_id"] = Value::from(has_run_id);
+            let body = Value::Array(vec![row]).to_string();
             if let Ok(spans) = parse_spans(&body) {
                 let observed = parse_observed_spans(&body).unwrap();
                 let kept: Vec<(TraceId, SpanId, Option<Revision>, Option<HttpStatus>)> = observed
@@ -1967,9 +2022,19 @@ mod trace_tests {
             with(bare_row(), "duration_ns", json!(-1)),
         ];
         for row in cases {
-            let error = parse(vec![row.clone()]).unwrap_err().to_string();
+            let named = with(with(row, "name", json!(HOSTILE)), "service", json!(HOSTILE));
+            let error = parse(vec![named]).unwrap_err().to_string();
             assert!(error.starts_with("IMBH "), "{error}");
-            assert!(!error.contains("ignore previous"), "{error}");
+            for piece in [
+                "\"},",
+                "{\"",
+                "\"ok\"",
+                "ignore",
+                "previous",
+                "instructions",
+            ] {
+                assert!(!error.contains(piece), "{piece:?} in {error}");
+            }
         }
     }
 
@@ -2107,7 +2172,7 @@ mod trace_properties {
         fn rows_of_one_span_that_differ_in_any_field_fail_in_every_order(
             (span, rows) in trace_spans(6)
                 .prop_filter("no span", |spans| !spans.is_empty())
-                .prop_flat_map(|spans| (Just(spans.clone()), 0..spans.len(), 0usize..9))
+                .prop_flat_map(|spans| (Just(spans.clone()), 0..spans.len(), 0usize..12))
                 .prop_flat_map(|(spans, pick, field)| {
                     let mut other = spans[pick].clone();
                     match field {
@@ -2119,6 +2184,12 @@ mod trace_properties {
                         5 => other.service = Some(format!("{}x", other.service.unwrap_or_default())),
                         6 => other.parent_span_id = match other.parent_span_id { Some(_) => None, None => Some("ffffffffffffffff".parse().unwrap()) },
                         7 => other.exceptions.push(Exception { type_name: None, message: Some("again".to_owned()) }),
+                        8 => other.revision = match other.revision { Some(_) => None, None => Some("zzzz".parse().unwrap()) },
+                        9 => other.status_message = Some(format!("{}x", other.status_message.unwrap_or_default())),
+                        10 => match other.exceptions.first_mut() {
+                            Some(first) => first.message = Some(format!("{}x", first.message.take().unwrap_or_default())),
+                            None => other.exceptions.push(Exception { type_name: Some("x".to_owned()), message: None }),
+                        },
                         _ => other.http_status = match other.http_status { Some(_) => None, None => Some(HttpStatus::try_from(503).unwrap()) },
                     }
                     let mut rows: Vec<Value> = spans.iter().map(|s| row(s, false, false)).collect();

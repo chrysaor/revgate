@@ -8,7 +8,7 @@
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::process::{Command, Output};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Once};
 use std::thread;
 use std::time::Instant;
 
@@ -119,7 +119,16 @@ fn read_request(stream: &mut impl Read) -> io::Result<Recorded> {
     })
 }
 
+static FIRST_RUN: Once = Once::new();
+
 pub fn run_with_env(args: &[String], vars: &[(&str, &str)]) -> Output {
+    FIRST_RUN.call_once(|| {
+        let version = Command::new(env!("CARGO_BIN_EXE_revgate"))
+            .arg("--version")
+            .output()
+            .unwrap();
+        assert!(version.status.success());
+    });
     let mut command = Command::new(env!("CARGO_BIN_EXE_revgate"));
     command
         .args(args)

@@ -44,7 +44,7 @@ tests_at() {
 journeys_at() {
 	scripts "$1" | while read -r file; do
 		git show "$1:$file" |
-			grep -oE '(journey|checked_[a-z]+) [a-z0-9]+(-[a-z0-9]+)+|PASS  [a-z0-9]+(-[a-z0-9]+)+' |
+			grep -oE '(journey|checked_[a-z]+|record) [a-z0-9]+(-[a-z0-9]+)+|PASS  [a-z0-9]+(-[a-z0-9]+)+' |
 			sed -E "s|^[^ ]+ +|$file::|"
 	done | sort -u
 }

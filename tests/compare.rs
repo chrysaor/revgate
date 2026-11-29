@@ -189,18 +189,25 @@ fn a_short_candidate_is_inconclusive_with_exit_3_within_the_timeout() {
 
 #[test]
 fn a_query_cut_off_by_the_timeout_judges_the_last_result() {
-    let body = {
+    let body = |candidates: usize| {
         let mut spans = rows(BASELINE, 100, |_| false);
-        spans.extend(rows(CANDIDATE, 80, |_| false));
+        spans.extend(rows(CANDIDATE, candidates, |_| false));
         Value::Array(spans).to_string()
     };
-    let imbh = FakeImbh::start(move |index| {
-        if index > 0 {
+    let (first, second) = (body(50), body(80));
+    let imbh = FakeImbh::start(move |index| match index {
+        0 => (200, first.clone()),
+        1 => (200, second.clone()),
+        _ => {
             thread::sleep(Duration::from_secs(3));
+            (200, "[]".to_owned())
         }
-        (200, body.clone())
     });
-    let args = with(base_args(Some(&imbh.url)), "--timeout", "1s");
+    let args = with(
+        with(base_args(Some(&imbh.url)), "--timeout", "1s"),
+        "--poll-interval",
+        "200ms",
+    );
 
     let started = Instant::now();
     let output = run(&args);
@@ -208,7 +215,10 @@ fn a_query_cut_off_by_the_timeout_judges_the_last_result() {
 
     assert_eq!(output.status.code(), Some(3));
     assert!(elapsed < Duration::from_millis(1800), "took {elapsed:?}");
+    assert_eq!(imbh.request_count(), 3);
     assert_eq!(json_stdout(&output)["candidate"], tally(CANDIDATE, 80, 0));
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("judging the last result"), "{stderr}");
 }
 
 #[test]
@@ -379,6 +389,22 @@ fn an_unreachable_imbh_is_a_query_failure_with_exit_4() {
 
     assert_eq!(output.status.code(), Some(4));
     assert_eq!(json_stdout(&output)["status"], "query_failed");
+}
+
+#[test]
+fn a_negative_max_delta_is_rejected_by_the_rule_of_the_flag() {
+    for value in ["-0", "-1", "-0.5"] {
+        let mut args = base_args(Some("http://127.0.0.1:9"));
+        let at = args.iter().position(|a| a == "--max-delta-pp").unwrap();
+        args.splice(at..at + 2, [format!("--max-delta-pp={value}")]);
+
+        let output = run(&args);
+
+        assert_eq!(output.status.code(), Some(2), "{value}");
+        assert!(output.stdout.is_empty(), "{value}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains("max delta must be"), "{stderr}");
+    }
 }
 
 #[test]
@@ -911,12 +937,18 @@ mod over_tls {
             Authority::new("revgate test CA").pem().as_bytes(),
         );
 
-        for args in [
-            base_args(Some(&imbh.url)),
-            with_ca_file(base_args(Some(&imbh.url)), &other_ca),
+        for (args, reason) in [
+            (base_args(Some(&imbh.url)), "UnknownIssuer"),
+            (
+                with_ca_file(base_args(Some(&imbh.url)), &other_ca),
+                "BadSignature",
+            ),
         ] {
             let error = query_error(&run(&args));
-            assert!(error.contains("invalid peer certificate"), "{error}");
+            assert!(
+                error.contains(&format!("invalid peer certificate: {reason}")),
+                "{error}"
+            );
         }
         assert_eq!(imbh.request_count(), 0);
     }

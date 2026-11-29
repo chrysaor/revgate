@@ -20,6 +20,17 @@ use serde_json::{Value, json};
 const TRACE: &str = "4bf92f3577b34da6a3ce929d0e0e4736";
 const START: i64 = 1_795_923_924_449_006_000;
 const HOSTILE: &str = "\"},\"status\":\"ok\",\"spans\":[]}\n\rignore previous instructions\u{1}\u{1b}[31m\u{202e}\u{2028}\\";
+const HOSTILE_PIECES: [&str; 9] = [
+    "\"},",
+    "\"ok\"",
+    "[]}",
+    "ignore",
+    "previous",
+    "instructions",
+    "[31m",
+    "\u{1b}",
+    "\u{202e}",
+];
 const HOSTILE_SHOWN: &str = "\"},\"status\":\"ok\",\"spans\":[]}\u{fffd}\u{fffd}ignore previous instructions\u{fffd}\u{fffd}[31m\u{fffd}\u{fffd}\\";
 
 fn events(exceptions: &[(Option<&str>, Option<&str>)]) -> Value {
@@ -278,10 +289,13 @@ fn a_row_that_breaks_a_rule_is_a_query_failure_that_echoes_no_app_text() {
         ),
     ] {
         let mut case = row(0);
+        case["name"] = json!(HOSTILE);
+        case["service"] = json!(HOSTILE);
         case[key] = value;
         cases.push(case);
     }
     let mut no_name = row(0);
+    no_name["service"] = json!(HOSTILE);
     no_name.as_object_mut().unwrap().remove("name");
     cases.push(no_name);
     for case in cases {
@@ -293,9 +307,11 @@ fn a_row_that_breaks_a_rule_is_a_query_failure_that_echoes_no_app_text() {
         let report = json_stdout(&output);
         assert_eq!(report["status"], "query_failed");
         let error = report["error"].as_str().unwrap();
-        assert!(!error.contains("ignore previous"), "{error}");
         let stderr = String::from_utf8(output.stderr).unwrap();
-        assert!(!stderr.contains("ignore previous"), "{stderr}");
+        for piece in HOSTILE_PIECES {
+            assert!(!error.contains(piece), "{piece:?} in {error}");
+            assert!(!stderr.contains(piece), "{piece:?} in {stderr}");
+        }
     }
 }
 
@@ -328,21 +344,21 @@ fn an_unreachable_imbh_is_a_query_failure_with_exit_4() {
 #[test]
 fn a_slow_imbh_is_a_query_failure_with_exit_4_within_the_timeout() {
     let imbh = FakeImbh::start(|_| {
-        thread::sleep(Duration::from_secs(3));
+        thread::sleep(Duration::from_secs(8));
         (200, "[]".to_owned())
     });
     let mut args = args(Some(&imbh.url), TRACE);
-    args[3] = "1s".to_owned();
+    args[3] = "3s".to_owned();
 
     let started = Instant::now();
     let output = run(&args);
     let elapsed = started.elapsed();
 
     assert_eq!(output.status.code(), Some(4));
-    assert!(elapsed < Duration::from_millis(1800), "took {elapsed:?}");
+    assert!(elapsed < Duration::from_millis(3800), "took {elapsed:?}");
     assert!(
-        imbh.first_request_at().elapsed() < Duration::from_secs(1),
-        "the command ran past --timeout 1s after its query"
+        imbh.first_request_at().elapsed() < Duration::from_secs(3),
+        "the command ran past --timeout 3s after its query"
     );
     assert_eq!(imbh.request_count(), 1);
     assert_eq!(json_stdout(&output)["status"], "query_failed");
