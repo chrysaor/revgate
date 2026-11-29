@@ -16,6 +16,7 @@ manifest=deploy/kind/demo.yaml
 app_image="$(sed -n 's/^ *image: \(revgate-checkout:.*\)$/\1/p' "$manifest")"
 app_version="$(sed -n 's/^version = "\(.*\)"$/\1/p' examples/checkout/Cargo.toml)"
 bin=target/debug/revgate
+cluster_bin=target/kubernetes/debug/revgate
 traffic="python3 -I scripts/kind-traffic.py"
 
 case "$k8s" in
@@ -110,6 +111,7 @@ evidence_dir() {
 
 launch() {
 	cargo build --quiet --locked
+	cargo build --quiet --locked --features kubernetes --target-dir target/kubernetes
 	docker build --quiet --tag "$app_image" examples/checkout >/dev/null
 	if cluster_exists; then
 		if ! ours; then
@@ -261,6 +263,26 @@ restore_rollout() {
 	node_kubectl --namespace demo rollout resume deployment/checkout >/dev/null 2>&1 || true
 	node_kubectl --namespace demo patch deployment checkout --type merge \
 		--patch '{"spec":{"minReadySeconds":0,"progressDeadlineSeconds":600}}' >/dev/null 2>&1 || true
+}
+
+cluster_revisions() {
+	plain="$2"
+	dir="$root/kind-revisions-cluster"
+	mkdir -p "$dir"
+	kind export kubeconfig --name "$name" --kubeconfig "$kubeconfig" 2>/dev/null
+	node_kubectl --namespace demo get deployment checkout --output json >"$dir/deployment.json"
+	node_kubectl --namespace demo get replicasets --output json >"$dir/replicasets-before.json"
+	printf "revgate revisions --imbh-url %s --namespace demo --deployment checkout --run-id '%s' --route 'GET /checkout' --timeout 30s --cluster --kube-context 'kind-%s'\n" \
+		"$imbh_url" "$1" "$name" >"$dir/command.txt"
+	KUBECONFIG="$kubeconfig" "$cluster_bin" revisions --imbh-url "$imbh_url" --namespace demo --deployment checkout --run-id "$1" \
+		--route 'GET /checkout' --timeout 30s --cluster --kube-context "kind-$name" \
+		>"$dir/stdout.json" 2>"$dir/stderr.txt" && cluster_status=0 || cluster_status=$?
+	echo "$cluster_status" >"$dir/exit-code.txt"
+	node_kubectl --namespace demo get replicasets --output json >"$dir/replicasets-after.json"
+	$traffic cluster-revisions --report "$dir/stdout.json" --exit-code "$dir/exit-code.txt" --plain "$plain/stdout.json" \
+		--deployment "$dir/deployment.json" --before "$dir/replicasets-before.json" --after "$dir/replicasets-after.json" \
+		--ready "$3" >"$dir/check.txt" && verdict_status=0 || verdict_status=$?
+	record kind-revisions-cluster "$verdict_status" "$dir"
 }
 
 journeys() {
@@ -424,6 +446,7 @@ journeys() {
 			--exit-code "$dir/exit-code.txt" --order "$baseline,$candidate" --replicasets "$dir/replicasets.txt" \
 			"$dir/before.jsonl" "$dir/during.jsonl" >"$dir/check.txt" && verdict_status=0 || verdict_status=$?
 		record kind-revisions "$verdict_status" "$dir"
+		cluster_revisions "$revisions_run" "$dir" "$baseline,$candidate"
 	else
 		{
 			cat "$dir/stored.txt"
