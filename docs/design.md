@@ -111,14 +111,16 @@ The response of `imbhd` is untrusted input. The CLI parses every row into a type
 
 - The trace ID is 32 hexadecimal digits and the span ID is 16, in either case.
 - The revision follows the same rule as `--baseline` and `--candidate`.
-- The HTTP status is a whole number from 100 to 599. A status of 0 or 700 is not a request that succeeded, so it fails the query.
+- The HTTP status is the value of `json_get_num(attributes, 'http.response.status_code')`, and it must be a whole number from 100 to 599. A status of 0 or 700 is not a request that succeeded, so it fails the query. So does null, which `json_get_num` returns for a missing status, a word, or a boolean, and a fraction such as 500.5.
 - Rows with the same `(trace_id, span_id)` are one span. When they agree on the revision and the status, the span counts once. When they differ, the query fails and the error names the trace ID and the span ID. A resent span is identical to the first, so a difference means a broken or hostile sender, and the CLI does not guess which row is right. The query has no `ORDER BY`, so a rule that kept the first row would make the tallies depend on the order in which `imbhd` returns the rows.
 
 ### Difference from design 0.1
 
-Design 0.1 counted 5xx responses in SQL with `json_get_num(attributes, 'http.response.status_code')`. The CLI filters on string attributes in SQL, selects the `attributes` JSON text, and reads the status code in Rust.
+Design 0.1 counted 5xx responses in SQL with `json_get_num(attributes, 'http.response.status_code')`. The CLI selects one row per span instead, with `json_get_num` of the status code, and counts in Rust.
 
-`json_get_num` exists in `imbhd` 0.9.0, although the IMBH documentation does not list it. Counting in SQL is therefore possible. The CLI keeps the row-level query because it needs each `(trace_id, span_id)` pair to count a resent span once, and `imbhd` stores a resent span as a second row.
+`json_get_num` exists in `imbhd` 0.9.0, although the IMBH documentation does not list it. Counting in SQL is therefore possible. The CLI keeps the row-level query because it needs each `(trace_id, span_id)` pair to count a resent span once, and `imbhd` stores a resent span as a second row. It selects the number alone and not the `attributes` JSON text, so the response does not grow with the other attributes of a span. With the three span attributes of `scripts/send-spans.py`, a row is 121 bytes in place of 226.
+
+A status recorded as a numeric string, such as `"500"`, counts as before, because `json_get_num` reads it as a number. The CLI cannot tell from the row whether the app recorded `500`, `500.0`, `"500"`, or `"5e2"`, so all four count as 500. Before this query, a float or a string with a point or an exponent failed the query.
 
 ### What `scripts/verify all` confirms against a real `imbhd`
 
@@ -129,10 +131,19 @@ The script starts `ghcr.io/moriyoshi/imbh:0.9.0`, sends spans over OTLP/HTTP, an
 - `json_get_str` treats a key with dots, such as `k8s.namespace.name`, as one key. It returns null for a number.
 - `hex(trace_id)` returns 32 lowercase hexadecimal digits with no prefix.
 - `attributes` is a flat JSON object, and an integer attribute stays a JSON number.
+- `json_get_num` reads a status recorded as the string `"500"` as the number 500, and returns null for the word `"five hundred"`.
 - `imbhd` stores a resent span again. The CLI counts it once.
 - `imbhd` also stores a span that is sent again with another status as a second row. The CLI reports `query_failed` for it.
 - A query error answers with status 400 and `{"error": "..."}`.
 - A doubled single quote is the only escape in a string literal. A backslash is a plain character, so `'GET /o\'` is one literal.
+
+Queries sent by hand with `curl` to the same image on 2026-11-29 showed more about `json_get_num`. The spans came from an OTLP request that recorded the status as each kind of value:
+
+- `json_get_num` returns an `f64`. `arrow_typeof` of it is `Float64`, and a row holds it as a JSON number with a point, such as `503.0`.
+- `json_get_num` reads a JSON number and a string that parses as a number. `503` gives `503.0`, `500.0` gives `500.0`, and `500.5` gives `500.5`. The strings `"500"`, `"0500"`, `"+500"`, `"500.0"`, and `"5e2"` give `500.0`.
+- `json_get_num` returns null for a missing key, a boolean, the empty string, a word such as `"abc"`, and a numeric string with a space, such as `" 500"` or `"500 "`.
+- `json_get_num` of a NaN or infinite value, or of the strings `"NaN"` and `"inf"`, puts the bare tokens `NaN` and `inf` in the response. They are not JSON, so the whole response fails to parse and the CLI reports `query_failed`.
+- `imbhd` 0.9.0 has no `json_get_int`, `json_get_float`, `json_get`, or `typeof`.
 
 ## Reproduction test
 

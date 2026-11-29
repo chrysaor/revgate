@@ -117,7 +117,7 @@ Print the JSON Schema of the output with `revgate schema compare`. The same sche
 | `k8s.deployment.name` | Resource | The name of the Deployment. |
 | `k8s.pod.label.pod-template-hash` | Resource | The `pod-template-hash` label of the Pod, read through the Downward API. |
 | `revgate.run_id` | Span | The ID of the test run that sent the request. |
-| `http.response.status_code` | Span | The HTTP status code, as the HTTP span conventions define it. |
+| `http.response.status_code` | Span | The HTTP status code, an integer as the HTTP span conventions define it. A numeric string such as `"500"` also counts. A missing status, a word, a fraction, or a number outside 100 to 599 makes `compare` exit with code 4. |
 
 The SERVER span name must be `{method} {route}`, such as `GET /checkout`. The app must keep every trace of a test run. A sampler that drops successful traces makes the counts wrong. `imbhd` accepts OTLP/HTTP protobuf and rejects OTLP/JSON.
 

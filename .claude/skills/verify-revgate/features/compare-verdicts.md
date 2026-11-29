@@ -10,6 +10,7 @@
 - `compare-inconclusive` exits 3 when a revision has fewer spans than `--expected-per-revision`.
 - `compare-more-than-expected` judges a revision that reports more spans than `--expected-per-revision` on every span it reports.
 - `compare-boundary` passes a rise that equals `--max-delta-pp` exactly.
+- `compare-status-as-text` counts a status that the app recorded as a numeric string, such as `"500"`.
 
 ## How to get to it (user POV)
 
@@ -22,6 +23,7 @@ Preconditions:
 - The baseline preconditions in the README hold.
 
 - **All scripted verdicts.** Run `scripts/verify journeys`. The lines `PASS  compare-pass`, `PASS  compare-tolerated-failures`, `PASS  compare-regression`, and `PASS  compare-inconclusive` appear.
+- **Status as text.** Run `scripts/verify journeys`. The line `PASS  compare-status-as-text` appears. `send` with the mode `text` records every status as a string, and the candidate tally reads `"observed":100,"http_5xx":6` with exit code 1.
 - **Regression by hand.** Run `scripts/verify send case-1 aaaaaaaaaa:100:0 bbbbbbbbbb:100:10`, then `scripts/verify compare -- --namespace demo --deployment checkout --run-id case-1 --route 'GET /checkout' --baseline aaaaaaaaaa --candidate bbbbbbbbbb --expected-per-revision 100 --max-delta-pp 5 --timeout 3s`. The exit code is 1. `stdout.json` has `"status":"regression"`, `"http_5xx":10`, `"delta_pp":10.0`, and three `evidence` items with status 500.
 - **Boundary.** Run `scripts/verify send case-2 aaaaaaaaaa:30:7 bbbbbbbbbb:30:10`, then the same `compare` with `--run-id case-2 --expected-per-revision 30 --max-delta-pp 10`. The exit code is 0 and `delta_pp` is `10.0`.
 - **Inconclusive ends in time.** Run `scripts/verify send case-3 aaaaaaaaaa:100:0 bbbbbbbbbb:80:0`, then the same `compare` with `--run-id case-3`. The command ends within the 3 seconds of `--timeout`. The exit code is 3, `reason` is `insufficient_spans`, the candidate tally has `"observed":80`, and the object has no `delta_pp`.

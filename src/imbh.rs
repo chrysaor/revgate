@@ -8,7 +8,6 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
-use serde_json::Value;
 
 use crate::domain::{
     DeploymentName, HttpStatus, Namespace, Observation, Revision, Route, RunId, ServerSpan, SpanId,
@@ -69,7 +68,8 @@ impl SpanQuery {
     pub fn sql(&self) -> String {
         let revision = "json_get_str(resource, 'k8s.pod.label.pod-template-hash')";
         format!(
-            "SELECT hex(trace_id) AS trace_id, hex(span_id) AS span_id, {revision} AS revision, attributes \
+            "SELECT hex(trace_id) AS trace_id, hex(span_id) AS span_id, {revision} AS revision, \
+             json_get_num(attributes, {status}) AS http_status \
              FROM spans \
              WHERE kind = 'SERVER' \
              AND name = {route} \
@@ -77,6 +77,7 @@ impl SpanQuery {
              AND json_get_str(resource, 'k8s.deployment.name') = {deployment} \
              AND json_get_str(attributes, 'revgate.run_id') = {run_id} \
              AND {revision} IN ({baseline}, {candidate})",
+            status = sql_literal(STATUS_CODE_ATTRIBUTE),
             route = sql_literal(self.route.as_str()),
             namespace = sql_literal(self.namespace.as_str()),
             deployment = sql_literal(self.deployment.as_str()),
@@ -92,23 +93,20 @@ struct Row {
     trace_id: String,
     span_id: String,
     revision: String,
-    attributes: String,
+    http_status: Option<f64>,
 }
 
-fn http_status(attributes: &str) -> Result<HttpStatus, String> {
-    let attributes: Value =
-        serde_json::from_str(attributes).map_err(|e| format!("attributes are not JSON: {e}"))?;
-    let value = attributes
-        .get(STATUS_CODE_ATTRIBUTE)
-        .ok_or_else(|| format!("attributes have no {STATUS_CODE_ATTRIBUTE}"))?;
-    let status = match value {
-        Value::Number(n) => n.as_u64().and_then(|n| u16::try_from(n).ok()),
-        Value::String(s) => s.parse::<u16>().ok(),
-        _ => None,
-    };
-    let status =
-        status.ok_or_else(|| format!("{STATUS_CODE_ATTRIBUTE} is not an HTTP status: {value}"))?;
-    HttpStatus::try_from(status).map_err(|e| format!("{STATUS_CODE_ATTRIBUTE}: {e}"))
+/// `json_get_num` gives an `f64` for a JSON number and for a numeric string, and null otherwise.
+fn http_status(value: Option<f64>) -> Result<HttpStatus, String> {
+    let value = value.ok_or_else(|| {
+        format!("{STATUS_CODE_ATTRIBUTE} is missing, or is neither a number nor a numeric string")
+    })?;
+    if value.fract() != 0.0 || !(0.0..=f64::from(u16::MAX)).contains(&value) {
+        return Err(format!(
+            "{STATUS_CODE_ATTRIBUTE} is not a whole number from 100 to 599: {value}"
+        ));
+    }
+    HttpStatus::try_from(value as u16).map_err(|e| format!("{STATUS_CODE_ATTRIBUTE}: {e}"))
 }
 
 fn parse_row(row: Row) -> Result<ServerSpan, String> {
@@ -116,7 +114,7 @@ fn parse_row(row: Row) -> Result<ServerSpan, String> {
         trace_id: row.trace_id.parse::<TraceId>()?,
         span_id: row.span_id.parse::<SpanId>()?,
         revision: row.revision.parse::<Revision>()?,
-        http_status: http_status(&row.attributes)?,
+        http_status: http_status(row.http_status)?,
     })
 }
 
@@ -271,29 +269,31 @@ pub fn poll(
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
+    use serde_json::Value;
+
     use super::*;
 
-    fn row(trace: &str, span: &str, revision: &str, attributes: &str) -> Value {
+    fn row(trace: &str, span: &str, revision: &str, http_status: Value) -> Value {
         serde_json::json!({
-            "trace_id": trace, "span_id": span, "revision": revision, "attributes": attributes
+            "trace_id": trace, "span_id": span, "revision": revision, "http_status": http_status
         })
     }
 
+    fn one_row(http_status: Value) -> String {
+        Value::Array(vec![row(
+            &"a".repeat(32),
+            &"1".repeat(16),
+            "rev",
+            http_status,
+        )])
+        .to_string()
+    }
+
     #[test]
-    fn status_code_may_be_a_number_or_a_numeric_string() {
+    fn the_status_is_the_whole_number_that_imbh_returns() {
         let body = Value::Array(vec![
-            row(
-                &"A".repeat(32),
-                &"1".repeat(16),
-                "rev",
-                r#"{"http.response.status_code":503}"#,
-            ),
-            row(
-                &"b".repeat(32),
-                &"2".repeat(16),
-                "rev",
-                r#"{"http.response.status_code":"200"}"#,
-            ),
+            row(&"A".repeat(32), &"1".repeat(16), "rev", Value::from(503.0)),
+            row(&"b".repeat(32), &"2".repeat(16), "rev", Value::from(200.0)),
         ])
         .to_string();
         let spans = parse_spans(&body).unwrap();
@@ -324,24 +324,31 @@ mod tests {
 
     #[test]
     fn a_row_with_a_status_outside_100_to_599_is_an_error() {
-        for status in [0, 99, 600, 700, 65535] {
-            let attributes = serde_json::json!({ STATUS_CODE_ATTRIBUTE: status }).to_string();
-            let body = Value::Array(vec![row(
-                &"a".repeat(32),
-                &"1".repeat(16),
-                "rev",
-                &attributes,
-            )])
-            .to_string();
-            assert!(parse_spans(&body).is_err(), "status {status} was accepted");
+        for status in [0.0, 99.0, 600.0, 700.0, 65535.0, 70000.0, -1.0, 1e300] {
+            assert!(
+                parse_spans(&one_row(Value::from(status))).is_err(),
+                "status {status} was accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn a_status_that_is_not_a_whole_number_is_an_error() {
+        for status in [500.5, 99.5, 599.9, 200.000_001] {
+            assert!(
+                parse_spans(&one_row(Value::from(status))).is_err(),
+                "status {status} was accepted"
+            );
         }
     }
 
     #[test]
     fn a_row_without_a_status_code_is_an_error() {
-        let body =
-            Value::Array(vec![row(&"a".repeat(32), &"1".repeat(16), "rev", "{}")]).to_string();
-        assert!(parse_spans(&body).is_err());
+        assert!(parse_spans(&one_row(Value::Null)).is_err());
+        let body = serde_json::json!([{
+            "trace_id": "a".repeat(32), "span_id": "1".repeat(16), "revision": "rev"
+        }]);
+        assert!(parse_spans(&body.to_string()).is_err());
     }
 }
 
@@ -357,6 +364,7 @@ mod properties {
 
     use proptest::prelude::*;
     use proptest::test_runner::Config;
+    use serde_json::Value;
 
     use super::*;
 
@@ -459,32 +467,27 @@ mod properties {
         )
     }
 
-    fn row(span: &Span, upper_case: bool, status_as_text: bool) -> Value {
+    fn row(span: &Span, upper_case: bool) -> Value {
         let (trace_id, span_id) = ids(span);
         let (trace_id, span_id) = if upper_case {
             (trace_id.to_uppercase(), span_id.to_uppercase())
         } else {
             (trace_id, span_id)
         };
-        let status = if status_as_text {
-            Value::from(span.status.to_string())
-        } else {
-            Value::from(span.status)
-        };
         serde_json::json!({
             "trace_id": trace_id,
             "span_id": span_id,
             "revision": REVISIONS[usize::from(span.revision)],
-            "attributes": serde_json::json!({ STATUS_CODE_ATTRIBUTE: status }).to_string(),
+            "http_status": f64::from(span.status),
         })
     }
 
-    fn resent_rows(spans: &[Span], copies: &[(usize, bool, bool)]) -> Vec<Value> {
+    fn resent_rows(spans: &[Span], copies: &[(usize, bool)]) -> Vec<Value> {
         spans
             .iter()
             .zip(copies)
-            .flat_map(|(span, &(count, upper_case, status_as_text))| {
-                (0..count).map(move |copy| row(span, upper_case && copy % 2 == 1, status_as_text))
+            .flat_map(|(span, &(count, upper_case))| {
+                (0..count).map(move |copy| row(span, upper_case && copy % 2 == 1))
             })
             .collect()
     }
@@ -532,8 +535,7 @@ mod properties {
                         Just("trace_id".to_owned()),
                         Just("span_id".to_owned()),
                         Just("revision".to_owned()),
-                        Just("attributes".to_owned()),
-                        Just(STATUS_CODE_ATTRIBUTE.to_owned()),
+                        Just("http_status".to_owned()),
                         any::<String>(),
                     ],
                     inner,
@@ -563,6 +565,7 @@ mod properties {
             let revision_key = "k8s.pod.label.pod-template-hash";
             let expected = [
                 revision_key,
+                STATUS_CODE_ATTRIBUTE,
                 "SERVER",
                 query.route.as_str(),
                 "k8s.namespace.name",
@@ -595,13 +598,13 @@ mod properties {
                 .prop_filter("no span", |spans| !spans.is_empty())
                 .prop_flat_map(|spans| {
                     let offsets = prop_oneof![(1u8..3, Just(0u16)), (Just(0u8), 1u16..500), (1u8..3, 1u16..500)];
-                    let copies = proptest::collection::vec((1usize..4, any::<bool>(), any::<bool>()), spans.len());
+                    let copies = proptest::collection::vec((1usize..4, any::<bool>()), spans.len());
                     (Just(spans.clone()), 0..spans.len(), offsets, copies)
                 })
                 .prop_flat_map(|(spans, pick, (revision_offset, status_offset), copies)| {
                     let conflict = spans[pick].clone();
                     let mut rows = resent_rows(&spans, &copies);
-                    rows.push(row(&conflicting(&conflict, revision_offset, status_offset), false, false));
+                    rows.push(row(&conflicting(&conflict, revision_offset, status_offset), false));
                     (Just(conflict), Just(rows).prop_shuffle())
                 }),
         ) {
@@ -613,11 +616,11 @@ mod properties {
         #[test]
         fn resent_and_reordered_rows_give_the_same_spans_and_tallies(
             (spans, resent) in spans().prop_flat_map(|spans| {
-                let copies = proptest::collection::vec((1usize..4, any::<bool>(), any::<bool>()), spans.len());
+                let copies = proptest::collection::vec((1usize..4, any::<bool>()), spans.len());
                 (Just(spans.clone()), copies.prop_map(move |copies| resent_rows(&spans, &copies)).prop_shuffle())
             }),
         ) {
-            let once: Vec<Value> = spans.iter().map(|s| row(s, false, false)).collect();
+            let once: Vec<Value> = spans.iter().map(|s| row(s, false)).collect();
             let (keys, observation) = observe(&Value::Array(once).to_string());
             let (resent_keys, resent_observation) = observe(&Value::Array(resent).to_string());
             prop_assert_eq!(keys.len(), spans.len());

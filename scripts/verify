@@ -17,6 +17,8 @@ usage: scripts/verify <command>
   doctor                          check that the instance is ours and answers
   send <run-id> <rev:count:5xx[:mode]>
                                   send SERVER spans for one run, one item per revision;
+                                  mode text records every status as a string,
+                                  mode not-a-number records the first status as a word,
                                   mode conflict resends the first span with another status
   compare -- <compare flags>      run revgate compare against the instance and keep evidence
   journeys                        run every scripted journey and print PASS or FAIL per journey
@@ -134,6 +136,8 @@ journeys() {
 	send journey-short aaaaaaaaaa:100:0 bbbbbbbbbb:80:0 >/dev/null
 	send journey-over aaaaaaaaaa:200:0 bbbbbbbbbb:120:6 >/dev/null
 	send journey-conflict aaaaaaaaaa:100:0 bbbbbbbbbb:100:0:conflict >/dev/null
+	send journey-text aaaaaaaaaa:100:0:text bbbbbbbbbb:100:6:text >/dev/null
+	send journey-word aaaaaaaaaa:100:0 bbbbbbbbbb:100:0:not-a-number >/dev/null
 
 	journey() {
 		id="$1"
@@ -163,9 +167,13 @@ journeys() {
 		--run-id journey-short --route 'GET /checkout'
 	journey compare-more-than-expected 0 '"baseline":{"revision":"aaaaaaaaaa","observed":200,"http_5xx":0},"candidate":{"revision":"bbbbbbbbbb","observed":120,"http_5xx":6},"delta_pp":5.0' \
 		--run-id journey-over --route 'GET /checkout'
+	journey compare-status-as-text 1 '"candidate":{"revision":"bbbbbbbbbb","observed":100,"http_5xx":6},"delta_pp":6.0' \
+		--run-id journey-text --route 'GET /checkout'
 	journey spans-other-run 3 '"observed":0' --run-id journey-none --route 'GET /checkout'
 	journey failure-conflicting-rows 4 'and an earlier row of the same span has revision bbbbbbbbbb and status' \
 		--run-id journey-conflict --route 'GET /checkout'
+	journey failure-status-not-a-number 4 'http.response.status_code is missing, or is neither a number nor a numeric string' \
+		--run-id journey-word --route 'GET /checkout'
 	journey spans-quoted-route 3 '"observed":0' --run-id journey-pass --route "GET /o'brien"
 	journey spans-backslash-route 3 '"observed":0' --run-id journey-pass --route 'GET /o\'
 

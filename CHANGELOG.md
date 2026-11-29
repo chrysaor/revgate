@@ -6,6 +6,7 @@ This file lists the notable changes in each release. The format follows [Keep a 
 
 ### Changed
 
+- `compare` selects `json_get_num(attributes, 'http.response.status_code')` in place of the whole `attributes` JSON text of each span, so the `imbhd` response no longer grows with the other attributes. A status that `json_get_num` reads as a whole number now counts even when the app recorded it as a float such as `500.0` or as a string such as `"500.0"` or `"5e2"`. Those used to be a query failure. A numeric string such as `"500"` counts as before.
 - `--max-delta-pp` is a plain decimal: digits, optionally followed by a point and 1 to 9 digits. `1e2`, `+5`, `.5`, `5.`, `-0`, `NaN`, and `inf` are argument errors with exit code 2. `-0` used to be accepted and reported as `-0.0`.
 
 ### Fixed
