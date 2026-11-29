@@ -54,7 +54,7 @@
       }
     },
     {
-      "description": "query_failed: the IMBH request failed, answered with a non-2xx status, or returned rows that could not be parsed. cluster_failed: in the Kubernetes mode, the kubeconfig could not be read, a Kubernetes API request failed or did not answer in time, the Deployment does not exist, or a ReplicaSet of it could not be read.",
+      "description": "query_failed: the request to the trace store failed, answered with a non-2xx status, or returned rows that could not be parsed. cluster_failed: in the Kubernetes mode, the kubeconfig could not be read, a Kubernetes API request failed or did not answer in time, the Deployment does not exist, or a ReplicaSet of it could not be read.",
       "type": "object",
       "required": ["schema_version", "status", "error"],
       "additionalProperties": false,

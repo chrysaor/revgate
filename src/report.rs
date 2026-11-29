@@ -429,7 +429,7 @@ pub fn doctor(diagnosis: &Diagnosis) -> Report {
     }
 }
 
-/// The report of one trace: `ok` with its bounded spans, or `not_found` when IMBH holds no
+/// The report of one trace: `ok` with its bounded spans, or `not_found` when the trace store holds no
 /// span of it.
 pub fn trace(view: &TraceView) -> Report {
     let trace_id = view.trace_id.as_str().to_owned();

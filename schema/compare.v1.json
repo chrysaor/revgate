@@ -64,7 +64,7 @@
       }
     },
     {
-      "description": "The IMBH request failed, answered with a non-2xx status, or returned rows that could not be parsed.",
+      "description": "The request to the trace store failed, answered with a non-2xx status, or returned rows that could not be parsed.",
       "type": "object",
       "required": ["schema_version", "status", "error"],
       "additionalProperties": false,

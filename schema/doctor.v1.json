@@ -64,7 +64,7 @@
       }
     },
     {
-      "description": "The IMBH request failed, answered with a non-2xx status, or returned rows that could not be parsed.",
+      "description": "The request to the trace store failed, answered with a non-2xx status, or returned rows that could not be parsed.",
       "type": "object",
       "required": ["schema_version", "status", "error"],
       "additionalProperties": false,
@@ -77,7 +77,7 @@
   ],
   "$defs": {
     "truncated": {
-      "description": "True when IMBH held more than 10000 matching rows. The checks then cover the 10000 rows with the latest start times.",
+      "description": "True when the trace store held more than 10000 matching rows. The checks then cover the 10000 rows with the latest start times.",
       "type": "boolean"
     },
     "spans_found_ok": {
