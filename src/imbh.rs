@@ -3,6 +3,10 @@
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 use std::fmt;
+#[cfg(feature = "tls")]
+use std::fs::File;
+#[cfg(feature = "tls")]
+use std::io::Read;
 use std::num::NonZeroU64;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -19,6 +23,8 @@ const STATUS_CODE_ATTRIBUTE: &str = "http.response.status_code";
 const BODY_LIMIT: u64 = 256 * 1024 * 1024;
 const ERROR_BODY_PREVIEW: usize = 200;
 const MAX_CLOSING_RESERVE: Duration = Duration::from_millis(250);
+#[cfg(feature = "tls")]
+const CA_FILE_LIMIT: u64 = 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueryError {
@@ -247,19 +253,80 @@ pub fn parse_spans(body: &str) -> Result<Vec<ServerSpan>, QueryError> {
     parse_distinct(body, parse_row, |span| span, describe_span)
 }
 
+/// The CA certificates of `--imbh-ca-file`. A TLS connection to `imbhd` trusts them in place
+/// of the Mozilla root certificates built into revgate.
+#[cfg(feature = "tls")]
+#[derive(Debug, Clone)]
+pub struct CaCertificates(Vec<ureq::tls::Certificate<'static>>);
+
+/// A build without TLS holds no CA certificates.
+#[cfg(not(feature = "tls"))]
+#[derive(Debug, Clone)]
+pub enum CaCertificates {}
+
+#[cfg(feature = "tls")]
+impl CaCertificates {
+    /// Reads every certificate of a PEM file of at most 1 MiB. A file that cannot be read,
+    /// is larger, does not parse as PEM, or holds no certificate is an error.
+    pub fn read(path: &str) -> Result<Self, String> {
+        let mut pem = Vec::new();
+        File::open(path)
+            .and_then(|file| file.take(CA_FILE_LIMIT + 1).read_to_end(&mut pem))
+            .map_err(|e| format!("cannot read {path}: {e}"))?;
+        if pem.len() as u64 > CA_FILE_LIMIT {
+            return Err(format!("{path} is larger than 1 MiB"));
+        }
+        let mut certificates = Vec::new();
+        for item in ureq::tls::parse_pem(&pem) {
+            match item {
+                Ok(ureq::tls::PemItem::Certificate(certificate)) => certificates.push(certificate),
+                Ok(_) => {}
+                Err(_) => return Err(format!("{path} is not valid PEM")),
+            }
+        }
+        if certificates.is_empty() {
+            return Err(format!("{path} holds no PEM certificate"));
+        }
+        Ok(Self(certificates))
+    }
+
+    fn trust(&self, config: AgentConfig) -> AgentConfig {
+        config.tls_config(
+            ureq::tls::TlsConfig::builder()
+                .root_certs(ureq::tls::RootCerts::new_with_certs(&self.0))
+                .build(),
+        )
+    }
+}
+
+#[cfg(not(feature = "tls"))]
+impl CaCertificates {
+    /// Rejects every file, because this build cannot use one.
+    pub fn read(_path: &str) -> Result<Self, String> {
+        Err("this build of revgate has no TLS support, so it takes no CA file".to_owned())
+    }
+
+    fn trust(&self, _config: AgentConfig) -> AgentConfig {
+        match *self {}
+    }
+}
+
+type AgentConfig = ureq::config::ConfigBuilder<ureq::typestate::AgentScope>;
+
 pub struct Client {
     agent: ureq::Agent,
     endpoint: String,
 }
 
 impl Client {
-    pub fn new(base_url: &str) -> Self {
-        let agent = ureq::Agent::config_builder()
-            .http_status_as_error(false)
-            .build()
-            .into();
+    pub fn new(base_url: &str, ca_certificates: Option<&CaCertificates>) -> Self {
+        let config = ureq::Agent::config_builder().http_status_as_error(false);
+        let config = match ca_certificates {
+            Some(certificates) => certificates.trust(config),
+            None => config,
+        };
         Self {
-            agent,
+            agent: config.build().into(),
             endpoint: format!("{}/api/query", base_url.trim_end_matches('/')),
         }
     }

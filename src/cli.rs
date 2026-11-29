@@ -7,7 +7,7 @@ use clap::error::ErrorKind;
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 
 use crate::domain::{DeploymentName, MaxDeltaPp, Namespace, Revision, Route, RunId};
-use crate::imbh::{RevisionQuery, SpanQuery};
+use crate::imbh::{CaCertificates, RevisionQuery, SpanQuery};
 
 #[derive(Debug, Parser)]
 #[command(name = "revgate", version, about)]
@@ -40,10 +40,23 @@ pub enum OutputFormat {
     Json,
 }
 
+#[cfg(feature = "tls")]
+const IMBH_URL_SCHEMES: &[&str] = &["http://", "https://"];
+#[cfg(feature = "tls")]
+const IMBH_URL_RULE: &str = "IMBH URL must start with http:// or https:// and name a host";
+#[cfg(not(feature = "tls"))]
+const IMBH_URL_SCHEMES: &[&str] = &["http://"];
+#[cfg(not(feature = "tls"))]
+const IMBH_URL_RULE: &str =
+    "IMBH URL must start with http:// and name a host: this build of revgate has no TLS support";
+
 fn parse_imbh_url(value: &str) -> Result<String, String> {
-    match value.strip_prefix("http://") {
-        Some(rest) if !rest.is_empty() => Ok(value.to_owned()),
-        _ => Err("IMBH URL must start with http:// and name a host".to_owned()),
+    match IMBH_URL_SCHEMES
+        .iter()
+        .find_map(|scheme| value.strip_prefix(scheme))
+    {
+        Some(host) if !host.is_empty() => Ok(value.to_owned()),
+        _ => Err(IMBH_URL_RULE.to_owned()),
     }
 }
 
@@ -88,9 +101,13 @@ fn parse_timeout(value: &str) -> Result<Duration, String> {
 
 #[derive(Debug, Args)]
 pub struct CompareArgs {
-    /// Base URL of imbhd.
+    /// Base URL of imbhd, starting with `http://` or `https://`.
     #[arg(long, env = "REVGATE_IMBH_URL", default_value = DEFAULT_IMBH_URL, value_parser = parse_imbh_url)]
     pub imbh_url: String,
+    /// PEM file of the CA certificates that an `https://` imbhd must chain to, at most 1 MiB.
+    /// They replace the Mozilla root certificates built into revgate.
+    #[arg(long, env = "REVGATE_IMBH_CA_FILE", value_name = "PATH", value_parser = CaCertificates::read)]
+    pub imbh_ca_file: Option<CaCertificates>,
     /// Kubernetes namespace of the Deployment.
     #[arg(long)]
     pub namespace: Namespace,
@@ -141,9 +158,13 @@ impl CompareArgs {
 
 #[derive(Debug, Args)]
 pub struct RevisionsArgs {
-    /// Base URL of imbhd.
+    /// Base URL of imbhd, starting with `http://` or `https://`.
     #[arg(long, env = "REVGATE_IMBH_URL", default_value = DEFAULT_IMBH_URL, value_parser = parse_imbh_url)]
     pub imbh_url: String,
+    /// PEM file of the CA certificates that an `https://` imbhd must chain to, at most 1 MiB.
+    /// They replace the Mozilla root certificates built into revgate.
+    #[arg(long, env = "REVGATE_IMBH_CA_FILE", value_name = "PATH", value_parser = CaCertificates::read)]
+    pub imbh_ca_file: Option<CaCertificates>,
     /// Kubernetes namespace of the Deployment.
     #[arg(long)]
     pub namespace: Namespace,
