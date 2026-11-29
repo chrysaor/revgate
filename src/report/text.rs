@@ -2005,10 +2005,23 @@ mod properties {
         Some(out)
     }
 
+    fn hostile_text() -> impl Strategy<Value = String> {
+        proptest::collection::vec(
+            prop_oneof![
+                any::<char>(),
+                proptest::char::range('\u{0}', '\u{9f}'),
+                proptest::char::range('\u{200e}', '\u{2069}'),
+                Just('\u{061c}'),
+            ],
+            0..40,
+        )
+        .prop_map(String::from_iter)
+    }
+
     fn rerun() -> impl Strategy<Value = Rerun> {
         (
-            proptest::collection::vec(proptest::option::of(any::<String>()), 0..3),
-            proptest::option::of(any::<String>()),
+            proptest::collection::vec(proptest::option::of(hostile_text()), 0..3),
+            proptest::option::of(hostile_text()),
         )
             .prop_map(|(values, route)| Rerun {
                 store: values
@@ -2086,7 +2099,7 @@ mod properties {
         #[test]
         fn no_text_that_the_app_wrote_brings_a_hidden_character_and_color_adds_only_its_codes(
             spans in trace_spans(70),
-            error in any::<String>(),
+            error in hostile_text(),
             rerun in rerun(),
         ) {
             let trace = report::trace(&TraceView::from_spans(

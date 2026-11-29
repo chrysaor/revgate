@@ -90,19 +90,19 @@ def main():
             if mode == "renamed":
                 attrs = renamed(attrs)
             name = "GET" if i == 0 and mode == "no-route" else QUOTED_ROUTE if mode == "quoted-route" else "GET /checkout"
-            body, trace_id = span(f"{run_id}/{revision}/{i}", name, SERVER, attrs, now + i)
+            body, trace_id = span(f"{deployment}/{run_id}/{revision}/{i}", name, SERVER, attrs, now + i)
             spans.append(body)
             if i < 20:
                 if mode == "conflict" and i == 0:
                     attrs = dict(attrs, **{"http.response.status_code": 700 - status})
-                resent.append(span(f"{run_id}/{revision}/{i}", name, SERVER, attrs, now + i)[0])
+                resent.append(span(f"{deployment}/{run_id}/{revision}/{i}", name, SERVER, attrs, now + i)[0])
             if status == 500:
                 failed.append(trace_id)
         noise_attrs = renamed if mode == "renamed" else dict
         noise = [
-            span(f"{run_id}/{revision}/client", "GET /checkout", CLIENT, noise_attrs({"revgate.run_id": run_id, "http.response.status_code": 500}), now)[0],
-            span(f"{run_id}/{revision}/other-route", "GET /health", SERVER, noise_attrs({"revgate.run_id": run_id, "http.response.status_code": 500}), now)[0],
-            span(f"{run_id}/{revision}/other-run", "GET /checkout", SERVER, noise_attrs({"revgate.run_id": run_id + "-other", "http.response.status_code": 500}), now)[0],
+            span(f"{deployment}/{run_id}/{revision}/client", "GET /checkout", CLIENT, noise_attrs({"revgate.run_id": run_id, "http.response.status_code": 500}), now)[0],
+            span(f"{deployment}/{run_id}/{revision}/other-route", "GET /health", SERVER, noise_attrs({"revgate.run_id": run_id, "http.response.status_code": 500}), now)[0],
+            span(f"{deployment}/{run_id}/{revision}/other-run", "GET /checkout", SERVER, noise_attrs({"revgate.run_id": run_id + "-other", "http.response.status_code": 500}), now)[0],
         ]
         print(revision, "sent", post(url, request(resource, spans + noise)), "resend", post(url, request(resource, resent)), "failed", sorted(failed)[:3])
 
