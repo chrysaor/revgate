@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::{
     CheckOutcome, CheckOutput, ClusterRevisionsOutput, CompareOutput, DoctorOutput, EvidenceOutput,
     FailureOutput, NotFoundOutput, Output, Report, RevisionOutput, RevisionsOutput, SendOutput,
-    SpanOutput, Status, TallyOutput, TraceOutput,
+    SpanOutput, Status, TallyOutput, TraceOutput, WarningOutput,
 };
 use crate::domain::{DeploymentName, Namespace, Route, RunId};
 use crate::trace::clean;
@@ -294,6 +294,28 @@ fn difference(delta: f64, allowed: f64) -> String {
     }
 }
 
+/// A positive number of points with at least two decimals and two significant digits, without
+/// trailing zeros.
+fn step(value: f64) -> String {
+    let mut decimals = 2;
+    while decimals < 20 && value * 10f64.powi(decimals - 1) < 1.0 {
+        decimals += 1;
+    }
+    let fixed = format!("{value:.*}", decimals as usize);
+    fixed.trim_end_matches('0').trim_end_matches('.').to_owned()
+}
+
+fn warning_text(warning: WarningOutput) -> &'static str {
+    match warning {
+        WarningOutput::AllowanceBelowResolution => {
+            "the allowance is below the resolution: one failed request decides the verdict"
+        }
+        WarningOutput::AllowanceWithinChance => {
+            "the allowance is inside the interval: chance alone can decide the verdict at these counts"
+        }
+    }
+}
+
 /// A duration in the largest unit below it: ns, µs, ms, or s.
 fn duration(ns: u64) -> String {
     let n = ns as f64;
@@ -383,6 +405,24 @@ fn compare(page: &mut Page, output: &CompareOutput) {
         left("allowed"),
         left(format!("{} pp", output.max_delta_pp)),
     ]);
+    if let Some(resolution) = &output.resolution {
+        let allowed = output.max_delta_pp;
+        facts.push(vec![
+            left("resolution"),
+            left(format!(
+                "{} pp per failed request",
+                step(resolution.resolution_pp)
+            )),
+        ]);
+        facts.push(vec![
+            left("interval"),
+            left(format!(
+                "{} to {} pp (95%)",
+                difference(resolution.interval_pp.low, allowed),
+                difference(resolution.interval_pp.high, allowed)
+            )),
+        ]);
+    }
     facts.push(vec![
         left("expected"),
         left(format!(
@@ -391,6 +431,17 @@ fn compare(page: &mut Page, output: &CompareOutput) {
         )),
     ]);
     page.table("  ", facts);
+    let warnings = output.resolution.iter().flat_map(|r| &r.warnings);
+    for (index, warning) in warnings.enumerate() {
+        if index == 0 {
+            page.blank();
+        }
+        page.lines.push(vec![
+            plain("  "),
+            toned(Tone::Warn, "warning"),
+            plain(format!("  {}", warning_text(*warning))),
+        ]);
+    }
     if !output.evidence.is_empty() {
         page.blank();
         page.text("  evidence");
@@ -1000,7 +1051,7 @@ mod tests {
     use crate::report;
     use crate::send::{RevisionAnswers, SendTally};
     use crate::trace::{Exception, SpanKind, SpanStatus, TraceSpan, TraceView};
-    use crate::verdict::{Evidence, InconclusiveReason, Verdict};
+    use crate::verdict::{Evidence, InconclusiveReason, Resolution, Verdict, Warning};
 
     const OLDER: &str = "64b8d95f77";
     const NEWER: &str = "75bc9649b6";
@@ -1031,6 +1082,14 @@ mod tests {
         Evidence {
             trace_id: id.parse().unwrap(),
             http_status: HttpStatus::try_from(status).unwrap(),
+        }
+    }
+
+    fn resolution(warnings: &[Warning]) -> Resolution {
+        Resolution {
+            per_failure_pp: 0.5,
+            interval_pp: (2.25, 9.75),
+            warnings: warnings.to_vec(),
         }
     }
 
@@ -1077,7 +1136,10 @@ mod tests {
 
     fn regression() -> Report {
         compare_report(
-            Verdict::Regression { delta_pp: 6.0 },
+            Verdict::Regression {
+                delta_pp: 6.0,
+                resolution: resolution(&[]),
+            },
             tally(NEWER, 200, 14),
             &[
                 evidence(TRACE, 500),
@@ -1099,6 +1161,8 @@ mod tests {
                 "",
                 "  difference  +6 pp",
                 "  allowed     1 pp",
+                "  resolution  0.5 pp per failed request",
+                "  interval    +2.25 to +9.75 pp (95%)",
                 "  expected    100 spans per revision",
                 "",
                 "  evidence",
@@ -1112,8 +1176,111 @@ mod tests {
     }
 
     #[test]
+    fn each_warning_is_a_line_that_starts_with_the_word_warning() {
+        let report = report::verdict(
+            &Verdict::Pass {
+                delta_pp: 0.0,
+                resolution: Resolution {
+                    per_failure_pp: 1.0,
+                    interval_pp: (-2.704154483456848, 2.704154483456848),
+                    warnings: vec![
+                        Warning::AllowanceBelowResolution,
+                        Warning::AllowanceWithinChance,
+                    ],
+                },
+            },
+            &tally(OLDER, 100, 0),
+            &tally(NEWER, 100, 0),
+            &[],
+            NonZeroU64::new(100).unwrap(),
+            "0.5".parse().unwrap(),
+        );
+        let text = render(&report, &rerun(), false);
+        assert_eq!(
+            text,
+            lines(&[
+                "PASS  the 5xx rate of the candidate did not rise",
+                "",
+                "  revision    requests  5xx   rate",
+                "  64b8d95f77       100    0  0.00%  baseline",
+                "  75bc9649b6       100    0  0.00%  candidate",
+                "",
+                "  difference  0 pp",
+                "  allowed     0.5 pp",
+                "  resolution  1 pp per failed request",
+                "  interval    -2.7 to +2.7 pp (95%)",
+                "  expected    100 spans per revision",
+                "",
+                "  warning  the allowance is below the resolution: one failed request decides the verdict",
+                "  warning  the allowance is inside the interval: chance alone can decide the verdict at these counts",
+            ])
+        );
+        let colored = render(&report, &rerun(), true);
+        assert_eq!(
+            colored
+                .matches("\u{1b}[1;33mwarning\u{1b}[0m  the allowance")
+                .count(),
+            2,
+            "{colored}"
+        );
+    }
+
+    #[test]
+    fn a_resolution_below_a_hundredth_of_a_point_keeps_two_digits() {
+        let report = compare_report(
+            Verdict::Pass {
+                delta_pp: 0.0,
+                resolution: Resolution {
+                    per_failure_pp: 100.0 / 30_000.0,
+                    interval_pp: (-0.0161, 0.0161),
+                    warnings: Vec::new(),
+                },
+            },
+            tally(NEWER, 30_000, 0),
+            &[],
+        );
+        let text = render(&report, &rerun(), false);
+        assert!(
+            text.contains("\n  resolution  0.0033 pp per failed request\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("\n  interval    -0.02 to +0.02 pp (95%)\n"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn an_interval_end_next_to_the_allowance_keeps_the_digits_that_order_them() {
+        let report = compare_report(
+            Verdict::Pass {
+                delta_pp: 0.25,
+                resolution: Resolution {
+                    per_failure_pp: 0.5,
+                    interval_pp: (-0.5, 0.999),
+                    warnings: vec![Warning::AllowanceWithinChance],
+                },
+            },
+            tally(NEWER, 200, 3),
+            &[],
+        );
+        let text = render(&report, &rerun(), false);
+        assert!(
+            text.contains("\n  interval    -0.5 to +0.999 pp (95%)\n"),
+            "{text}"
+        );
+    }
+
+    #[test]
     fn color_marks_the_status_word_and_nothing_else() {
-        let pass = compare_report(Verdict::Pass { delta_pp: 0.5 }, tally(NEWER, 200, 3), &[]);
+        let pass = compare_report(
+            Verdict::Pass {
+                delta_pp: 0.5,
+                resolution: resolution(&[]),
+            },
+            tally(NEWER, 200, 3),
+            &[],
+        );
         let colored = render(&pass, &rerun(), true);
         assert_eq!(
             colored.lines().next(),
@@ -1139,7 +1306,14 @@ mod tests {
 
     #[test]
     fn a_pass_without_a_rise_says_so_and_a_fall_has_no_plus() {
-        let report = compare_report(Verdict::Pass { delta_pp: -0.25 }, tally(NEWER, 200, 1), &[]);
+        let report = compare_report(
+            Verdict::Pass {
+                delta_pp: -0.25,
+                resolution: resolution(&[]),
+            },
+            tally(NEWER, 200, 1),
+            &[],
+        );
         let text = render(&report, &rerun(), false);
         assert!(
             text.starts_with("PASS  the 5xx rate of the candidate did not rise\n"),
@@ -1875,6 +2049,44 @@ mod properties {
             prop_assert_eq!(value.partial_cmp(&allowed), delta.partial_cmp(&allowed), "{}", shown);
             prop_assert!((value - delta).abs() <= 0.005, "{} for {}", shown, delta);
             prop_assert_eq!(shown.starts_with('+'), delta > 0.0);
+        }
+
+        #[test]
+        fn a_shown_resolution_keeps_two_significant_digits(
+            value in prop_oneof![Just(100.0 / u64::MAX as f64), 1e-18f64..100.0, Just(100.0)],
+        ) {
+            let shown = step(value);
+            let read: f64 = shown.parse().unwrap();
+            prop_assert!(read > 0.0, "{} for {}", shown, value);
+            prop_assert!((read - value).abs() <= value * 0.05, "{} for {}", shown, value);
+        }
+
+        #[test]
+        fn a_compare_report_shows_each_warning_on_a_line_and_color_adds_only_its_codes(
+            baseline in (1u64..=20_000).prop_flat_map(|n| (Just(n), 0..=n)),
+            candidate in (1u64..=20_000).prop_flat_map(|n| (Just(n), 0..=n)),
+            allowance in (0u64..=1_000, 0u32..=2),
+        ) {
+            let tally = |revision: &str, (observed, http_5xx): (u64, u64)| crate::domain::RevisionTally {
+                revision: revision.parse().unwrap(),
+                observed,
+                http_5xx,
+            };
+            let (baseline, candidate) = (tally("base", baseline), tally("cand", candidate));
+            let expected = std::num::NonZeroU64::new(1).unwrap();
+            let allowance = crate::domain::allowances::text(allowance).parse().unwrap();
+            let verdict = crate::verdict::judge(&baseline, &candidate, expected, allowance);
+            let report = report::verdict(&verdict, &baseline, &candidate, &[], expected, allowance);
+            let plain = render(&report, &Rerun::default(), false);
+            let colored = render(&report, &Rerun::default(), true);
+            prop_assert_eq!(without_color(&colored), plain.clone());
+            let json = serde_json::to_value(&report.output).unwrap();
+            let warned = |name: &str| json["warnings"].as_array().unwrap().iter().any(|w| w == name);
+            let below = "  warning  the allowance is below the resolution: one failed request decides the verdict";
+            let chance = "  warning  the allowance is inside the interval: chance alone can decide the verdict at these counts";
+            prop_assert_eq!(plain.lines().any(|l| l == below), warned("allowance_below_resolution"));
+            prop_assert_eq!(plain.lines().any(|l| l == chance), warned("allowance_within_chance"));
+            prop_assert_eq!(plain.matches("warning").count(), json["warnings"].as_array().unwrap().len());
         }
 
         #[test]

@@ -10,7 +10,7 @@ The tool stays small by default: it reads traces and needs no cluster access. Wh
 
 The project is at an early stage. `compare`, `revisions`, `doctor`, `trace`, and `send` pass their tests against a fake `imbhd`, against a real `imbhd` 0.9.0 and a real ClickHouse behind a real Collector with spans that a script sends, and on kind clusters with Kubernetes 1.37.0 and 1.35.8, where a sample app on a real Deployment records the spans during rolling updates. See [the design](docs/design.md), [the architecture](docs/architecture.md), and [the tests](docs/testing.md).
 
-At a terminal, `revgate compare` prints the verdict first and ends with the command to run next. This is the output of a run on kind, where the candidate failed 10 of 100 requests:
+At a terminal, `revgate compare` prints the verdict first and ends with the command to run next. This is the report of a run on kind, where the candidate failed 10 of 100 requests:
 
 ```text
 $ revgate compare --imbh-url http://127.0.0.1:31461 --namespace demo --deployment checkout \
@@ -25,7 +25,11 @@ REGRESSION  the 5xx rate of the candidate rose by more than the allowance
 
   difference  +10 pp
   allowed     5 pp
+  resolution  1 pp per failed request
+  interval    +3.49 to +16.12 pp (95%)
   expected    100 spans per revision
+
+  warning  the allowance is inside the interval: chance alone can decide the verdict at these counts
 
   evidence
     14d54121a7942cd3b06a37162e22147e  HTTP 500
@@ -36,7 +40,9 @@ next
   revgate trace 14d54121a7942cd3b06a37162e22147e --imbh-url http://127.0.0.1:31461
 ```
 
-The first line is progress on stderr. A pipe, a file, or an agent gets the same report as one JSON object, and `--output json` or `--output text` chooses one. The status word is colored on a terminal, unless `NO_COLOR` is set.
+The first line is progress on stderr. A pipe, a file, or an agent gets the same report as one JSON object, and `--output json` or `--output text` chooses one. The status word and the word `warning` are colored on a terminal, unless `NO_COLOR` is set.
+
+The warning says that 100 requests per revision are too few to tell a rise of 5 points from chance. It does not change the verdict or the exit code. [How many requests](#how-many-requests) shows how many are enough.
 
 ## Why
 
@@ -72,6 +78,26 @@ pass       when delta_pp <= --max-delta-pp
 ```
 
 `--max-delta-pp` is a plain decimal with at most 9 digits after the point, such as `5` or `0.25`, and the comparison is exact. A baseline of 100 spans with 2 failures and a candidate of 100 spans with 6 failures give a `delta_pp` of 4. That passes with `--max-delta-pp 5` and is a regression with `--max-delta-pp 3`. Failures that the baseline already has do not count against the candidate.
+
+## How many requests
+
+The verdict compares the counts as they are. It does not ask whether chance alone could explain them, so with too few requests a flaky test request decides it. `compare` reports two numbers that show how much the counts can tell, and warns when they cannot tell the allowance apart:
+
+- `resolution_pp` is the change of `delta_pp` that one more failed candidate request makes, `100 / observed`. When `--max-delta-pp` is below it, one failed request is a regression, and `warnings` holds `allowance_below_resolution`.
+- `interval_pp` is the 95% Agresti-Caffo confidence interval of the difference of the two 5xx rates. When it holds a difference that passes and one that does not, chance alone can decide the verdict, and `warnings` holds `allowance_within_chance`.
+
+A warning never changes the status or the exit code. A script that acts on the exit code acts as before, and a script that wants enough requests can fail on a non-empty `warnings`.
+
+With 100 requests per revision and no failure, the interval is -2.7 to +2.7 points and `--max-delta-pp 0.5` gets both warnings. With 10000 requests it is -0.028 to +0.028 points and gets none. This table gives the fewest requests per revision at which a candidate with the same 5xx rate as the baseline gets no warning, and every larger count gets none either:
+
+| Baseline 5xx rate | 0.1 pp | 0.5 pp | 1 pp | 2 pp | 5 pp |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 0% | 2,770 | 552 | 275 | 137 | 53 |
+| 0.1% | 8,310 | 552 | 275 | 137 | 53 |
+| 1% | 76,130 | 3,118 | 826 | 237 | 53 |
+| 5% | 364,964 | 14,607 | 3,663 | 924 | 151 |
+
+The columns are `--max-delta-pp`. A test in `src/verdict.rs` computes the table with the same code as `compare` and fails when this one differs. A candidate whose rate does rise needs more requests than the table gives, because its interval moves toward the allowance. [The design](docs/design.md#resolution-and-chance) explains the choice of the interval.
 
 ## Install
 
@@ -213,6 +239,9 @@ revgate compare \
 	"candidate": {"revision": "75bc9649b6", "observed": 100, "http_5xx": 10},
 	"delta_pp": 10,
 	"max_delta_pp": 5,
+	"resolution_pp": 1,
+	"interval_pp": {"low": 3.4878562749526707, "high": 16.119986862302234},
+	"warnings": ["allowance_within_chance"],
 	"evidence": [
 		{"trace_id": "4bf92f3577b34da6a3ce929d0e0e4736", "http_status": 500}
 	]
@@ -235,8 +264,8 @@ TLS is the default feature `tls`. `cargo install revgate --locked --no-default-f
 
 | Exit code | Status | Meaning |
 | --- | --- | --- |
-| 0 | `pass` | The 5xx rate rose by no more than `--max-delta-pp` percentage points. |
-| 1 | `regression` | The 5xx rate rose by more than `--max-delta-pp` percentage points. |
+| 0 | `pass` | The 5xx rate rose by no more than `--max-delta-pp` percentage points, with or without a warning. |
+| 1 | `regression` | The 5xx rate rose by more than `--max-delta-pp` percentage points, with or without a warning. |
 | 2 | none | A required argument is missing or malformed. |
 | 3 | `inconclusive` | A revision has fewer spans than `--expected-per-revision`. More spans than that are all counted. |
 | 4 | `query_failed` | The request to the trace store failed or the response could not be read. |
@@ -420,7 +449,7 @@ Print the JSON Schema of the output with `revgate schema doctor`. The same schem
 - It reads traces from IMBH or from the table of the ClickHouse exporter, over `http://` or `https://`. It sends a user and a password to ClickHouse only, and no other credential, so a proxy that asks for a token or a client certificate rejects it.
 - It counts every span that it finds, so the app must keep every trace of a test run.
 - `send` sends test requests, not load, to one URL. Nothing in revgate changes the rollout. Your script does that.
-- It is not a statistical test. With 100 requests per revision, one failed request moves the rate by one percentage point. Choose `--expected-per-revision` and `--max-delta-pp` with that in mind.
+- It is not a statistical test. The verdict compares the counts, and `warnings` only reports when chance can decide it. With 100 requests per revision, one failed request moves the rate by one percentage point. Choose `--expected-per-revision` from [How many requests](#how-many-requests).
 
 ## Contribute
 
