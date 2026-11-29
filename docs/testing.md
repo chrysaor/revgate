@@ -110,6 +110,25 @@ While the repository is private, the macOS check runs only on a push to `main`, 
 3. Change the code until the test passes. Do not weaken the test to make it pass.
 4. Run `scripts/check.sh` and `scripts/mutants.sh`. A missed mutant in the code you changed needs another test.
 
+## Test review before a release
+
+A release ends with a review of the tests that it adds or changes. A passing suite proves the code only as far as its tests are right, and a wrong test passes as quietly as a right one. The review is the last step before the release pull request merges.
+
+`scripts/tests-since.sh v<previous version>` lists what to read: the tests and the journeys added, those removed or renamed, the changes to the mutant exclusions, and the test files with changed lines.
+
+Read each added or changed test and each journey, and answer these questions:
+
+- **Can it fail?** Break the behavior that the test names and run the test. A test that still passes proves nothing. `scripts/mutants.sh` answers this for the Rust tests. For a journey, check that the text it searches for appears only in the right result.
+- **Does it check what its name says?** The assertion must cover the behavior in the name, and no less.
+- **Is the expected value independent of the code under test?** An expected value computed by the function under test, or by a copy of its logic, agrees with a wrong result.
+- **Does it check what a user observes?** Exit code, stdout, stderr, and the schema, and not the internals.
+- **Does it depend on timing or on the load of the machine?** A time limit in a test needs a margin and a reason.
+- **Was a test weakened?** Read each removed or renamed test and each assertion that became looser. The behavior it covered must be covered elsewhere, or the removal must follow a decision that the changelog records.
+- **Is each excluded mutant still equivalent or out of reach?** Check each entry of `.cargo/mutants.toml` against [Excluded mutants](#excluded-mutants).
+- **Does each new behavior of the changelog have a test and, when it reaches IMBH, a journey?**
+
+Write the result in the description of the release pull request: the number of tests and journeys read, each defect found, and how it was fixed. A defect blocks the release.
+
 ## Excluded mutants
 
 `.cargo/mutants.toml` excludes three mutants.
