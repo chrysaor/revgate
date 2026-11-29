@@ -5,7 +5,7 @@ description: "Prove behavior of the revgate CLI by running the built binary agai
 
 # Verify revgate
 
-`revgate` is a command-line tool. Its user is an agent or a CI job that runs `revgate send`, `revgate revisions`, `revgate compare`, `revgate doctor`, and `revgate trace` and reads one JSON object and an exit code. This skill runs the built binary against a real `imbhd` and a real ClickHouse and keeps what it printed. Unit tests and the fakes in `tests/` do not prove that the SQL runs on IMBH or ClickHouse. A journey against the real server does.
+`revgate` is a command-line tool. Its user is an agent or a CI job that runs `revgate send`, `revgate revisions`, `revgate compare`, `revgate doctor`, and `revgate trace` and reads one JSON object and an exit code. A person at a terminal gets the same report as text. This skill runs the built binary against a real `imbhd` and a real ClickHouse and keeps what it printed. Unit tests and the fakes in `tests/` do not prove that the SQL runs on IMBH or ClickHouse. A journey against the real server does.
 
 There are two paths, each behind one helper:
 
@@ -96,7 +96,7 @@ Run every scripted journey:
 scripts/verify journeys
 ```
 
-It prints `PASS` or `FAIL` per journey and ends with `journeys: <n>, failed: 0, image: ...` with the three images. Each journey of `compare`, `revisions`, `doctor`, and `trace` runs on both stores, and its twin `clickhouse-<journey>` passes when ClickHouse gives the same exit code and stdout as `imbhd`. The journeys are the features in `features/`. `scripts/verify all` runs `launch`, `journeys`, and `cleanup` in one step, and CI runs it on every pull request.
+It prints `PASS` or `FAIL` per journey and ends with `journeys: <n>, failed: 0, image: ...` with the three images. Each journey of `compare`, `revisions`, `doctor`, and `trace` runs on both stores, and its twin `clickhouse-<journey>` passes when ClickHouse gives the same exit code and stdout as `imbhd`. Each `text-` journey runs one command with `--output json` and `--output text` and checks the text against the JSON, and each `terminal-` journey runs one on a pseudo-terminal. The journeys are the features in `features/`. `scripts/verify all` runs `launch`, `journeys`, and `cleanup` in one step, and CI runs it on every pull request.
 
 ### On kind
 

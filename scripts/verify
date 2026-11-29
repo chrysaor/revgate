@@ -69,7 +69,10 @@ usage: scripts/verify <command>
                                   against ClickHouse and wants the output of imbhd;
                                   the send journeys start a stand-in app at $app_url that
                                   answers as two revisions and posts its SERVER spans to imbhd
-                                  and to the Collector
+                                  and to the Collector; each text- journey runs one command with
+                                  --output json and --output text and checks that the text shows
+                                  the values of the JSON and that its next command runs; each
+                                  terminal- journey runs it on a pseudo-terminal without --output
   all                             launch, journeys, cleanup
   cleanup                         remove the containers and the network that launch started
 
@@ -867,6 +870,72 @@ journeys() {
 		failed=$((failed + 1))
 	fi
 
+	text_check() {
+		id="$1"
+		dir="$2"
+		shift 2
+		count=$((count + 1))
+		python3 -I scripts/check-text.py "$@" >"$dir/check.txt" && checked=0 || checked=$?
+		if [ "$checked" -eq 0 ]; then
+			echo "PASS  $id" | tee -a "$summary"
+		else
+			echo "FAIL  $id (see $dir/check.txt)" | tee -a "$summary"
+			grep '^FAIL' "$dir/check.txt" || true
+			failed=$((failed + 1))
+		fi
+	}
+
+	text_journey() {
+		id="$1"
+		want_code="$2"
+		text_store="$3"
+		text_command="$4"
+		shift 4
+		dir="$root/$id"
+		mkdir -p "$dir/json" "$dir/text"
+		run_store "$dir/json" "$text_store" "$text_command" --output json "$@"
+		run_store "$dir/text" "$text_store" "$text_command" --output text "$@"
+		mv "$dir/text/stdout.json" "$dir/text/stdout.txt"
+		if [ "$text_store" = imbh ]; then
+			text_check "$id" "$dir" values "$dir" "$text_command" "$want_code" --binary "$bin"
+		else
+			text_check "$id" "$dir" values "$dir" "$text_command" "$want_code"
+		fi
+	}
+
+	text_compare() {
+		text_journey "$1" "$2" "$3" compare --namespace demo --deployment checkout --baseline aaaaaaaaaa \
+			--candidate bbbbbbbbbb --expected-per-revision 100 --max-delta-pp 5 --timeout 3s --route 'GET /checkout' \
+			--run-id "$4"
+	}
+
+	text_compare text-compare-pass 0 imbh journey-pass
+	text_compare text-compare-regression 1 imbh journey-regression
+	text_compare text-compare-inconclusive 3 imbh journey-short
+	text_compare clickhouse-text-compare-regression 1 clickhouse journey-regression
+	text_journey text-revisions 0 imbh revisions --namespace demo --deployment checkout --run-id journey-revisions \
+		--route 'GET /checkout' --timeout 3s
+	text_journey text-revisions-none 0 imbh revisions --namespace demo --deployment checkout --run-id journey-none \
+		--timeout 3s
+	text_journey text-doctor-failed 1 imbh doctor --namespace demo --deployment doctor-no-hash --run-id journey-doctor \
+		--timeout 3s
+	text_journey text-doctor-ok 0 imbh doctor --namespace demo --deployment doctor-full --run-id journey-doctor \
+		--route 'GET /checkout' --timeout 3s
+	text_journey text-trace-hostile 0 imbh trace "$small" --timeout 3s
+	text_journey text-trace-truncated 0 imbh trace "$large" --timeout 3s
+	text_journey text-trace-not-found 6 imbh trace "$(python3 -I -c 'import os; print(os.urandom(16).hex())')" \
+		--timeout 3s
+	target="$tls_url"
+	text_compare text-compare-query-failed 4 imbh journey-pass
+	target="$url"
+	mkdir -p "$root/terminal-compare-regression" "$root/terminal-trace-hostile"
+	text_check terminal-compare-regression "$root/terminal-compare-regression" terminal "$root/text-compare-regression" 1 \
+		"$bin" compare --imbh-url "$url" --namespace demo --deployment checkout --baseline aaaaaaaaaa \
+		--candidate bbbbbbbbbb --expected-per-revision 100 --max-delta-pp 5 --timeout 3s --route 'GET /checkout' \
+		--run-id journey-regression
+	text_check terminal-trace-hostile "$root/terminal-trace-hostile" terminal "$root/text-trace-hostile" 0 \
+		"$bin" trace --imbh-url "$url" "$small" --timeout 3s
+
 	python3 -I scripts/kind-traffic.py app --port "$app_port" --imbh-url "$url,$collector_url" \
 		--baseline aaaaaaaaaa --candidate bbbbbbbbbb >"$root/send-app.txt" 2>&1 &
 	app_pid=$!
@@ -957,6 +1026,21 @@ journeys() {
 		echo "FAIL  send-reject-header (want exit 2, empty stdout, and no span of journey-send-other)" | tee -a "$summary"
 		failed=$((failed + 1))
 	fi
+
+	text_send() {
+		id="$1"
+		want_code="$2"
+		shift 2
+		dir="$root/$id"
+		mkdir -p "$dir/json" "$dir/text"
+		run_send "$dir/json" --output json --run-id journey-send-text "$@"
+		run_send "$dir/text" --output text --run-id journey-send-text "$@"
+		mv "$dir/text/stdout.json" "$dir/text/stdout.txt"
+		text_check "$id" "$dir" values "$dir" send "$want_code"
+	}
+
+	text_send text-send 0 --url "$app_url/checkout" --count 20 --timeout 30s
+	text_send text-send-unreachable 8 --url "http://127.0.0.1:$closed_port/checkout" --count 2 --timeout 5s
 
 	count=$((count + 1))
 	dir="$root/schema-send"

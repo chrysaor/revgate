@@ -37,6 +37,7 @@ Each feature file starts with an H1 title and one paragraph that describes the b
 - [Check the spans](./check-the-spans.md) covers `doctor`, each of its checks, no span, `truncated`, and `schema doctor`.
 - [Read a trace](./read-a-trace.md) covers `trace`, its bounds, untrusted text, `not_found`, and `schema trace`.
 - [Send the test requests](./send-requests.md) covers `send`, its tally, `incomplete`, header rules, and `schema send`.
+- [Read the text output](./read-the-text.md) covers `--output text`, the terminal, color, `NO_COLOR`, and the next commands.
 - [Output schema](./output-schema.md) covers `schema compare` and the shape of each status.
 - [Query failures](./query-failures.md) covers exit code 4.
 - [Connect over TLS](./connect-over-tls.md) covers `https://`, `--imbh-ca-file`, and the build without TLS.
