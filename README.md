@@ -58,7 +58,7 @@ A rollout that finishes is not a rollout that works. `kubectl rollout status` re
 ```
 
 1. Pause the rollout while both revisions serve, or keep the old revision next to the new one.
-2. Send test requests with a run ID that no other run uses, with `revgate send` or a sender of your own. The app copies the ID to the span attribute `revgate.run_id`.
+2. Send test requests with a run ID that no other run uses, with `revgate send` or a sender of your own. The app, or a Collector in front of it, copies the ID to the span attribute `revgate.run_id`.
 3. Run `revgate revisions` to read the two revisions that served the run.
 4. Run `revgate compare` with the two revisions and the fewest spans you expect from each.
 5. Act on the exit code. Continue the rollout on 0, roll back on 1, and treat every other code as no answer.
@@ -336,13 +336,13 @@ Print the JSON Schema of the output with `revgate schema trace`. The same schema
 
 ## What your app must record
 
-`revgate` finds requests by these attributes. Set them in the app under test.
+`revgate` finds requests by these attributes. The app under test sets them, or an OpenTelemetry Collector adds them on the way to the trace store.
 
 | Attribute | Kind | Value |
 | --- | --- | --- |
 | `k8s.namespace.name` | Resource | The namespace of the Pod. |
 | `k8s.deployment.name` | Resource | The name of the Deployment. |
-| `k8s.pod.label.pod-template-hash` | Resource | The `pod-template-hash` label of the Pod, read through the Downward API. |
+| `k8s.pod.label.pod-template-hash` | Resource | The `pod-template-hash` label of the Pod, read through the Downward API or added by the `k8s_attributes` processor. |
 | `revgate.run_id` | Span | The ID of the test run that sent the request. |
 | `http.response.status_code` | Span | The HTTP status code, an integer as the HTTP span conventions define it. A numeric string such as `"500"` also counts. A missing status, a word, a fraction, or a number outside 100 to 599 makes `compare` exit with code 4. |
 
@@ -350,7 +350,7 @@ To let `revgate trace` explain a failure, record an `exception` event with `exce
 
 The SERVER span name must be `{method} {route}`, such as `GET /checkout`. The app must keep every trace of a test run. A sampler that drops successful traces makes the counts wrong. `imbhd` accepts OTLP/HTTP protobuf and rejects OTLP/JSON.
 
-The Pod reads its `pod-template-hash` label with the Downward API:
+An app that records the revision itself reads the `pod-template-hash` label of its Pod with the Downward API:
 
 ```yaml
 env:
@@ -359,6 +359,22 @@ env:
       fieldRef:
         fieldPath: metadata.labels['pod-template-hash']
 ```
+
+### Without a change to the app
+
+An app that only runs an OpenTelemetry agent gets the attributes from a Collector. The `k8s_attributes` processor adds `k8s.namespace.name`, `k8s.deployment.name`, and `k8s.pod.label.pod-template-hash` from the Pod that sent the spans, and the `transform` processor copies the `x-revgate-run-id` header that the agent captures to `revgate.run_id`. [`docs/collector.md`](docs/collector.md) has the configuration and the RBAC, [`deploy/kind/collector.yaml`](deploy/kind/collector.yaml) deploys them in kind, and [`examples/spring-boot`](examples/spring-boot) is a Spring Boot app with no OpenTelemetry code that runs the Java agent.
+
+When the spans hold the values under other names, name them. Every command that reads spans takes these flags:
+
+| Flag | Variable | Default |
+| --- | --- | --- |
+| `--revision-attribute` | `REVGATE_REVISION_ATTRIBUTE` | `k8s.pod.label.pod-template-hash` |
+| `--run-id-attribute` | `REVGATE_RUN_ID_ATTRIBUTE` | `revgate.run_id` |
+| `--status-attribute` | `REVGATE_STATUS_ATTRIBUTE` | `http.response.status_code` |
+
+A captured header such as `http.request.header.x-revgate-run-id` holds a list of strings, so `--run-id-attribute` rejects it. Copy it to a string attribute in the Collector.
+
+### With the OpenTelemetry SDK
 
 [`examples/checkout`](examples/checkout) is a small Rust app that records all of these with the OpenTelemetry SDK, and [`deploy/kind/demo.yaml`](deploy/kind/demo.yaml) deploys it. An old Pod must keep serving for a few seconds after it is told to stop, because `kubectl rollout status` finishes before kube-proxy stops sending it requests. The sample Deployment uses a `preStop` sleep of 5 seconds.
 
@@ -381,16 +397,16 @@ revgate doctor \
 	"truncated": false,
 	"checks": [
 		{"name": "spans_found", "result": "ok", "spans": 51},
-		{"name": "revision_hash", "result": "ok", "failing": 0, "trace_ids": []},
-		{"name": "run_id", "result": "failed", "failing": 1, "trace_ids": ["5966c74dd387fecc7710b4aa6b933f14"]},
-		{"name": "status_code", "result": "ok", "failing": 0, "trace_ids": []},
+		{"name": "revision_hash", "attribute": "k8s.pod.label.pod-template-hash", "result": "ok", "failing": 0, "trace_ids": []},
+		{"name": "run_id", "attribute": "revgate.run_id", "result": "failed", "failing": 1, "trace_ids": ["5966c74dd387fecc7710b4aa6b933f14"]},
+		{"name": "status_code", "attribute": "http.response.status_code", "result": "ok", "failing": 0, "trace_ids": []},
 		{"name": "span_name", "result": "ok", "failing": 0, "trace_ids": []}
 	]
 }
 ```
 
 - `spans_found` fails when no SERVER span of the namespace and the Deployment matched, of the route when `--route` is given. The other checks are then left out. Check the names and the exporter first.
-- `revision_hash`, `run_id`, `status_code`, and `span_name` check the attributes in [the table above](#what-your-app-must-record) and the span name. `run_id` is checked only with `--run-id`, and the spans are then those of the run and those without a run ID.
+- `revision_hash`, `run_id`, `status_code`, and `span_name` check the attributes in [the table above](#what-your-app-must-record) and the span name. The first three name the attribute they read in `attribute`, the default or the name of `--revision-attribute`, `--run-id-attribute`, or `--status-attribute`. `run_id` is checked only with `--run-id`, and the spans are then those of the run and those without a run ID.
 - Each check names up to three trace IDs of the spans that break it. Look them up in IMBH to see the whole span.
 - The command reads at most the 10000 latest spans and sets `truncated` when there are more. Narrow it with `--run-id` and `--route`.
 - It exits with 0 when every check passes, 1 when a check fails or no span matches, 4 when the query fails, and 2 on an argument error.

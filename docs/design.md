@@ -337,9 +337,9 @@ revgate doctor \
 | Check | A span passes when |
 | --- | --- |
 | `spans_found` | At least one SERVER span of the namespace and the Deployment matched, of the route when `--route` is given. |
-| `revision_hash` | The resource attribute `k8s.pod.label.pod-template-hash` is a revision that `--baseline` and `--candidate` accept. |
-| `run_id` | The span attribute `revgate.run_id` is a string. The check is listed only with `--run-id`. |
-| `status_code` | `http.response.status_code` is a whole number from 100 to 599, as `compare` reads it. |
+| `revision_hash` | The resource attribute `k8s.pod.label.pod-template-hash`, or the attribute of `--revision-attribute`, is a revision that `--baseline` and `--candidate` accept. |
+| `run_id` | The span attribute `revgate.run_id`, or the attribute of `--run-id-attribute`, is a string. The check is listed only with `--run-id`. |
+| `status_code` | `http.response.status_code`, or the attribute of `--status-attribute`, is a whole number from 100 to 599, as `compare` reads it. |
 | `span_name` | The span name is `{method} {route}`: a method in capital letters, one space, and a route that starts with `/`. |
 
 - `--namespace` and `--deployment` are required. `--route` narrows the spans to one span name. With `--run-id`, the spans are those of the run and those without a run ID, so the `run_id` check counts the spans that the app sent without one. The spans of other runs are left out.
@@ -514,8 +514,21 @@ The CLI sends SQL to `POST /api/query` and reads SERVER spans for one run and on
 | `--route` | The span name. The HTTP span conventions name a SERVER span `{method} {http.route}`. |
 | `--namespace` | Resource attribute `k8s.namespace.name`. |
 | `--deployment` | Resource attribute `k8s.deployment.name`. |
-| `--baseline`, `--candidate` | Resource attribute `k8s.pod.label.pod-template-hash`. |
-| `--run-id` | Span attribute `revgate.run_id`. |
+| `--baseline`, `--candidate` | Resource attribute `k8s.pod.label.pod-template-hash`, or the attribute of `--revision-attribute`. |
+| `--run-id` | Span attribute `revgate.run_id`, or the attribute of `--run-id-attribute`. |
+
+The status is the span attribute `http.response.status_code`, or the attribute of `--status-attribute`.
+
+### Attribute names
+
+An app that runs only an OpenTelemetry agent records none of the revision, the run ID, and the namespace that revgate filters on. [`collector.md`](collector.md) shows how a Collector adds them. When the spans hold the values under other names, `--revision-attribute`, `--run-id-attribute`, and `--status-attribute` name them, with `REVGATE_*` variables. The defaults are the names above, so a command without the flags sends the same SQL as before the flags existed.
+
+- `AttributeName` in `src/domain.rs` allows 1 to 255 ASCII letters, digits, `.`, `_`, `-`, and `/`. Every attribute name of the OpenTelemetry conventions and every Kubernetes label key with a prefix fits, and no character that ends a SQL literal does.
+- `imbhd` takes the name as a SQL literal in `json_get_str` and `json_get_num`, like every other value. ClickHouse takes it as a query parameter in `ResourceAttributes[{revision_attribute:String}]` and the other map reads, so its SQL stays one constant text. Each statement sends only the parameters that its SQL names.
+- The flags belong to the store arguments, so every command that reads spans takes them. `trace` reads no run ID and still accepts `--run-id-attribute`, so one set of `REVGATE_*` variables serves a whole job, and a next command can repeat the flags.
+- `--run-id-attribute` rejects a name that starts with `http.request.header.`. The instrumentation records a captured header as a list of strings, which never equals `--run-id`. `imbhd` returns null for it, and ClickHouse returns the text `["smoke-42"]`, which matches no run ID and so counts no span without an error.
+- `doctor` names the attribute of each check in its output, so the fix it prints is about the name that the command read.
+- revgate does not guess another name when the default is missing. A guess would count spans under an attribute that the caller did not choose, and two names that both hold values would need a rule for which one wins.
 
 ### How a row is read
 
@@ -551,6 +564,7 @@ The script starts `ghcr.io/moriyoshi/imbh:0.9.0`, sends spans over OTLP/HTTP, an
 - `arrow_cast(start_time, 'Int64')` gives the start in nanoseconds since the Unix epoch, and a row holds it as a JSON integer, such as `1795920847224467001`.
 - `GROUP BY`, `min`, and `max` work on the `Int64` cast, and `count(DISTINCT concat(hex(trace_id), hex(span_id)))` counts a resent span once. `count(DISTINCT CASE WHEN ... THEN ... END)` skips the rows where the `CASE` is null.
 - `revisions` lists two revisions in the order they were sent, counts a resent span once, and reports the counts and the start times that `imbhd` computes with `GROUP BY`, `count(DISTINCT ...)`, `min`, and `max`.
+- Spans that record the revision as the resource attribute `app.revision`, the run ID as `test.run`, and the status as the string attribute `status` count with `--revision-attribute app.revision --run-id-attribute test.run --status-attribute status`, or with the three `REVGATE_*` variables, in `compare`, `revisions`, `doctor`, and `trace`. Without the flags `compare` finds none of them, `doctor` fails `revision_hash`, `run_id`, and `status_code` for each of them, and `trace` shows them with no `http_status`.
 
 Queries sent by hand with `curl` to the same image on 2026-11-29 showed more about `json_get_num`. The spans came from an OTLP request that recorded the status as each kind of value:
 
@@ -649,11 +663,13 @@ The SQL for each store selects the same columns. For every command, a row is the
 | `--route`, `name` | `name` | `SpanName` |
 | `--namespace` | `json_get_str(resource, 'k8s.namespace.name')` | `ResourceAttributes['k8s.namespace.name']` |
 | `--deployment` | `json_get_str(resource, 'k8s.deployment.name')` | `ResourceAttributes['k8s.deployment.name']` |
-| `revision`, `--baseline`, `--candidate` | `json_get_str(resource, 'k8s.pod.label.pod-template-hash')` | `ResourceAttributes['k8s.pod.label.pod-template-hash']` |
-| A span with a revision, in `revisions` | `... IS NOT NULL` | `mapContains(ResourceAttributes, 'k8s.pod.label.pod-template-hash')` |
-| `--run-id` | `json_get_str(attributes, 'revgate.run_id')` | `SpanAttributes['revgate.run_id']` |
-| `has_run_id`, in `doctor` | `CASE WHEN ... IS NULL THEN 0 ELSE 1 END` | `mapContains(SpanAttributes, 'revgate.run_id')` |
-| `http_status` | `json_get_num(attributes, 'http.response.status_code')`, a number or null | `SpanAttributes['http.response.status_code']`, the text of the attribute, empty when it is missing |
+| `revision`, `--baseline`, `--candidate` | `json_get_str(resource, 'k8s.pod.label.pod-template-hash')` | `ResourceAttributes[{revision_attribute:String}]` |
+| A span with a revision, in `revisions` | `... IS NOT NULL` | `mapContains(ResourceAttributes, {revision_attribute:String})` |
+| `--run-id` | `json_get_str(attributes, 'revgate.run_id')` | `SpanAttributes[{run_id_attribute:String}]` |
+| `has_run_id`, in `doctor` | `CASE WHEN ... IS NULL THEN 0 ELSE 1 END` | `mapContains(SpanAttributes, {run_id_attribute:String})` |
+| `http_status` | `json_get_num(attributes, 'http.response.status_code')`, a number or null | `SpanAttributes[{status_attribute:String}]`, the text of the attribute, empty when it is missing |
+
+The `imbhd` column shows the default names. The three attribute flags replace them, and in ClickHouse the three parameters hold them.
 | `start_ns` | `arrow_cast(start_time, 'Int64')` | `toUnixTimestamp64Nano(Timestamp)` |
 | `name` and `revision`, in `doctor` | `left(..., 513)`, `left(..., 64)` | `leftUTF8(..., 513)`, `leftUTF8(..., 64)` |
 | The latest spans, in `doctor` | `ORDER BY start_time DESC LIMIT 10001` | `ORDER BY Timestamp DESC LIMIT 10001` |
@@ -682,6 +698,7 @@ The script starts `clickhouse/clickhouse-server:26.10.12.13-alpine` and `otel/op
 - `SpanKind` holds `Server`, `Client`, `Internal`, or `Unspecified`, and `StatusCode` holds `Unset`, `Ok`, or `Error`. `upper` gives the words that `imbhd` stores.
 - `TraceId` and `SpanId` are lowercase hexadecimal digits. `ParentSpanId` of a root span and `StatusMessage` of a span without a message are the empty string.
 - An integer attribute 200 is `"200"`, a double 500.0 is `"500"`, a double 42.5 is `"42.5"`, and the string `"500.0"` stays `"500.0"`. A missing key reads as the empty string from `Map[...]`, and `mapContains` tells it apart. Without `service.name`, `ServiceName` is the empty string and the key is missing.
+- A map read whose key is a query parameter, such as `SpanAttributes[{status_attribute:String}]` and `mapContains(ResourceAttributes, {revision_attribute:String})`, reads the key that the parameter holds. The journeys with the attribute flags give the stdout of `imbhd`.
 - The exporter stores a resent span as a second row, and a span sent again with another status as a second row that differs. `compare` counts the first once and fails on the second, as for `imbhd`.
 - A span that ends 5 ns before it starts has `Duration` 18446744073709551611. `if(Duration < 9223372036854775808, Duration, 0)` gives 0, as `imbhd` does.
 - `toUnixTimestamp64Nano(Timestamp)` keeps the nanoseconds that the span sent.
