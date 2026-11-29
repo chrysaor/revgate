@@ -8,7 +8,8 @@
 - `reject-injected-run-id` rejects a run ID with a quote or a space.
 - `reject-same-revisions` rejects equal `--baseline` and `--candidate`.
 - `reject-zero-expected` rejects `--expected-per-revision 0`.
-- `reject-https` rejects an `--imbh-url` that does not start with `http://`.
+- `reject-url` rejects an `--imbh-url` that does not start with `http://` or `https://` or names no host.
+- `reject-ca-file` rejects an `--imbh-ca-file` that cannot be read, is larger than 1 MiB, or holds no PEM certificate. See [Connect over TLS](./connect-over-tls.md).
 - `revisions-reject-injected-run-id` rejects the same run ID in `revisions`.
 
 ## How to get to it (user POV)

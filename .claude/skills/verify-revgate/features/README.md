@@ -35,4 +35,5 @@ Each feature file starts with an H1 title and one paragraph that describes the b
 - [List revisions](./list-revisions.md) covers `revisions`, its order, its filters, and `schema revisions`.
 - [Output schema](./output-schema.md) covers `schema compare` and the shape of each status.
 - [Query failures](./query-failures.md) covers exit code 4.
+- [Connect over TLS](./connect-over-tls.md) covers `https://`, `--imbh-ca-file`, and the build without TLS.
 - [Judge a rollout on a real cluster](./judge-a-rollout.md) covers the kind journeys: a real app, the Downward API, rolling updates, and a paused rollout.
