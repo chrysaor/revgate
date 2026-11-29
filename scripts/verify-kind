@@ -34,7 +34,8 @@ usage: scripts/verify-kind <command>
   launch     build revgate and the checkout image, create kind cluster $name (Kubernetes $k8s),
              deploy imbhd at $imbh_url and checkout at $app_url
   doctor     check that the cluster is ours and that both services answer
-  journeys   roll out revisions of checkout, send requests, and judge them with revgate
+  journeys   roll out revisions of checkout, send requests, judge them with revgate, and read
+             the exception of a failed request with revgate trace
   all        launch, journeys, cleanup
   cleanup    delete the kind cluster that launch created
 
@@ -322,6 +323,18 @@ journeys() {
 	verdict "$id" --baseline "$baseline" --candidate "$candidate" --status regression --expected-per-revision 100 \
 		--expect baseline=100:0 --expect candidate=100:10 --delta-pp 10 \
 		"$root/$id/baseline.jsonl" "$root/$id/candidate.jsonl"
+
+	dir="$root/kind-trace"
+	mkdir -p "$dir"
+	trace_id="$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["evidence"][0]["trace_id"])' \
+		"$root/$id/stdout.json" 2>/dev/null || true)"
+	printf "revgate trace '%s' --imbh-url %s --timeout 30s\n" "$trace_id" "$imbh_url" >"$dir/command.txt"
+	"$bin" trace "$trace_id" --imbh-url "$imbh_url" --timeout 30s >"$dir/stdout.json" 2>"$dir/stderr.txt" &&
+		trace_status=0 || trace_status=$?
+	echo "$trace_status" >"$dir/exit-code.txt"
+	$traffic trace "$imbh_url" "$trace_id" --report "$dir/stdout.json" --exit-code "$dir/exit-code.txt" --status ok \
+		--log "$root/$id/candidate.jsonl" --fail-percent 10 >"$dir/check.txt" && verdict_status=0 || verdict_status=$?
+	record kind-trace "$verdict_status" "$dir"
 
 	id=kind-inconclusive
 	run="$id-$suffix"
