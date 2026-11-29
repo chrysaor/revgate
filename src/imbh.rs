@@ -482,6 +482,49 @@ mod tests {
     }
 
     #[test]
+    fn a_conflict_names_both_rows_by_revision_and_status() {
+        let body = Value::Array(vec![
+            row(&"a".repeat(32), &"1".repeat(16), "rev", Value::from(200.0)),
+            row(
+                &"A".repeat(32),
+                &"1".repeat(16),
+                "other",
+                Value::from(503.0),
+            ),
+        ])
+        .to_string();
+        assert_eq!(
+            parse_spans(&body).unwrap_err().to_string(),
+            format!(
+                "IMBH row 1: trace_id {} span_id {} has revision other and status 503, \
+                 and an earlier row of the same span has revision rev and status 200",
+                "a".repeat(32),
+                "1".repeat(16)
+            )
+        );
+    }
+
+    #[test]
+    fn a_timed_conflict_names_both_rows_by_revision_status_and_start_time() {
+        let mut later = row(&"a".repeat(32), &"1".repeat(16), "rev", Value::from(503.0));
+        later["start_ns"] = Value::from(1_795_920_847_224_467_001i64);
+        let mut earlier = row(&"a".repeat(32), &"1".repeat(16), "rev", Value::from(503.0));
+        earlier["start_ns"] = Value::from(1_795_920_847_224_467_000i64);
+        let body = Value::Array(vec![earlier, later]).to_string();
+        assert_eq!(
+            parse_timed_spans(&body).unwrap_err().to_string(),
+            format!(
+                "IMBH row 1: trace_id {} span_id {} has revision rev, status 503, \
+                 and start time 2026-11-29T02:54:07.224467001Z, \
+                 and an earlier row of the same span has revision rev, status 503, \
+                 and start time 2026-11-29T02:54:07.224467000Z",
+                "a".repeat(32),
+                "1".repeat(16)
+            )
+        );
+    }
+
+    #[test]
     fn a_timed_row_keeps_its_span_and_its_start_time() {
         let spans =
             parse_timed_spans(&timed_body(Value::from(1_795_920_847_224_467_001i64))).unwrap();
@@ -547,6 +590,7 @@ mod properties {
     fn config() -> Config {
         Config {
             failure_persistence: None,
+            max_shrink_iters: 128,
             ..Config::default()
         }
     }
