@@ -214,7 +214,9 @@ impl FakeImbh {
 fn read_request(stream: &mut impl Read) -> io::Result<Recorded> {
     let mut reader = BufReader::new(stream);
     let mut request_line = String::new();
-    reader.read_line(&mut request_line)?;
+    if reader.read_line(&mut request_line)? == 0 {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
     let arrived = Instant::now();
     let mut content_length = 0;
     let mut headers = Vec::new();
