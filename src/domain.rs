@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fmt;
 use std::num::NonZeroU64;
 use std::str::FromStr;
@@ -269,6 +270,103 @@ impl Observation {
     }
 }
 
+/// When a span started, in nanoseconds since the Unix epoch in UTC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct StartTime(i64);
+
+impl StartTime {
+    pub fn from_unix_nanos(nanos: i64) -> Self {
+        Self(nanos)
+    }
+
+    pub fn unix_nanos(self) -> i64 {
+        self.0
+    }
+}
+
+/// RFC 3339 in UTC with nine fraction digits, such as `2026-11-29T02:54:07.224467000Z`.
+/// Every value has the same length, so the text sorts in the order of the times.
+impl fmt::Display for StartTime {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        const NANOS_PER_SECOND: i64 = 1_000_000_000;
+        const SECONDS_PER_DAY: i64 = 86_400;
+        let seconds = self.0.div_euclid(NANOS_PER_SECOND);
+        let nanos = self.0.rem_euclid(NANOS_PER_SECOND);
+        let (year, month, day) = civil_from_days(seconds.div_euclid(SECONDS_PER_DAY));
+        let second_of_day = seconds.rem_euclid(SECONDS_PER_DAY);
+        write!(
+            f,
+            "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{nanos:09}Z",
+            second_of_day / 3600,
+            second_of_day / 60 % 60,
+            second_of_day % 60,
+        )
+    }
+}
+
+/// The proleptic Gregorian year, month, and day of a count of days since 1970-01-01, by the
+/// `civil_from_days` algorithm of Howard Hinnant.
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let shifted = days + 719_468;
+    let era = shifted.div_euclid(146_097);
+    let day_of_era = shifted.rem_euclid(146_097);
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_from_march = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_from_march + 2) / 5 + 1;
+    let month = if month_from_march < 10 {
+        month_from_march + 3
+    } else {
+        month_from_march - 9
+    };
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    (year, month, day)
+}
+
+/// A SERVER span and when it started.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TimedSpan {
+    pub span: ServerSpan,
+    pub start_time: StartTime,
+}
+
+/// The tally of one revision and the start times of its first and last span.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RevisionSummary {
+    pub tally: RevisionTally,
+    pub first_seen: StartTime,
+    pub last_seen: StartTime,
+}
+
+impl RevisionSummary {
+    /// One summary per revision of `spans`, ordered by `first_seen` and then by revision, so
+    /// the oldest revision comes first. Each span counts once, so the spans must be distinct.
+    pub fn from_spans(spans: &[TimedSpan]) -> Vec<Self> {
+        let mut by_revision: BTreeMap<&Revision, Self> = BTreeMap::new();
+        for TimedSpan { span, start_time } in spans {
+            let summary = by_revision.entry(&span.revision).or_insert_with(|| Self {
+                tally: RevisionTally {
+                    revision: span.revision.clone(),
+                    observed: 0,
+                    http_5xx: 0,
+                },
+                first_seen: *start_time,
+                last_seen: *start_time,
+            });
+            summary.tally.observed += 1;
+            summary.tally.http_5xx += u64::from(span.is_5xx());
+            summary.first_seen = summary.first_seen.min(*start_time);
+            summary.last_seen = summary.last_seen.max(*start_time);
+        }
+        let mut summaries: Vec<Self> = by_revision.into_values().collect();
+        summaries.sort_by(|a, b| {
+            (a.first_seen, &a.tally.revision).cmp(&(b.first_seen, &b.tally.revision))
+        });
+        summaries
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod allowances {
     use proptest::prelude::*;
@@ -344,6 +442,104 @@ mod tests {
             assert!(value.parse::<MaxDeltaPp>().is_err(), "{value:?}");
         }
     }
+
+    #[test]
+    fn a_start_time_is_rfc_3339_in_utc_with_nine_fraction_digits() {
+        for (nanos, text) in [
+            (0, "1970-01-01T00:00:00.000000000Z"),
+            (-1, "1969-12-31T23:59:59.999999999Z"),
+            (1_795_920_847_224_467_000, "2026-11-29T02:54:07.224467000Z"),
+            (1_795_920_847_224_467_001, "2026-11-29T02:54:07.224467001Z"),
+            (1_700_000_000_000_000_000, "2023-11-14T22:13:20.000000000Z"),
+            (951_782_400_000_000_000, "2000-02-29T00:00:00.000000000Z"),
+            (951_868_799_999_999_999, "2000-02-29T23:59:59.999999999Z"),
+            (951_868_800_000_000_000, "2000-03-01T00:00:00.000000000Z"),
+            (1_709_164_800_000_000_000, "2024-02-29T00:00:00.000000000Z"),
+            (4_107_542_399_000_000_000, "2100-02-28T23:59:59.000000000Z"),
+            (4_107_542_400_000_000_000, "2100-03-01T00:00:00.000000000Z"),
+            (1_704_067_199_000_000_000, "2023-12-31T23:59:59.000000000Z"),
+            (1_704_067_200_000_000_000, "2024-01-01T00:00:00.000000000Z"),
+            (i64::MAX, "2262-04-11T23:47:16.854775807Z"),
+            (i64::MIN, "1677-09-21T00:12:43.145224192Z"),
+        ] {
+            assert_eq!(
+                StartTime::from_unix_nanos(nanos).to_string(),
+                text,
+                "{nanos}"
+            );
+        }
+    }
+
+    fn timed(trace: u8, revision: &str, http_status: u16, start: i64) -> TimedSpan {
+        TimedSpan {
+            span: ServerSpan {
+                trace_id: format!("{trace:032x}").parse().unwrap(),
+                span_id: format!("{trace:016x}").parse().unwrap(),
+                revision: revision.parse().unwrap(),
+                http_status: HttpStatus::try_from(http_status).unwrap(),
+            },
+            start_time: StartTime::from_unix_nanos(start),
+        }
+    }
+
+    fn summary(
+        revision: &str,
+        observed: u64,
+        http_5xx: u64,
+        first: i64,
+        last: i64,
+    ) -> RevisionSummary {
+        RevisionSummary {
+            tally: RevisionTally {
+                revision: revision.parse().unwrap(),
+                observed,
+                http_5xx,
+            },
+            first_seen: StartTime::from_unix_nanos(first),
+            last_seen: StartTime::from_unix_nanos(last),
+        }
+    }
+
+    #[test]
+    fn the_older_revision_comes_first_whatever_its_name() {
+        let spans = [
+            timed(1, "75bc9649b6", 200, 50),
+            timed(2, "64b8d95f77", 503, 70),
+            timed(3, "75bc9649b6", 500, 10),
+            timed(4, "64b8d95f77", 200, 60),
+            timed(5, "75bc9649b6", 200, 30),
+        ];
+        assert_eq!(
+            RevisionSummary::from_spans(&spans),
+            vec![
+                summary("75bc9649b6", 3, 1, 10, 50),
+                summary("64b8d95f77", 2, 1, 60, 70),
+            ]
+        );
+    }
+
+    #[test]
+    fn revisions_that_start_together_are_ordered_by_name() {
+        let spans = [
+            timed(1, "b", 200, 5),
+            timed(2, "a", 200, 9),
+            timed(3, "a", 200, 5),
+            timed(4, "c", 200, 4),
+        ];
+        assert_eq!(
+            RevisionSummary::from_spans(&spans),
+            vec![
+                summary("c", 1, 0, 4, 4),
+                summary("a", 2, 0, 5, 9),
+                summary("b", 1, 0, 5, 5),
+            ]
+        );
+    }
+
+    #[test]
+    fn no_spans_give_no_revisions() {
+        assert_eq!(RevisionSummary::from_spans(&[]), Vec::new());
+    }
 }
 
 #[cfg(test)]
@@ -354,6 +550,8 @@ mod tests {
     clippy::indexing_slicing
 )]
 mod properties {
+    use std::collections::BTreeSet;
+
     use proptest::prelude::*;
     use proptest::test_runner::Config;
 
@@ -596,5 +794,135 @@ mod properties {
                     && observation.candidate.observed >= expected.get()
             );
         }
+
+        #[test]
+        fn a_start_time_reads_back_as_the_same_instant(nanos in start_nanos()) {
+            let text = StartTime::from_unix_nanos(nanos).to_string();
+            prop_assert_eq!(read_rfc_3339(&text), Some(i128::from(nanos)), "{}", text);
+        }
+
+        #[test]
+        fn start_times_sort_as_their_text_sorts(a in start_nanos(), b in start_nanos()) {
+            let a_text = StartTime::from_unix_nanos(a).to_string();
+            let b_text = StartTime::from_unix_nanos(b).to_string();
+            prop_assert_eq!(a_text.cmp(&b_text), a.cmp(&b), "{} {}", a_text, b_text);
+        }
+
+        #[test]
+        fn summaries_count_every_span_once_whatever_the_order(
+            (spans, shuffled) in timed_spans().prop_flat_map(|spans| (Just(spans.clone()), Just(spans).prop_shuffle())),
+        ) {
+            let summaries = RevisionSummary::from_spans(&spans);
+            prop_assert_eq!(&RevisionSummary::from_spans(&shuffled), &summaries);
+            let plain: Vec<ServerSpan> = spans.iter().map(|s| s.span.clone()).collect();
+            let revisions: BTreeSet<&Revision> = plain.iter().map(|s| &s.revision).collect();
+            prop_assert_eq!(summaries.len(), revisions.len());
+            for summary in &summaries {
+                let revision = &summary.tally.revision;
+                prop_assert_eq!(&summary.tally, &RevisionTally::count(revision, &plain));
+                prop_assert!(summary.tally.http_5xx <= summary.tally.observed);
+                let starts: Vec<StartTime> = spans
+                    .iter()
+                    .filter(|s| &s.span.revision == revision)
+                    .map(|s| s.start_time)
+                    .collect();
+                prop_assert_eq!(Some(summary.first_seen), starts.iter().min().copied());
+                prop_assert_eq!(Some(summary.last_seen), starts.iter().max().copied());
+            }
+            let order: Vec<(StartTime, &Revision)> =
+                summaries.iter().map(|s| (s.first_seen, &s.tally.revision)).collect();
+            prop_assert!(order.windows(2).all(|pair| pair[0] < pair[1]), "{:?}", order);
+            let total: u64 = summaries.iter().map(|s| s.tally.observed).sum();
+            prop_assert_eq!(total, spans.len() as u64);
+        }
+    }
+
+    fn start_nanos() -> impl Strategy<Value = i64> {
+        const DAY: i64 = 86_400_000_000_000;
+        prop_oneof![
+            any::<i64>(),
+            -100_000_000_000_000_000i64..100_000_000_000_000_000,
+            (-106_751i64..=106_751, -1i64..=1)
+                .prop_map(|(day, offset)| (day * DAY).saturating_add(offset)),
+        ]
+    }
+
+    fn is_leap(year: i64) -> bool {
+        year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+    }
+
+    fn days_in_month(year: i64, month: i64) -> i64 {
+        match month {
+            2 if is_leap(year) => 29,
+            2 => 28,
+            4 | 6 | 9 | 11 => 30,
+            _ => 31,
+        }
+    }
+
+    fn read_rfc_3339(text: &str) -> Option<i128> {
+        let bytes = text.as_bytes();
+        if bytes.len() != 30 {
+            return None;
+        }
+        let separators = [
+            (4, b'-'),
+            (7, b'-'),
+            (10, b'T'),
+            (13, b':'),
+            (16, b':'),
+            (19, b'.'),
+            (29, b'Z'),
+        ];
+        if separators.iter().any(|&(at, want)| bytes[at] != want) {
+            return None;
+        }
+        let number = |from: usize, to: usize| -> Option<i64> {
+            let part = &text[from..to];
+            if part.bytes().all(|b| b.is_ascii_digit()) {
+                part.parse().ok()
+            } else {
+                None
+            }
+        };
+        let (year, month, day) = (number(0, 4)?, number(5, 7)?, number(8, 10)?);
+        let (hour, minute, second) = (number(11, 13)?, number(14, 16)?, number(17, 19)?);
+        let nanos = number(20, 29)?;
+        let valid = (1..=12).contains(&month)
+            && (1..=days_in_month(year, month)).contains(&day)
+            && hour < 24
+            && minute < 60
+            && second < 60;
+        if !valid {
+            return None;
+        }
+        let mut days = 0i64;
+        for y in year.min(1970)..year.max(1970) {
+            let length = if is_leap(y) { 366 } else { 365 };
+            days += if year >= 1970 { length } else { -length };
+        }
+        days += (1..month).map(|m| days_in_month(year, m)).sum::<i64>() + day - 1;
+        let seconds = i128::from(days) * 86_400 + i128::from(hour * 3600 + minute * 60 + second);
+        Some(seconds * 1_000_000_000 + i128::from(nanos))
+    }
+
+    fn timed_spans() -> impl Strategy<Value = Vec<TimedSpan>> {
+        let start = prop_oneof![-4i64..4, any::<i64>()];
+        proptest::collection::vec((0u8..4, 100u16..600, start), 0..40).prop_map(|spans| {
+            let revisions = ["d", "c", "b", "a"].map(|r| r.parse::<Revision>().unwrap());
+            spans
+                .into_iter()
+                .enumerate()
+                .map(|(i, (revision, http_status, start))| TimedSpan {
+                    span: ServerSpan {
+                        trace_id: format!("{i:032x}").parse().unwrap(),
+                        span_id: format!("{i:016x}").parse().unwrap(),
+                        revision: revisions[usize::from(revision)].clone(),
+                        http_status: HttpStatus::try_from(http_status).unwrap(),
+                    },
+                    start_time: StartTime::from_unix_nanos(start),
+                })
+                .collect()
+        })
     }
 }
