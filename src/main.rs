@@ -1,8 +1,14 @@
 use std::io::{self, Write};
 use std::process::ExitCode;
+#[cfg(feature = "kubernetes")]
+use std::time::Instant;
 
 use revgate::cli::{Cli, Command, CompareArgs, DoctorArgs, RevisionsArgs, SchemaName, TraceArgs};
+#[cfg(feature = "kubernetes")]
+use revgate::cluster;
 use revgate::diagnosis::{Check, Diagnosis};
+#[cfg(feature = "kubernetes")]
+use revgate::domain::ClusterView;
 use revgate::domain::RevisionSummary;
 use revgate::imbh::{self, Client};
 use revgate::report::{
@@ -45,6 +51,8 @@ fn compare(args: &CompareArgs) -> Report {
 }
 
 fn revisions(args: &RevisionsArgs) -> Report {
+    #[cfg(feature = "kubernetes")]
+    let deadline = Instant::now() + args.timeout - imbh::closing_reserve(args.timeout);
     let client = Client::new(&args.imbh_url, args.imbh_ca_file.as_ref());
     match imbh::query_once(&client, &args.revision_query(), args.timeout) {
         Ok(spans) => {
@@ -54,11 +62,42 @@ fn revisions(args: &RevisionsArgs) -> Report {
                 spans.len(),
                 summaries.len()
             );
+            #[cfg(feature = "kubernetes")]
+            if args.cluster {
+                return cluster_revisions(args, summaries, deadline);
+            }
             report::revisions(&summaries)
         }
         Err(error) => {
             eprintln!("revgate: {error}");
             report::query_failed(&error.to_string())
+        }
+    }
+}
+
+#[cfg(feature = "kubernetes")]
+fn cluster_revisions(
+    args: &RevisionsArgs,
+    summaries: Vec<RevisionSummary>,
+    deadline: Instant,
+) -> Report {
+    match cluster::read_revisions(
+        args.kube_context.as_deref(),
+        &args.namespace,
+        &args.deployment,
+        deadline.saturating_duration_since(Instant::now()),
+    ) {
+        Ok(replica_sets) => {
+            eprintln!(
+                "revgate: {} ReplicaSets of Deployment {} in the cluster",
+                replica_sets.len(),
+                args.deployment
+            );
+            report::cluster_revisions(&ClusterView::join(summaries, &replica_sets))
+        }
+        Err(error) => {
+            eprintln!("revgate: {error}");
+            report::cluster_failed(&error)
         }
     }
 }

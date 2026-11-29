@@ -172,6 +172,7 @@ fn a_short_candidate_is_inconclusive_with_exit_3_within_the_timeout() {
     let imbh = FakeImbh::serving(spans);
     let args = with(base_args(Some(&imbh.url)), "--timeout", "1s");
 
+    common::warm_up();
     let started = Instant::now();
     let output = run(&args);
     let elapsed = started.elapsed();
@@ -209,6 +210,7 @@ fn a_query_cut_off_by_the_timeout_judges_the_last_result() {
         "200ms",
     );
 
+    common::warm_up();
     let started = Instant::now();
     let output = run(&args);
     let elapsed = started.elapsed();
@@ -269,6 +271,7 @@ fn spans_arriving_late_are_picked_up_by_polling() {
         )
     });
 
+    common::warm_up();
     let started = Instant::now();
     let output = run(&base_args(Some(&imbh.url)));
 
@@ -664,6 +667,7 @@ fn polling_does_not_sleep_past_the_timeout() {
         "3s",
     );
 
+    common::warm_up();
     let started = Instant::now();
     let output = run(&args);
     let elapsed = started.elapsed();
@@ -975,6 +979,7 @@ mod over_tls {
         });
         let args = with(base_args(Some(&url)), "--timeout", "1s");
 
+        common::warm_up();
         let started = Instant::now();
         let output = run(&args);
         let elapsed = started.elapsed();

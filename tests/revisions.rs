@@ -13,7 +13,7 @@ use std::process::Output;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use common::{FakeImbh, run_with_env};
+use common::{FakeImbh, Listener, kubeconfig, run_with_env};
 use revgate::report::{REVISIONS_SCHEMA, Status};
 use serde_json::{Value, json};
 
@@ -299,6 +299,7 @@ fn a_slow_imbh_is_a_query_failure_with_exit_4_within_the_timeout() {
     });
     let args = with(base_args(Some(&imbh.url)), "--timeout", "3s");
 
+    common::warm_up();
     let started = Instant::now();
     let output = run(&args);
     let elapsed = started.elapsed();
@@ -333,6 +334,14 @@ fn argument_errors_exit_2_with_empty_stdout() {
         base_args(Some("http://")),
         base_args(Some("https://")),
         base_args(Some("ftp://127.0.0.1:9")),
+        with(base_args(unreachable), "--kube-context", "kind-demo"),
+        [
+            base_args(unreachable),
+            ["--cluster", "--kube-context", ""]
+                .map(String::from)
+                .to_vec(),
+        ]
+        .concat(),
     ];
     for args in cases {
         let output = run(&args);
@@ -447,4 +456,116 @@ fn the_schema_check_rejects_an_output_that_breaks_the_contract() {
     let mut extra = ok.clone();
     extra["error"] = json!("boom");
     assert!(!validator.is_valid(&extra), "{extra}");
+}
+
+fn other_command_args(imbh_url: &str) -> Vec<Vec<String>> {
+    let common = ["--imbh-url", imbh_url, "--timeout", "1s"];
+    let mut commands: Vec<Vec<&str>> = vec![
+        vec![
+            "revisions",
+            "--namespace",
+            "demo",
+            "--deployment",
+            "checkout",
+        ],
+        vec!["doctor", "--namespace", "demo", "--deployment", "checkout"],
+        vec!["trace", "4bf92f3577b34da6a3ce929d0e0e4736"],
+        vec![
+            "compare",
+            "--namespace",
+            "demo",
+            "--deployment",
+            "checkout",
+            "--run-id",
+            "smoke-42",
+            "--route",
+            "GET /checkout",
+            "--baseline",
+            OLDER,
+            "--candidate",
+            NEWER,
+            "--expected-per-revision",
+            "1",
+        ],
+    ];
+    for command in &mut commands {
+        command.extend(common);
+    }
+    commands
+        .into_iter()
+        .map(|command| command.into_iter().map(String::from).collect())
+        .collect()
+}
+
+#[test]
+fn without_the_cluster_mode_no_command_connects_to_the_kubernetes_api() {
+    let imbh = FakeImbh::serving(Vec::new());
+    let api = Listener::counting();
+    let config = kubeconfig("mode-off", &[("fake", &api.url)], "fake");
+    let config = config.to_str().unwrap();
+    let port = api.port.to_string();
+    let reachable = [
+        ("KUBECONFIG", config),
+        ("KUBERNETES_SERVICE_HOST", "127.0.0.1"),
+        ("KUBERNETES_SERVICE_PORT", port.as_str()),
+    ];
+    for switch in [None, Some("0"), Some("false"), Some("")] {
+        let mut vars = reachable.to_vec();
+        vars.extend(switch.map(|value| ("REVGATE_CLUSTER", value)));
+        for args in other_command_args(&imbh.url) {
+            let output = run_with_env(&args, &vars);
+            assert!(
+                matches!(output.status.code(), Some(0 | 1 | 3 | 6)),
+                "{switch:?} {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+    assert!(imbh.request_count() >= 16, "{}", imbh.request_count());
+    assert_eq!(api.connections(), 0);
+}
+
+#[cfg(not(feature = "kubernetes"))]
+#[test]
+fn without_kubernetes_support_the_cluster_mode_is_an_argument_error_with_exit_2() {
+    let imbh = FakeImbh::serving(Vec::new());
+    let api = Listener::counting();
+    let config = kubeconfig("no-support", &[("fake", &api.url)], "fake");
+    let config = config.to_str().unwrap();
+    let mut cluster = base_args(Some(&imbh.url));
+    cluster.push("--cluster".to_owned());
+    let cases = [
+        (cluster.clone(), None),
+        (with(cluster, "--kube-context", "fake"), None),
+        (base_args(Some(&imbh.url)), Some("1")),
+        (base_args(Some(&imbh.url)), Some("true")),
+    ];
+    for (args, switch) in cases {
+        let mut vars = vec![("KUBECONFIG", config)];
+        vars.extend(switch.map(|value| ("REVGATE_CLUSTER", value)));
+        let output = run_with_env(&args, &vars);
+        assert_eq!(output.status.code(), Some(2), "{args:?} {switch:?}");
+        assert!(output.stdout.is_empty(), "{args:?} {switch:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("no Kubernetes support"), "{stderr}");
+    }
+    assert_eq!(imbh.request_count(), 0);
+    assert_eq!(api.connections(), 0);
+}
+
+#[test]
+fn the_kube_context_needs_the_cluster_mode_even_when_revgate_cluster_is_false() {
+    let imbh = FakeImbh::serving(Vec::new());
+    let args = with(base_args(Some(&imbh.url)), "--kube-context", "kind-demo");
+    for switch in ["0", "false", ""] {
+        let output = run_with_env(&args, &[("REVGATE_CLUSTER", switch)]);
+        assert_eq!(output.status.code(), Some(2), "{switch:?}");
+        assert!(output.stdout.is_empty(), "{switch:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("--kube-context needs --cluster"),
+            "{stderr}"
+        );
+    }
+    assert_eq!(imbh.request_count(), 0);
 }

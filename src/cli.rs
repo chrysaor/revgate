@@ -3,8 +3,9 @@
 use std::num::NonZeroU64;
 use std::time::Duration;
 
+use clap::builder::{FalseyValueParser, NonEmptyStringValueParser};
 use clap::error::ErrorKind;
-use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
+use clap::{ArgAction, Args, CommandFactory, Parser, Subcommand, ValueEnum};
 
 use crate::domain::{DeploymentName, MaxDeltaPp, Namespace, Revision, Route, RunId, TraceId};
 use crate::imbh::{CaCertificates, DoctorQuery, RevisionQuery, SpanQuery, TraceQuery};
@@ -187,6 +188,16 @@ pub struct RevisionsArgs {
     /// Time limit for the whole command, such as `30s` or `2m`, at most `24h`.
     #[arg(long, default_value = "30s", value_parser = parse_timeout)]
     pub timeout: Duration,
+    /// Also read the Deployment and its ReplicaSets from the Kubernetes API, and add the
+    /// ReplicaSet revision, replicas, and ready replicas to each revision. Uses the current
+    /// kubeconfig context, or the service account when revgate runs in a Pod. Needs a build
+    /// with the `kubernetes` feature. `REVGATE_CLUSTER` set to `0`, `false`, `no`, `off`, or
+    /// nothing leaves the mode off.
+    #[arg(long, env = "REVGATE_CLUSTER", action = ArgAction::SetTrue, value_parser = FalseyValueParser::new())]
+    pub cluster: bool,
+    /// The kubeconfig context that `--cluster` uses in place of the current context.
+    #[arg(long, value_name = "NAME", value_parser = NonEmptyStringValueParser::new())]
+    pub kube_context: Option<String>,
 }
 
 impl RevisionsArgs {
@@ -262,10 +273,30 @@ impl TraceArgs {
     }
 }
 
+const KUBERNETES: bool = cfg!(feature = "kubernetes");
+
 impl Cli {
     /// Parses the process arguments, exiting with code 2 on any argument error.
     pub fn parse_args() -> Self {
         let cli = Self::parse();
+        if let Command::Revisions(args) = &cli.command {
+            if args.cluster && !KUBERNETES {
+                Self::command()
+                    .error(
+                        ErrorKind::InvalidValue,
+                        "--cluster and REVGATE_CLUSTER need the Kubernetes mode: this build of revgate has no Kubernetes support",
+                    )
+                    .exit();
+            }
+            if args.kube_context.is_some() && !args.cluster {
+                Self::command()
+                    .error(
+                        ErrorKind::MissingRequiredArgument,
+                        "--kube-context needs --cluster or REVGATE_CLUSTER",
+                    )
+                    .exit();
+            }
+        }
         if let Command::Compare(args) = &cli.command
             && args.baseline == args.candidate
         {

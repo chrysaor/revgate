@@ -430,7 +430,7 @@ fn observe(
 
 /// The part of `--timeout` that polling leaves for the process to start, write
 /// its report, and exit: a tenth of the timeout, at most 250 ms.
-fn closing_reserve(timeout: Duration) -> Duration {
+pub fn closing_reserve(timeout: Duration) -> Duration {
     (timeout / 10).min(MAX_CLOSING_RESERVE)
 }
 
