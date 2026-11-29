@@ -43,7 +43,7 @@ Hexagonal architecture and a functional core share one instinct, which is to kee
 | Module | Side | Owns |
 | --- | --- | --- |
 | `src/domain.rs` | Core | The types: `Revision`, `RunId`, `Route`, `Identifier`, `ServerSpan`, `RevisionTally`, `Observation`, `StartTime`, `TimedSpan`, `RevisionSummary`, `ReplicaSetState`, `ClusterRevision`, `ClusterView`. Their constructors reject bad values. `RevisionSummary::from_spans` tallies spans per revision and orders the revisions. `ClusterView::join` gives each summary its ReplicaSet and lists the ReplicaSets that no span names. |
-| `src/verdict.rs` | Core | `judge`, which turns two tallies into a `Verdict`, and `evidence`. |
+| `src/verdict.rs` | Core | `judge`, which turns two tallies into a `Verdict` with the resolution, the interval, and the warnings of a compared run, and `evidence`. |
 | `src/diagnosis.rs` | Core | `ObservedSpan`, which keeps a missing or malformed value of a span as an observation, the four rules of `Check`, and `Diagnosis::of`, which counts the spans that break each rule and names their first trace IDs. |
 | `src/report.rs` | Core | The JSON object for each status of each command and the one mapping from status to exit code. |
 | `src/report/text.rs` | Core | `render`, which turns a `Report` into the text for a person: tables with a fixed layout, the trace tree, the color codes when asked, the next commands with shell quoting, and the cleaning of every value with the rule of `src/trace.rs`. It reads the same typed outputs that `serde` serializes, and imports only `report`, `domain`, and `trace::clean`. |
