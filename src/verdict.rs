@@ -45,7 +45,7 @@ pub fn judge(
         };
     }
     let delta_pp = delta_pp(baseline, candidate);
-    if delta_pp <= max_delta_pp.get() {
+    if delta_pp <= max_delta_pp.nearest_f64() {
         Verdict::Pass { delta_pp }
     } else {
         Verdict::Regression { delta_pp }

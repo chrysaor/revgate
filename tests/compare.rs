@@ -478,6 +478,21 @@ fn argument_errors_exit_2_with_empty_stdout() {
             "--max-delta-pp",
             "NaN",
         ),
+        with(
+            base_args(Some("http://127.0.0.1:9")),
+            "--max-delta-pp",
+            "1e2",
+        ),
+        with(
+            base_args(Some("http://127.0.0.1:9")),
+            "--max-delta-pp",
+            "-0",
+        ),
+        with(
+            base_args(Some("http://127.0.0.1:9")),
+            "--max-delta-pp",
+            ".5",
+        ),
         base_args(Some("http://")),
         base_args(Some("https://127.0.0.1:9")),
     ];

@@ -22,6 +22,7 @@ This file lists the notable changes in each release. The format follows [Keep a 
 
 ### Changed
 
+- `--max-delta-pp` is a plain decimal: digits, optionally followed by a point and 1 to 9 digits. `1e2`, `+5`, `.5`, `5.`, `-0`, `NaN`, and `inf` are argument errors with exit code 2. `-0` used to be accepted and reported as `-0.0`.
 - A duration such as `--timeout 30s` is a whole number and one unit: `ms`, `s`, `m`, or `h`. The CLI parses it without the `humantime` crate, which has the unmaintained advisory RUSTSEC-2026-0542.
 - `--expected-per-revision` is documented as a minimum. A revision that reports more spans is judged on all of them.
 

@@ -115,13 +115,30 @@ impl FromStr for SpanId {
     }
 }
 
-/// An allowed increase in 5xx rate, in percentage points. Finite and non-negative.
-#[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
-pub struct MaxDeltaPp(f64);
+/// An allowed increase in 5xx rate, in percentage points, held exactly as
+/// `mantissa / 10^fraction_digits`. It is written as digits, optionally followed by a point
+/// and 1 to 9 digits, and the digits without the point must fit in a `u64`.
+#[derive(Debug, Clone, Copy)]
+pub struct MaxDeltaPp {
+    mantissa: u64,
+    fraction_digits: u32,
+    nearest_f64: f64,
+}
 
 impl MaxDeltaPp {
-    pub fn get(self) -> f64 {
-        self.0
+    const MAX_FRACTION_DIGITS: usize = 9;
+
+    pub fn mantissa(self) -> u64 {
+        self.mantissa
+    }
+
+    pub fn fraction_digits(self) -> u32 {
+        self.fraction_digits
+    }
+
+    /// The `f64` nearest to the allowance, for the report. The verdict does not use it.
+    pub fn nearest_f64(self) -> f64 {
+        self.nearest_f64
     }
 }
 
@@ -129,10 +146,34 @@ impl FromStr for MaxDeltaPp {
     type Err = String;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value.parse::<f64>() {
-            Ok(v) if v.is_finite() && v >= 0.0 => Ok(Self(v)),
-            _ => Err("max delta must be a finite, non-negative number".to_owned()),
+        let invalid = || {
+            format!(
+                "max delta must be digits with an optional point and 1 to {} more digits, \
+                 such as 5 or 0.25, at most {} without the point, got {value:?}",
+                Self::MAX_FRACTION_DIGITS,
+                u64::MAX
+            )
+        };
+        let is_digits = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+        let (whole, fraction) = match value.split_once('.') {
+            Some((whole, fraction))
+                if is_digits(fraction) && fraction.len() <= Self::MAX_FRACTION_DIGITS =>
+            {
+                (whole, fraction)
+            }
+            Some(_) => return Err(invalid()),
+            None => (value, ""),
+        };
+        if !is_digits(whole) {
+            return Err(invalid());
         }
+        Ok(Self {
+            mantissa: format!("{whole}{fraction}")
+                .parse()
+                .map_err(|_| invalid())?,
+            fraction_digits: fraction.len() as u32,
+            nearest_f64: value.parse().map_err(|_| invalid())?,
+        })
     }
 }
 
@@ -201,6 +242,83 @@ impl Observation {
 }
 
 #[cfg(test)]
+pub(crate) mod allowances {
+    use proptest::prelude::*;
+
+    pub fn text((mantissa, fraction_digits): (u64, u32)) -> String {
+        let fraction_digits = fraction_digits as usize;
+        let digits = format!("{mantissa:0width$}", width = fraction_digits + 1);
+        let (whole, fraction) = digits.split_at(digits.len() - fraction_digits);
+        if fraction.is_empty() {
+            whole.to_owned()
+        } else {
+            format!("{whole}.{fraction}")
+        }
+    }
+
+    pub fn valid() -> impl Strategy<Value = (u64, u32)> {
+        prop_oneof![
+            (0u64..=10_000, Just(2u32)),
+            (0u64..=100_000_000_000, 0u32..=9),
+            (any::<u64>(), 0u32..=9),
+        ]
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_max_delta_is_digits_with_an_optional_fraction_of_up_to_nine_digits() {
+        for value in [
+            "0",
+            "5",
+            "0.3",
+            "007",
+            "00.50",
+            "0.000000001",
+            "18446744073709551615",
+            "184467440737.09551615",
+        ] {
+            assert!(value.parse::<MaxDeltaPp>().is_ok(), "{value:?}");
+        }
+    }
+
+    #[test]
+    fn a_max_delta_in_any_other_form_is_rejected() {
+        for value in [
+            "",
+            "1e2",
+            "1E2",
+            "+5",
+            ".5",
+            "5.",
+            ".",
+            "-0",
+            "-0.0",
+            "-1",
+            "NaN",
+            "inf",
+            "infinity",
+            "0.1234567891",
+            "18446744073709551616",
+            "1844674407370955161.6",
+            " 5",
+            "5 ",
+            "5..0",
+            "1.2.3",
+            "0x10",
+            "1_000",
+            "\u{0663}",
+        ] {
+            assert!(value.parse::<MaxDeltaPp>().is_err(), "{value:?}");
+        }
+    }
+}
+
+#[cfg(test)]
 #[allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -246,6 +364,39 @@ mod properties {
             Err(message) => prop_assert!(!valid, "rejected {value:?}: {message}"),
         }
         Ok(())
+    }
+
+    fn is_plain_decimal(value: &str) -> bool {
+        let parts: Vec<&str> = value.split('.').collect();
+        let digits_only = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+        let fits = |digits: &str| {
+            let significant = digits.trim_start_matches('0');
+            significant.len() < 20
+                || (significant.len() == 20 && significant <= "18446744073709551615")
+        };
+        match parts.as_slice() {
+            [whole] => digits_only(whole) && fits(whole),
+            [whole, fraction] => {
+                digits_only(whole)
+                    && digits_only(fraction)
+                    && fraction.len() <= 9
+                    && fits(&format!("{whole}{fraction}"))
+            }
+            _ => false,
+        }
+    }
+
+    fn max_delta_candidates() -> impl Strategy<Value = String> {
+        prop_oneof![
+            any::<String>(),
+            any::<f64>().prop_map(|v| v.to_string()),
+            "[-+]?[0-9]{0,4}(\\.[0-9]{0,11})?([eE][-+]?[0-9]{1,3})?",
+            "[0-9.]{0,24}",
+            "0{0,30}1[0-9]{19}",
+            "1[0-9]{9}\\.[0-9]{9,10}",
+            Just("NaN".to_owned()),
+            Just("inf".to_owned()),
+        ]
     }
 
     fn sql_safe(value: &str) -> bool {
@@ -326,27 +477,35 @@ mod properties {
         }
 
         #[test]
-        fn a_max_delta_is_finite_and_not_negative(value in prop_oneof![
-            any::<String>(),
-            any::<f64>().prop_map(|v| v.to_string()),
-            "-?[0-9]{0,3}(\\.[0-9]{0,3})?(e-?[0-9]{1,3})?",
-            Just("NaN".to_owned()),
-            Just("inf".to_owned()),
-        ]) {
-            if let Ok(max) = value.parse::<MaxDeltaPp>() {
-                prop_assert!(max.get().is_finite() && max.get() >= 0.0, "accepted {value:?}");
+        fn a_max_delta_is_accepted_exactly_when_it_is_a_plain_decimal(value in max_delta_candidates()) {
+            match value.parse::<MaxDeltaPp>() {
+                Ok(max) => {
+                    prop_assert!(is_plain_decimal(&value), "accepted {value:?}");
+                    let digits = value.bytes().filter(u8::is_ascii_digit);
+                    let mantissa = digits.fold(0u128, |n, b| n * 10 + u128::from(b - b'0'));
+                    let fraction = value.split_once('.').map_or("", |(_, fraction)| fraction);
+                    prop_assert_eq!(u128::from(max.mantissa()), mantissa);
+                    prop_assert_eq!(max.fraction_digits() as usize, fraction.len());
+                    prop_assert_eq!(max.nearest_f64(), value.parse::<f64>().unwrap());
+                    prop_assert!(max.nearest_f64().is_finite());
+                    prop_assert!(max.nearest_f64().is_sign_positive(), "accepted {value:?}");
+                }
+                Err(_) => prop_assert!(!is_plain_decimal(&value), "rejected {value:?}"),
             }
         }
 
         #[test]
-        fn every_finite_non_negative_max_delta_round_trips(value in 0.0f64..=f64::MAX) {
-            prop_assert_eq!(value.to_string().parse::<MaxDeltaPp>().map(MaxDeltaPp::get), Ok(value));
+        fn every_plain_decimal_max_delta_round_trips(allowance in allowances::valid()) {
+            let text = allowances::text(allowance);
+            let max = text.parse::<MaxDeltaPp>().unwrap();
+            prop_assert_eq!((max.mantissa(), max.fraction_digits()), allowance);
+            prop_assert_eq!(max.nearest_f64(), text.parse::<f64>().unwrap());
         }
 
         #[test]
-        fn a_negative_max_delta_is_rejected(value in f64::MIN..-0.0f64) {
-            prop_assume!(value < 0.0);
-            prop_assert!(value.to_string().parse::<MaxDeltaPp>().is_err());
+        fn a_negative_max_delta_is_rejected(allowance in allowances::valid()) {
+            let text = format!("-{}", allowances::text(allowance));
+            prop_assert!(text.parse::<MaxDeltaPp>().is_err(), "{:?}", text);
         }
 
         #[test]
