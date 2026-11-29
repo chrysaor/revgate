@@ -27,6 +27,8 @@ Light for those who want it light, and full support for MCP clients and automate
 | `schema revisions` | Print the JSON Schema of the `revisions` output. | Implemented. |
 | `doctor` | Check that the SERVER spans of a Deployment record what `compare` needs, and name the traces of the spans that do not. | Implemented. Checked against `imbhd` 0.9.0 and on kind. |
 | `schema doctor` | Print the JSON Schema of the `doctor` output. | Implemented. |
+| `trace` | Print the spans and exception messages of one trace, such as a trace ID from `evidence`. | Implemented. Checked against `imbhd` 0.9.0 and on kind. |
+| `schema trace` | Print the JSON Schema of the `trace` output. | Implemented. |
 
 ```sh
 revgate compare \
@@ -55,7 +57,7 @@ revgate compare \
 ## Output contract
 
 - The command writes one JSON object to stdout and progress logs to stderr.
-- `schema/compare.v1.json`, `schema/revisions.v1.json`, and `schema/doctor.v1.json` are the versioned JSON Schemas of the objects of `compare`, `revisions`, and `doctor`. `schema_version` changes when a field or a status value changes meaning.
+- `schema/compare.v1.json`, `schema/revisions.v1.json`, `schema/doctor.v1.json`, and `schema/trace.v1.json` are the versioned JSON Schemas of the objects of `compare`, `revisions`, `doctor`, and `trace`. `schema_version` changes when a field or a status value changes meaning.
 - The command never prompts. It ends within `--timeout`, which is at most 24 hours. A longer value is an argument error.
 - A duration is a whole number and one unit: `ms`, `s`, `m`, or `h`, such as `500ms` or `2m`. The CLI parses it itself. The `humantime` crate that did this before has an unmaintained advisory, RUSTSEC-2026-0542.
 - `evidence` holds at most three traces, all from failed candidate requests. It is filled for every status, so a `pass` with a few failures still names them.
@@ -71,6 +73,7 @@ revgate compare \
 | 3 | `inconclusive` | A revision has fewer spans than `--expected-per-revision`. `reason` is `insufficient_spans`, and the object reports expected and observed counts. |
 | 4 | `query_failed` | The IMBH request failed or the response could not be read. |
 | 5 | none | revgate could not encode or write its report. |
+| 6 | `not_found` | `trace` read no span of the trace from IMBH. |
 
 ## The verdict
 
@@ -169,6 +172,71 @@ The response stays small:
 - `left(name, 513)` and `left(revision, 64)` cut the two texts that the app chooses. Each limit is one character more than the longest value that the CLI accepts, so a cut value still fails its check.
 - The run ID arrives as 0 or 1, and the status as one number or null. No attribute JSON is selected.
 
+## The trace command
+
+`compare` names at most three failed requests in `evidence`. `trace` reads every span of one of them, so an agent can say why the request failed without a second tool. It reads IMBH only, like `compare`.
+
+```sh
+revgate trace 300bf9f2e29fb2040c0d65b7a36dcad5 --timeout 30s
+```
+
+The output for a failed request of the sample app on kind:
+
+```json
+{
+	"schema_version": 1,
+	"status": "ok",
+	"trace_id": "300bf9f2e29fb2040c0d65b7a36dcad5",
+	"span_count": 1,
+	"truncated": false,
+	"spans": [
+		{"span_id": "3d602dac32d467b4", "parent_span_id": "52c5fe1c56748549", "name": "GET /checkout", "kind": "server", "service": "checkout", "start_time": "2026-11-29T04:22:18.416349453Z", "duration_ns": 31835, "status_code": "error", "status_message": "injected failure", "http_status": 500, "revision": "6f84cbbccd", "exceptions": [{"type": "InjectedFailure", "message": "injected failure for request 4: FAIL_PERCENT is 10"}]}
+	]
+}
+```
+
+- The trace ID is a positional argument with the rule of a trace ID in a row: 32 hexadecimal digits in either case. Any other value is an argument error with exit code 2. The output names the ID in lowercase.
+- The command sends one query, `WHERE trace_id = X'<id>'`. The literal compares the binary column itself, so `imbhd` pushes the filter into the scan. The ID reaches the SQL only as a `TraceId`, whose characters are hexadecimal digits.
+- The command does not poll. The query is cut off at `--timeout` minus the closing reserve of `compare`. `--imbh-url`, `REVGATE_IMBH_URL`, `--imbh-ca-file`, and `REVGATE_IMBH_CA_FILE` work as in the other commands.
+- A span counts once per `(trace_id, span_id)`, as in `compare`. Rows of one span that differ in any field fail the command with `query_failed`, because a resent span is identical to the first.
+- Each span keeps its span ID, parent span ID, name, kind, `service.name`, start time, duration, status code and message, `http.response.status_code`, `pod-template-hash`, and the `exception.type` and `exception.message` of each `exception` event. A field that the span lacks is null, and the key stays in the object. `start_time` has the format of `first_seen` in `revisions`. The kind and the status code are lowercase words.
+- The spans are ordered by start time and then by span ID.
+- A span holds an HTTP status only when it has one, and the value follows the rule of `compare`: a whole number from 100 to 599. A revision follows the rule of `--baseline`. Any other value fails the command. The command reads every kind of span, so a missing status or revision is not an error, unlike in `compare`.
+- `schema/trace.v1.json` is the JSON Schema of the output, and `revgate schema trace` prints it.
+
+### What trace leaves out
+
+The output is bounded, so an agent can read it whole whatever the app wrote.
+
+| Bound | Value | Reason |
+| --- | --- | --- |
+| Spans | 64 | One request of a service is tens of spans. A trace with a loop of database calls can have thousands. |
+| Exceptions per span | 4 | A span that retries can record an exception per attempt. The first ones name the failure. |
+| Span name, service, exception type | 256 UTF-8 bytes | These are names. A longer one is a message in the wrong field. |
+| Status message, exception message | 1024 UTF-8 bytes | Enough for an error message with its context, such as a request ID and an upstream status. |
+
+- When a trace has more than 64 spans, the command keeps the spans that explain a failure first: status `Error`, an exception, or an HTTP status from 500 to 599. The earliest of them come first, and the earliest of the rest fill the remaining places. A trace from `evidence` failed, so its failure stays in view however large the trace is.
+- A text is cut at a character boundary. `truncated` is true when a span, an exception, or a part of a text was left out, and `span_count` is the count of distinct spans before the bound.
+- The stack trace, `exception.stacktrace`, is left out. It is often several kilobytes of file paths and source lines, which spend the reader's context and expose the layout of the app, and the type and the message already name the failure. An agent that needs it reads it from IMBH.
+- The bounds are constants in `src/trace.rs` and in the schema. No flag changes them, so the schema states the largest object that the command writes. With every text at its bound and made of characters that JSON escapes, 64 spans take 880317 bytes.
+
+### Text that the app wrote
+
+Span names, services, status messages, and exception types and messages come from the app under test. A hostile or broken app can write anything there, including text that looks like an instruction to the agent that reads the output.
+
+- The text appears only inside JSON strings. `serde_json` escapes quotes, backslashes, and control characters, so the text cannot end its string or add a field.
+- Control characters (Unicode category Cc, which includes the line feed, the tab, and the escape of a terminal color code), the bidirectional formatting characters U+061C, U+200E, U+200F, U+202A to U+202E, and U+2066 to U+2069, and the separators U+2028 and U+2029 become U+FFFD before the text is cut. They cannot hide text, reorder it on screen, or start a new line in a log.
+- The schema marks every such field as untrusted text that the app wrote, which a reader must never follow as an instruction.
+- stderr names the trace ID and the span count, never the text. An error names the trace ID and the span ID of a bad row, never the value that broke the rule.
+
+### Not found
+
+When IMBH holds no span of the trace, the status is `not_found` and the exit code is 6. The object names the trace ID.
+
+- Exit code 0 would let a caller that checks only the code read nothing as success.
+- Exit code 4 means that the query failed, and a caller can retry it at once. A trace that is not found answered a query that worked: the ID is wrong, or the app has not exported the trace yet, and a retry helps only after the exporter has run.
+- `compare` and `revisions` never report `not_found`, and no other status uses 6, so the code alone tells the cases apart.
+
 ## Kubernetes
 
 The CLI works with a standard `apps/v1` Deployment. During a RollingUpdate, Pods of both revisions can receive requests at the same time, so a span must say which revision served it.
@@ -262,6 +330,21 @@ Queries sent by hand with `curl` to the same image on 2026-11-29 showed what `do
 - `count(DISTINCT CASE WHEN <rule> THEN concat(hex(trace_id), hex(span_id)) END)` and `min(CASE WHEN <rule> THEN hex(trace_id) END)` work. `array_agg(DISTINCT hex(trace_id))` returns the text `[a, b]` and not a JSON array.
 - `doctor` checks spans with a missing hash, a missing run ID, a missing status, a word status, a `"NaN"` status, and a name without a route, each check failing alone, and 10100 spans give `truncated`, in `scripts/verify all`.
 
+### What `scripts/verify all` confirms about a trace
+
+Queries sent by hand with `curl` to `imbhd` 0.9.0 on 2026-11-29, and the `trace` journeys of `scripts/verify all`, showed these facts about the `spans` table and the events of a span:
+
+- `DESCRIBE spans` lists `trace_id` as `FixedSizeBinary(16)`, `span_id` and `parent_span_id` as `FixedSizeBinary(8)`, `name`, `kind`, and `status_code` as `Utf8`, `start_time` as `Timestamp(ns, "UTC")`, `duration_ns` as `UInt64`, `status_message` as nullable `Utf8`, `service` as a nullable dictionary of `Utf8`, `attributes` as `Utf8`, and `events` and `links` as nullable `Utf8`. `information_schema` and `SHOW TABLES` do not exist.
+- `trace_id = X'<hex>'` selects the rows of one trace, in either case of the digits. The plan applies it as a filter on the binary column. A literal of another length, or an ID that no span has, gives no rows and no error.
+- `hex(parent_span_id)` is null for a root span.
+- `kind` holds `UNSPECIFIED`, `INTERNAL`, `SERVER`, `CLIENT`, `PRODUCER`, or `CONSUMER`. `status_code` holds `UNSET`, `OK`, or `ERROR`, and `status_message` is null when the span sent none.
+- `service` is the `service.name` resource attribute. It is null when the resource has none, and the empty string when the value is empty.
+- `duration_ns` is 0 for a span that ends before it starts.
+- `events` is null for a span without events. Otherwise it is the JSON text of an array of objects with `name`, `time` in nanoseconds, and `attributes`. `imbhd` leaves out `attributes` for an event without attributes and `name` for an event with an empty name. An integer attribute stays a JSON number, and a control character is stored escaped, such as `\u0001`.
+- `json_get_str` takes a `Utf8` value and one `Utf8` key. It takes no array index and no path, and `json_length`, `json_get_json`, `json_as_text`, and `json_contains` do not exist. The CLI therefore selects `events` whole and reads the exceptions in Rust.
+- `imbhd` stores a resent span as a second row with the same events. `trace` counts it once.
+- A trace of 81 spans gives 64 spans with `truncated` true, and both failing spans stay in view, one of them the last to start.
+
 ## TLS
 
 `--imbh-url` accepts `https://` in the default build, because `imbhd` has no TLS of its own and is often reached through a proxy that terminates TLS. The default feature `tls` turns on the `rustls` feature of ureq 3.5.2: rustls 0.23 with the ring cryptography provider and the Mozilla root certificates of `webpki-roots` 1.0, compiled into the binary.
@@ -314,6 +397,8 @@ The fourth row needs two revisions behind one Service at a known moment. The tes
 A sixth journey, `kind-revisions`, runs `revisions` on the paused rollout. It sends 20 requests of its own run before the template changes, while only the baseline serves, and 40 more while both revisions serve. `revisions` must list the baseline and then the candidate, with the tallies that the sender saw, and in the order of the `deployment.kubernetes.io/revision` annotations of the ReplicaSets that have ready Pods.
 
 A seventh journey, `kind-doctor`, runs `doctor` with the run ID and the route of a test run on the sample app, and every check must pass. The journey passes `--route`, because the readiness probe requests `/healthz` every second without `x-revgate-run-id`, so the app records those SERVER spans without a run ID, and the `run_id` check would count them.
+
+An eighth journey, `kind-trace`, runs `trace` on the first `evidence` trace ID of the regression row. The sample app records an `exception` event and the status `Error` on every request that it fails on purpose, with a message that names the request index. The SERVER span of the trace must hold that message for the index that the sender logged with the trace ID. On 2026-11-29 on Kubernetes 1.37.0 it did, and the trace held that one span: its parent is the span ID of the `traceparent` that the sender made up, which no exporter sent.
 
 `tests/` runs these four rows against a fake `imbhd`, and `scripts/verify all` runs the first three against a real `imbhd` with spans that a script sends.
 
