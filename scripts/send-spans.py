@@ -75,6 +75,8 @@ def main():
         }
         if mode == "no-hash":
             del resource["k8s.pod.label.pod-template-hash"]
+        if mode == "renamed":
+            resource["app.revision"] = resource.pop("k8s.pod.label.pod-template-hash")
         spans, failed, resent = [], [], []
         for i in range(count):
             status = 500 if i < failures else 200
@@ -85,6 +87,8 @@ def main():
                 del attrs["revgate.run_id"]
             if i == 0 and mode == "no-status":
                 del attrs["http.response.status_code"]
+            if mode == "renamed":
+                attrs = renamed(attrs)
             name = "GET" if i == 0 and mode == "no-route" else QUOTED_ROUTE if mode == "quoted-route" else "GET /checkout"
             body, trace_id = span(f"{run_id}/{revision}/{i}", name, SERVER, attrs, now + i)
             spans.append(body)
@@ -94,12 +98,17 @@ def main():
                 resent.append(span(f"{run_id}/{revision}/{i}", name, SERVER, attrs, now + i)[0])
             if status == 500:
                 failed.append(trace_id)
+        noise_attrs = renamed if mode == "renamed" else dict
         noise = [
-            span(f"{run_id}/{revision}/client", "GET /checkout", CLIENT, {"revgate.run_id": run_id, "http.response.status_code": 500}, now)[0],
-            span(f"{run_id}/{revision}/other-route", "GET /health", SERVER, {"revgate.run_id": run_id, "http.response.status_code": 500}, now)[0],
-            span(f"{run_id}/{revision}/other-run", "GET /checkout", SERVER, {"revgate.run_id": run_id + "-other", "http.response.status_code": 500}, now)[0],
+            span(f"{run_id}/{revision}/client", "GET /checkout", CLIENT, noise_attrs({"revgate.run_id": run_id, "http.response.status_code": 500}), now)[0],
+            span(f"{run_id}/{revision}/other-route", "GET /health", SERVER, noise_attrs({"revgate.run_id": run_id, "http.response.status_code": 500}), now)[0],
+            span(f"{run_id}/{revision}/other-run", "GET /checkout", SERVER, noise_attrs({"revgate.run_id": run_id + "-other", "http.response.status_code": 500}), now)[0],
         ]
         print(revision, "sent", post(url, request(resource, spans + noise)), "resend", post(url, request(resource, resent)), "failed", sorted(failed)[:3])
+
+def renamed(attrs):
+    names = {"revgate.run_id": "test.run", "http.response.status_code": "status"}
+    return {names.get(key, key): str(value) if key == "http.response.status_code" else value for key, value in attrs.items()}
 
 QUOTED_ROUTE = "GET /o'brien\\N\\"
 

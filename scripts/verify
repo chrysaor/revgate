@@ -57,7 +57,9 @@ usage: scripts/verify <command>
                                   mode no-route names the first span GET,
                                   mode no-hash leaves out the pod-template-hash of every span,
                                   mode quoted-route names every span with a quote and backslashes,
-                                  mode conflict resends the first span with another status;
+                                  mode conflict resends the first span with another status,
+                                  mode renamed records the revision as app.revision, the run ID
+                                  as test.run, and the status as the string status;
                                   every span goes to imbhd and to the Collector
   compare -- <compare flags>      run revgate compare against the instance and keep evidence
   revisions -- <revisions flags>  run revgate revisions against the instance and keep evidence
@@ -505,6 +507,7 @@ journeys() {
 		bbbbbbbbbb:50:0:not-a-number cccccccccc:50:0:nan-status >/dev/null
 	send --deployment doctor-no-route journey-doctor aaaaaaaaaa:50:0:no-route >/dev/null
 	send --deployment doctor-many journey-doctor aaaaaaaaaa:10100:0 >/dev/null
+	send --deployment renamed journey-renamed aaaaaaaaaa:100:0:renamed bbbbbbbbbb:100:10:renamed >/dev/null
 	send --deployment quoted journey-quoted aaaaaaaaaa:100:0:quoted-route bbbbbbbbbb:100:0:quoted-route >/dev/null
 	if ! synced >"$root/synced.txt"; then
 		cat "$root/synced.txt"
@@ -575,6 +578,16 @@ journeys() {
 	compare_deployment=quoted
 	journey compare-quoted-route 0 '"baseline":{"revision":"aaaaaaaaaa","observed":100,"http_5xx":0}' \
 		--run-id journey-quoted --route "GET /o'brien\\N\\"
+	compare_deployment=renamed
+	journey compare-renamed-attributes 1 '"candidate":{"revision":"bbbbbbbbbb","observed":100,"http_5xx":10},"delta_pp":10.0' \
+		--run-id journey-renamed --route 'GET /checkout' \
+		--revision-attribute app.revision --run-id-attribute test.run --status-attribute status
+	journey compare-renamed-default-attributes 3 '"baseline":{"revision":"aaaaaaaaaa","observed":0,"http_5xx":0}' \
+		--run-id journey-renamed --route 'GET /checkout'
+	export REVGATE_REVISION_ATTRIBUTE=app.revision REVGATE_RUN_ID_ATTRIBUTE=test.run REVGATE_STATUS_ATTRIBUTE=status
+	journey compare-renamed-attributes-from-environment 1 '"candidate":{"revision":"bbbbbbbbbb","observed":100,"http_5xx":10},"delta_pp":10.0' \
+		--run-id journey-renamed --route 'GET /checkout'
+	unset REVGATE_REVISION_ATTRIBUTE REVGATE_RUN_ID_ATTRIBUTE REVGATE_STATUS_ATTRIBUTE
 	compare_deployment=checkout
 
 	revisions_journey() {
@@ -630,6 +643,9 @@ journeys() {
 	revisions_journey revisions-every-run 0 '"revision":"aaaaaaaaaa","observed":9,"http_5xx":9,' --deployment checkout --route 'GET /health'
 	revisions_journey revisions-none 0 '{"schema_version":1,"status":"ok","revisions":[]}' --deployment checkout --run-id journey-none
 	revisions_journey revisions-failure-any-bad-row 4 '"status":"query_failed","error":"IMBH row ' --deployment checkout
+	revisions_journey revisions-renamed-attributes 0 '"revision":"bbbbbbbbbb","observed":100,"http_5xx":10,' --deployment renamed \
+		--run-id journey-renamed --route 'GET /checkout' \
+		--revision-attribute app.revision --run-id-attribute test.run --status-attribute status
 	revisions_journey revisions-other-deployment 0 '{"schema_version":1,"status":"ok","revisions":[]}' --deployment payments
 
 	target="$tls_url"
@@ -697,6 +713,9 @@ journeys() {
 		if [ "$deployment" = doctor-many ]; then
 			set -- "$@" --truncated
 		fi
+		if [ "$deployment" = renamed ]; then
+			set -- "$@" $renamed_attributes
+		fi
 		python3 -I scripts/kind-traffic.py doctor "$url" --report "$dir/stdout.json" --exit-code "$dir/exit-code.txt" \
 			--deployment "$deployment" --status "$status" "$@" >"$dir/check.txt" && checked=0 || checked=$?
 		if [ "$checked" -eq 0 ]; then
@@ -727,6 +746,15 @@ journeys() {
 	doctor_journey doctor-no-spans doctor-none checks_failed "spans_found=failed:0" --run-id journey-doctor
 	doctor_journey doctor-other-run doctor-full checks_failed "spans_found=failed:0" --run-id journey-none
 	doctor_journey doctor-truncated doctor-many ok "spans_found=ok:10000,$all_ok" --run-id journey-doctor
+	renamed_attributes=
+	doctor_journey doctor-renamed-default-attributes renamed checks_failed \
+		"spans_found=ok:202,revision_hash=failed:202,run_id=failed:202,status_code=failed:202,span_name=ok:0" \
+		--run-id journey-renamed --route 'GET /checkout'
+	renamed_attributes="--attribute revision_hash=app.revision --attribute run_id=test.run --attribute status_code=status"
+	doctor_journey doctor-renamed-attributes renamed ok "spans_found=ok:200,$all_ok" \
+		--run-id journey-renamed --route 'GET /checkout' \
+		--revision-attribute app.revision --run-id-attribute test.run --status-attribute status
+	renamed_attributes=
 	target="$tls_url"
 	twins=0
 	doctor_journey tls-doctor-private-ca doctor-full ok "spans_found=ok:202,$all_ok" --run-id journey-doctor \
@@ -847,6 +875,28 @@ journeys() {
 	target="$url"
 	twins=1
 	checked_trace trace-not-found "$(python3 -I -c 'import os; print(os.urandom(16).hex())')" --status not_found
+
+	renamed_trace="$(python3 -I -c 'import hashlib; print(hashlib.sha256(b"journey-renamed/bbbbbbbbbb/0").digest()[:16].hex())')"
+	for flags in with without; do
+		count=$((count + 1))
+		dir="$root/trace-renamed-status-$flags-flag"
+		mkdir -p "$dir"
+		if [ "$flags" = with ]; then
+			run_trace "$dir" "$renamed_trace" --timeout 3s --status-attribute status --revision-attribute app.revision
+			want=0
+		else
+			run_trace "$dir" "$renamed_trace" --timeout 3s
+			want=1
+		fi
+		grep --quiet --fixed-strings '"http_status":500' "$dir/stdout.json" && found=0 || found=1
+		if [ "$(cat "$dir/exit-code.txt")" -eq 0 ] && [ "$found" -eq "$want" ]; then
+			echo "PASS  trace-renamed-status-$flags-flag" | tee -a "$summary"
+		else
+			echo "FAIL  trace-renamed-status-$flags-flag (want exit 0 and http_status 500 only with --status-attribute)" | tee -a "$summary"
+			failed=$((failed + 1))
+		fi
+		twin "trace-renamed-status-$flags-flag" "$dir" ""
+	done
 
 	count=$((count + 1))
 	dir="$root/trace-reject-bad-id"
