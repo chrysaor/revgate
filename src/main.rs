@@ -1,13 +1,14 @@
 use std::io::{self, Write};
 use std::process::ExitCode;
 
-use revgate::cli::{Cli, Command, CompareArgs, DoctorArgs, RevisionsArgs, SchemaName};
+use revgate::cli::{Cli, Command, CompareArgs, DoctorArgs, RevisionsArgs, SchemaName, TraceArgs};
 use revgate::diagnosis::{Check, Diagnosis};
 use revgate::domain::RevisionSummary;
 use revgate::imbh::{self, Client};
 use revgate::report::{
-    self, COMPARE_SCHEMA, DOCTOR_SCHEMA, EXIT_INTERNAL, REVISIONS_SCHEMA, Report,
+    self, COMPARE_SCHEMA, DOCTOR_SCHEMA, EXIT_INTERNAL, REVISIONS_SCHEMA, Report, TRACE_SCHEMA,
 };
+use revgate::trace::TraceView;
 use revgate::verdict::{evidence, judge};
 
 fn compare(args: &CompareArgs) -> Report {
@@ -87,6 +88,26 @@ fn doctor(args: &DoctorArgs) -> Report {
     }
 }
 
+fn trace(args: &TraceArgs) -> Report {
+    let client = Client::new(&args.imbh_url, args.imbh_ca_file.as_ref());
+    let trace_id = args.trace_id.as_str();
+    match imbh::query_trace(&client, &args.trace_query(), args.timeout) {
+        Ok(spans) => {
+            let view = TraceView::from_spans(args.trace_id.clone(), spans);
+            if view.span_count == 0 {
+                eprintln!("revgate: trace {trace_id}: no spans in IMBH");
+            } else {
+                eprintln!("revgate: trace {trace_id}: {} spans", view.span_count);
+            }
+            report::trace(&view)
+        }
+        Err(error) => {
+            eprintln!("revgate: {error}");
+            report::query_failed(&error.to_string())
+        }
+    }
+}
+
 fn write_stdout(text: &str) -> io::Result<()> {
     let mut stdout = io::stdout().lock();
     writeln!(stdout, "{text}")?;
@@ -100,12 +121,14 @@ fn main() -> ExitCode {
                 SchemaName::Compare => COMPARE_SCHEMA,
                 SchemaName::Revisions => REVISIONS_SCHEMA,
                 SchemaName::Doctor => DOCTOR_SCHEMA,
+                SchemaName::Trace => TRACE_SCHEMA,
             };
             (Ok(schema.trim_end().to_owned()), 0)
         }
         Command::Compare(args) => encode(compare(&args)),
         Command::Revisions(args) => encode(revisions(&args)),
         Command::Doctor(args) => encode(doctor(&args)),
+        Command::Trace(args) => encode(trace(&args)),
     };
     let (text, code) = match report {
         (Ok(text), code) => (text, code),
