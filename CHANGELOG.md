@@ -4,12 +4,15 @@ This file lists the notable changes in each release. The format follows [Keep a 
 
 ## Unreleased
 
-## 0.3.0 - 2026-11-30
-
 ### Added
 
 - `compare` reports what the counts of a run can tell apart. A `pass` or a `regression` carries `resolution_pp`, the change of `delta_pp` that one failed candidate request makes, `interval_pp`, the 95% Agresti-Caffo confidence interval of the difference of the 5xx rates, and `warnings`. `allowance_below_resolution` means that `--max-delta-pp` is below `resolution_pp`, so one failed request decides the verdict, and `allowance_within_chance` means that the interval holds a difference that passes and one that does not. The warnings are exact integer arithmetic, and they never change the status or the exit code. The text shows the resolution, the interval, and one line per warning that starts with the word `warning`. `schema/compare.v1.json` describes the fields, and `schema_version` stays 1. The README has a table of the requests per revision that resolve each allowance at each baseline rate, which a test computes.
 - `scripts/verify all` proves on `imbhd` and ClickHouse that 100 requests per revision with `--max-delta-pp 0.5` get both warnings and exit 0, and that 10000 requests get none.
+
+## 0.3.0 - 2026-11-30
+
+### Added
+
 - The cargo feature `kubernetes`, off by default, adds a Kubernetes mode to `revisions`. `--cluster` or `REVGATE_CLUSTER` reads the Deployment and its ReplicaSets from the Kubernetes API with the `kube` crate, with the current kubeconfig context, the context of `--kube-context`, or the service account of the Pod. Each revision gets a `replica_set` object with the `deployment.kubernetes.io/revision` number, the replicas, and the ready replicas of its ReplicaSet, or `null` when the ReplicaSet is gone, and `without_spans` lists the ReplicaSets that served no span. The mode sends two GET requests and writes nothing to the cluster. A failure to read the cluster is the new status `cluster_failed` with exit code 7. `schema/revisions.v1.json` describes both outputs.
 - A build without the `kubernetes` feature rejects `--cluster` and `REVGATE_CLUSTER` with exit code 2. Without the mode, no command reads a kubeconfig or connects to an API server, and a contract test proves it in both builds.
 - `scripts/check.sh` lints and tests the build with the `kubernetes` feature, cargo-mutants tests that build, and the journey `kind-revisions-cluster` of `scripts/verify-kind` compares `revisions --cluster` with the ReplicaSets that `kubectl` reads.
