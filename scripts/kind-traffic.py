@@ -274,6 +274,51 @@ def revisions(args):
     return checks.finish()
 
 
+def owned_replica_sets(deployment_path, replica_sets_path):
+    uid = json.load(open(deployment_path))["metadata"]["uid"]
+    owned = {}
+    for item in json.load(open(replica_sets_path))["items"]:
+        metadata = item["metadata"]
+        owners = [ref for ref in metadata.get("ownerReferences", []) if ref.get("controller") and ref.get("uid") == uid]
+        if owners:
+            owned[metadata["labels"]["pod-template-hash"]] = {
+                "revision": int(metadata["annotations"]["deployment.kubernetes.io/revision"]),
+                "replicas": item["spec"]["replicas"],
+                "ready_replicas": item.get("status", {}).get("readyReplicas", 0),
+            }
+    return owned
+
+
+def cluster_revisions(args):
+    checks = Checks()
+    report = json.load(open(args.report))
+    plain = json.load(open(args.plain))
+    exit_code = int(open(args.exit_code).read())
+    checks.expect(report.get("status") == "ok", f"status is {report.get('status')}, want ok")
+    checks.expect(exit_code == 0, f"exit code is {exit_code}, want 0")
+    before = owned_replica_sets(args.deployment, args.before)
+    after = owned_replica_sets(args.deployment, args.after)
+    checks.expect(before == after, f"kubectl read the same ReplicaSets before and after revgate: {before} and {after}")
+    listed = report.get("revisions", [])
+    spans = [{key: value for key, value in entry.items() if key != "replica_set"} for entry in listed]
+    checks.expect(spans == plain.get("revisions"), "the span fields of each revision equal the revisions report without --cluster")
+    for entry in listed:
+        hash_ = entry.get("revision")
+        checks.expect(entry.get("replica_set") == after.get(hash_),
+                      f"{hash_}: revgate reports the ReplicaSet {json.dumps(entry.get('replica_set'))}, "
+                      f"kubectl reads {json.dumps(after.get(hash_))}")
+    for hash_ in args.ready:
+        state = next((e.get("replica_set") for e in listed if e.get("revision") == hash_), None) or {}
+        checks.expect(state.get("ready_replicas", 0) > 0, f"{hash_}: revgate reports {state.get('ready_replicas')} ready replicas, want at least 1")
+    spanned = {entry.get("revision") for entry in listed}
+    want = sorted(({"revision": hash_, "replica_set": state} for hash_, state in after.items() if hash_ not in spanned),
+                  key=lambda e: (e["replica_set"]["revision"], e["revision"]))
+    checks.expect(report.get("without_spans") == want,
+                  f"without_spans is {json.dumps(report.get('without_spans'))}, kubectl reads {json.dumps(want)}")
+    checks.expect(len(want) > 0, f"kubectl reads {len(want)} ReplicaSets of earlier revisions, want at least 1")
+    return checks.finish()
+
+
 BROKEN = {
     "revision_hash": "json_get_str(resource, 'k8s.pod.label.pod-template-hash') IS NULL",
     "run_id": "json_get_str(attributes, 'revgate.run_id') IS NULL",
@@ -491,6 +536,16 @@ def main():
     p.add_argument("--replicasets", help="file of HASH REVISION READY lines from kubectl")
     p.add_argument("logs", nargs="*")
     p.set_defaults(func=revisions)
+
+    p = commands.add_parser("cluster-revisions", help="compare a revgate revisions --cluster report with kubectl and the report without --cluster")
+    p.add_argument("--report", required=True)
+    p.add_argument("--exit-code", required=True)
+    p.add_argument("--plain", required=True, help="the revisions report of the same run without --cluster")
+    p.add_argument("--deployment", required=True, help="kubectl get deployment checkout --output json")
+    p.add_argument("--before", required=True, help="kubectl get replicasets --output json before revgate ran")
+    p.add_argument("--after", required=True, help="kubectl get replicasets --output json after revgate ran")
+    p.add_argument("--ready", required=True, type=lambda value: value.split(","), help="comma-separated hashes that have ready Pods")
+    p.set_defaults(func=cluster_revisions)
 
     p = commands.add_parser("doctor", help="compare a revgate doctor report with the spans that imbhd holds")
     p.add_argument("imbh_url")
