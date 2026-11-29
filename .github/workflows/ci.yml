@@ -87,13 +87,19 @@ jobs:
     needs: changes
     if: ${{ needs.changes.outputs.rust == 'true' }}
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
       - run: rustup toolchain install stable --profile minimal
       - run: scripts/ci-install.sh cargo-mutants
-      - run: scripts/mutants.sh
+      - run: scripts/mutants.sh --shard "$SHARD/8"
+        env:
+          SHARD: ${{ matrix.shard }}
 
   imbh:
     needs: changes
