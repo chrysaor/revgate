@@ -177,17 +177,39 @@ impl FromStr for MaxDeltaPp {
     }
 }
 
+/// An HTTP response status code, from 100 to 599.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HttpStatus(u16);
+
+impl HttpStatus {
+    pub fn code(self) -> u16 {
+        self.0
+    }
+}
+
+impl TryFrom<u16> for HttpStatus {
+    type Error = String;
+
+    fn try_from(code: u16) -> Result<Self, Self::Error> {
+        if (100..=599).contains(&code) {
+            Ok(Self(code))
+        } else {
+            Err(format!("an HTTP status must be 100 to 599, got {code}"))
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerSpan {
     pub trace_id: TraceId,
     pub span_id: SpanId,
     pub revision: Revision,
-    pub http_status: u16,
+    pub http_status: HttpStatus,
 }
 
 impl ServerSpan {
     pub fn is_5xx(&self) -> bool {
-        (500..=599).contains(&self.http_status)
+        (500..=599).contains(&self.http_status.code())
     }
 }
 
@@ -509,19 +531,31 @@ mod properties {
         }
 
         #[test]
-        fn a_span_is_5xx_exactly_for_status_500_to_599(http_status in any::<u16>()) {
+        fn an_http_status_is_accepted_exactly_from_100_to_599(code in prop_oneof![any::<u16>(), 90u16..610]) {
+            let valid = (100..600).contains(&code);
+            match HttpStatus::try_from(code) {
+                Ok(status) => {
+                    prop_assert!(valid, "accepted {code}");
+                    prop_assert_eq!(status.code(), code);
+                }
+                Err(_) => prop_assert!(!valid, "rejected {code}"),
+            }
+        }
+
+        #[test]
+        fn a_span_is_5xx_exactly_for_status_500_to_599(code in 100u16..600) {
             let span = ServerSpan {
                 trace_id: "a".repeat(32).parse().unwrap(),
                 span_id: "b".repeat(16).parse().unwrap(),
                 revision: "rev".parse().unwrap(),
-                http_status,
+                http_status: HttpStatus::try_from(code).unwrap(),
             };
-            prop_assert_eq!(span.is_5xx(), (500..600).contains(&http_status));
+            prop_assert_eq!(span.is_5xx(), (500..600).contains(&code));
         }
 
         #[test]
         fn an_observation_counts_the_spans_of_each_revision(
-            spans in proptest::collection::vec((0u8..3, 0u16..700), 0..60),
+            spans in proptest::collection::vec((0u8..3, 100u16..600), 0..60),
             expected in 1u64..40,
         ) {
             let revisions = ["base", "cand", "other"].map(|r| r.parse::<Revision>().unwrap());
@@ -532,7 +566,7 @@ mod properties {
                     trace_id: format!("{i:032x}").parse().unwrap(),
                     span_id: format!("{i:016x}").parse().unwrap(),
                     revision: revisions[usize::from(revision)].clone(),
-                    http_status,
+                    http_status: HttpStatus::try_from(http_status).unwrap(),
                 })
                 .collect();
             let [baseline, candidate, _] = &revisions;

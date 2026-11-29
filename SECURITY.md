@@ -17,5 +17,5 @@ The command-line arguments are untrusted. An agent can pass text that it read fr
 - Argument values reach an SQL query. The namespace, the Deployment name, the revisions, and the run ID accept only ASCII letters, digits, `.`, `_`, and `-`. The route rejects control characters, and the query doubles every single quote in it.
 - The CLI sends requests only to the address in `--imbh-url`. It reads no file and starts no process.
 - `imbhd` has no authentication. Anyone who can reach its address can read every trace in it. Keep `imbhd` on a private network.
-- The response of `imbhd` is untrusted. The CLI parses each row into a typed value and exits with code 4 when a row does not parse.
+- The response of `imbhd` is untrusted. The CLI parses each row into a typed value and exits with code 4 when a row does not parse, such as a row with an HTTP status outside 100 to 599.
 - The crate has no `unsafe` code. `Cargo.toml` sets `unsafe_code = "forbid"`.

@@ -106,7 +106,7 @@ fn evidence_output(evidence: &[Evidence]) -> Vec<EvidenceOutput> {
         .iter()
         .map(|e| EvidenceOutput {
             trace_id: e.trace_id.as_str().to_owned(),
-            http_status: e.http_status,
+            http_status: e.http_status.code(),
         })
         .collect()
 }
@@ -167,7 +167,7 @@ mod properties {
     use serde_json::Value;
 
     use super::*;
-    use crate::domain::{ServerSpan, allowances};
+    use crate::domain::{HttpStatus, ServerSpan, allowances};
     use crate::verdict::evidence;
 
     const STATUS_TABLE: [(&str, u8); 4] = [
@@ -249,7 +249,7 @@ mod properties {
                         trace_id: trace_id.parse().unwrap(),
                         span_id: span_id.parse().unwrap(),
                         revision: "cand".parse().unwrap(),
-                        http_status,
+                        http_status: HttpStatus::try_from(http_status).unwrap(),
                     })
                     .collect()
             },

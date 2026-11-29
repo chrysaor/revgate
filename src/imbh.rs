@@ -10,7 +10,8 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::domain::{
-    DeploymentName, Namespace, Observation, Revision, Route, RunId, ServerSpan, SpanId, TraceId,
+    DeploymentName, HttpStatus, Namespace, Observation, Revision, Route, RunId, ServerSpan, SpanId,
+    TraceId,
 };
 
 const STATUS_CODE_ATTRIBUTE: &str = "http.response.status_code";
@@ -93,7 +94,7 @@ struct Row {
     attributes: String,
 }
 
-fn http_status(attributes: &str) -> Result<u16, String> {
+fn http_status(attributes: &str) -> Result<HttpStatus, String> {
     let attributes: Value =
         serde_json::from_str(attributes).map_err(|e| format!("attributes are not JSON: {e}"))?;
     let value = attributes
@@ -104,7 +105,9 @@ fn http_status(attributes: &str) -> Result<u16, String> {
         Value::String(s) => s.parse::<u16>().ok(),
         _ => None,
     };
-    status.ok_or_else(|| format!("{STATUS_CODE_ATTRIBUTE} is not an HTTP status: {value}"))
+    let status =
+        status.ok_or_else(|| format!("{STATUS_CODE_ATTRIBUTE} is not an HTTP status: {value}"))?;
+    HttpStatus::try_from(status).map_err(|e| format!("{STATUS_CODE_ATTRIBUTE}: {e}"))
 }
 
 fn parse_row(row: Row) -> Result<ServerSpan, String> {
@@ -278,7 +281,7 @@ mod tests {
         let spans = parse_spans(&body).unwrap();
         let got: Vec<(&str, u16)> = spans
             .iter()
-            .map(|s| (s.trace_id.as_str(), s.http_status))
+            .map(|s| (s.trace_id.as_str(), s.http_status.code()))
             .collect();
         assert_eq!(
             got,
@@ -299,6 +302,21 @@ mod tests {
             closing_reserve(Duration::from_secs(30)),
             Duration::from_millis(250)
         );
+    }
+
+    #[test]
+    fn a_row_with_a_status_outside_100_to_599_is_an_error() {
+        for status in [0, 99, 600, 700, 65535] {
+            let attributes = serde_json::json!({ STATUS_CODE_ATTRIBUTE: status }).to_string();
+            let body = Value::Array(vec![row(
+                &"a".repeat(32),
+                &"1".repeat(16),
+                "rev",
+                &attributes,
+            )])
+            .to_string();
+            assert!(parse_spans(&body).is_err(), "status {status} was accepted");
+        }
     }
 
     #[test]
@@ -451,7 +469,7 @@ mod properties {
         let spans = parse_spans(body).unwrap();
         let mut keys: Vec<(TraceId, SpanId, u16)> = spans
             .iter()
-            .map(|s| (s.trace_id.clone(), s.span_id.clone(), s.http_status))
+            .map(|s| (s.trace_id.clone(), s.span_id.clone(), s.http_status.code()))
             .collect();
         keys.sort();
         let mut observation = Observation::from_spans(
