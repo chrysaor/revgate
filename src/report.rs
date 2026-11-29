@@ -14,6 +14,8 @@ use crate::send::SendTally;
 use crate::trace::{SpanKind, SpanStatus, TraceView};
 use crate::verdict::{Evidence, InconclusiveReason, Verdict};
 
+pub mod text;
+
 pub const SCHEMA_VERSION: u32 = 1;
 /// The exit code when revgate cannot encode or write its report.
 pub const EXIT_INTERNAL: u8 = 5;

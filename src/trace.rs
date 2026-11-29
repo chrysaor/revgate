@@ -159,6 +159,20 @@ pub fn bound_text(text: &str, limit: usize) -> (String, bool) {
     (kept, false)
 }
 
+/// Replaces each control character, bidirectional formatting character, and line or
+/// paragraph separator with U+FFFD, the rule of `bound_text` without a limit.
+pub fn clean(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            if is_hidden(c) {
+                char::REPLACEMENT_CHARACTER
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
 /// A control character, a bidirectional formatting character, or a line or paragraph
 /// separator. Each can make text read as a new line or in another order than it is stored.
 fn is_hidden(c: char) -> bool {

@@ -4,14 +4,18 @@ use std::ffi::OsStr;
 use std::num::NonZeroU64;
 use std::time::Duration;
 
-use clap::builder::{FalseyValueParser, NonEmptyStringValueParser, TypedValueParser};
-use clap::error::ErrorKind;
-use clap::{ArgAction, Args, CommandFactory, Parser, Subcommand, ValueEnum};
+use clap::builder::{FalseyValueParser, NonEmptyStringValueParser, StyledStr, TypedValueParser};
+use clap::error::{ContextKind, ContextValue, ErrorKind};
+use clap::parser::ValueSource;
+use clap::{
+    ArgAction, ArgMatches, Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum,
+};
 
 use crate::clickhouse::{self, Login, Table};
 use crate::domain::{
     DeploymentName, Identifier, MaxDeltaPp, Namespace, Revision, Route, RunId, TraceId,
 };
+use crate::report::text::{Rerun, StoreFlag};
 use crate::store::{CaCertificates, DoctorQuery, RevisionQuery, SpanQuery, TraceQuery};
 use crate::target::{Header, Plan, Url};
 
@@ -20,6 +24,9 @@ use crate::target::{Header, Plan, Url};
 pub struct Cli {
     #[command(subcommand)]
     pub command: Command,
+    /// The arguments of this run that the text output repeats in the commands to run next.
+    #[arg(skip)]
+    pub rerun: Rerun,
 }
 
 #[derive(Debug, Subcommand)]
@@ -52,9 +59,38 @@ pub enum SchemaName {
     Send,
 }
 
-#[derive(Debug, Clone, Copy, ValueEnum)]
+/// How a command writes its report to stdout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum OutputFormat {
+    /// Text when stdout is a terminal, JSON otherwise.
+    Auto,
+    /// One JSON object, the contract of the schema.
     Json,
+    /// Lines for a person to read, with the commands to run next.
+    Text,
+}
+
+impl OutputFormat {
+    /// The rendering of the report: text on a terminal for `auto`, and color only when the
+    /// text goes to a terminal and the environment allows color.
+    pub fn rendering(self, terminal: bool, color_allowed: bool) -> Rendering {
+        let text = Rendering::Text {
+            color: terminal && color_allowed,
+        };
+        match self {
+            OutputFormat::Json => Rendering::Json,
+            OutputFormat::Text => text,
+            OutputFormat::Auto if terminal => text,
+            OutputFormat::Auto => Rendering::Json,
+        }
+    }
+}
+
+/// How the report reaches stdout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rendering {
+    Json,
+    Text { color: bool },
 }
 
 #[cfg(feature = "tls")]
@@ -235,8 +271,9 @@ pub struct CompareArgs {
     pub timeout: Duration,
     #[arg(long, default_value = "500ms", value_parser = parse_timeout, hide = true)]
     pub poll_interval: Duration,
-    /// Output format.
-    #[arg(long, value_enum, default_value = "json")]
+    /// Output format: `text` for a person, `json` for a program, or `auto`, which is `text`
+    /// when stdout is a terminal and `json` otherwise.
+    #[arg(long, env = "REVGATE_OUTPUT", value_enum, default_value_t = OutputFormat::Auto)]
     pub output: OutputFormat,
 }
 
@@ -282,6 +319,10 @@ pub struct RevisionsArgs {
     /// The kubeconfig context that `--cluster` uses in place of the current context.
     #[arg(long, value_name = "NAME", value_parser = NonEmptyStringValueParser::new())]
     pub kube_context: Option<String>,
+    /// Output format: `text` for a person, `json` for a program, or `auto`, which is `text`
+    /// when stdout is a terminal and `json` otherwise.
+    #[arg(long, env = "REVGATE_OUTPUT", value_enum, default_value_t = OutputFormat::Auto)]
+    pub output: OutputFormat,
 }
 
 impl RevisionsArgs {
@@ -315,6 +356,10 @@ pub struct DoctorArgs {
     /// Time limit for the whole command, such as `30s` or `2m`, at most `24h`.
     #[arg(long, default_value = "30s", value_parser = parse_timeout)]
     pub timeout: Duration,
+    /// Output format: `text` for a person, `json` for a program, or `auto`, which is `text`
+    /// when stdout is a terminal and `json` otherwise.
+    #[arg(long, env = "REVGATE_OUTPUT", value_enum, default_value_t = OutputFormat::Auto)]
+    pub output: OutputFormat,
 }
 
 impl DoctorArgs {
@@ -337,6 +382,10 @@ pub struct TraceArgs {
     /// Time limit for the whole command, such as `30s` or `2m`, at most `24h`.
     #[arg(long, default_value = "30s", value_parser = parse_timeout)]
     pub timeout: Duration,
+    /// Output format: `text` for a person, `json` for a program, or `auto`, which is `text`
+    /// when stdout is a terminal and `json` otherwise.
+    #[arg(long, env = "REVGATE_OUTPUT", value_enum, default_value_t = OutputFormat::Auto)]
+    pub output: OutputFormat,
 }
 
 impl TraceArgs {
@@ -402,6 +451,10 @@ pub struct SendArgs {
     /// starts after it runs out.
     #[arg(long, default_value = "30s", value_parser = parse_timeout)]
     pub timeout: Duration,
+    /// Output format: `text` for a person, `json` for a program, or `auto`, which is `text`
+    /// when stdout is a terminal and `json` otherwise.
+    #[arg(long, env = "REVGATE_OUTPUT", value_enum, default_value_t = OutputFormat::Auto)]
+    pub output: OutputFormat,
 }
 
 impl SendArgs {
@@ -429,12 +482,155 @@ impl Command {
             Self::Send(_) | Self::Schema { .. } => None,
         }
     }
+
+    /// The `--output` of the command. `schema` has none: it always prints the JSON Schema.
+    pub fn output(&self) -> Option<OutputFormat> {
+        match self {
+            Self::Compare(args) => Some(args.output),
+            Self::Revisions(args) => Some(args.output),
+            Self::Doctor(args) => Some(args.output),
+            Self::Trace(args) => Some(args.output),
+            Self::Send(args) => Some(args.output),
+            Self::Schema { .. } => None,
+        }
+    }
+
+    fn rerun(&self, matches: &ArgMatches) -> Rerun {
+        let store = || store_flags(matches);
+        match self {
+            Self::Compare(args) => Rerun {
+                store: store(),
+                namespace: Some(args.namespace.clone()),
+                deployment: Some(args.deployment.clone()),
+                run_id: Some(args.run_id.clone()),
+                route: Some(args.route.clone()),
+            },
+            Self::Revisions(args) => Rerun {
+                store: store(),
+                namespace: Some(args.namespace.clone()),
+                deployment: Some(args.deployment.clone()),
+                run_id: args.run_id.clone(),
+                route: args.route.clone(),
+            },
+            Self::Doctor(args) => Rerun {
+                store: store(),
+                namespace: Some(args.namespace.clone()),
+                deployment: Some(args.deployment.clone()),
+                run_id: args.run_id.clone(),
+                route: args.route.clone(),
+            },
+            Self::Trace(_) => Rerun {
+                store: store(),
+                ..Rerun::default()
+            },
+            Self::Send(_) | Self::Schema { .. } => Rerun::default(),
+        }
+    }
+}
+
+/// The flags of the trace store, as the argument ID and the flag.
+const STORE_FLAGS: [(&str, &str); 7] = [
+    ("store", "--store"),
+    ("imbh_url", "--imbh-url"),
+    ("imbh_ca_file", "--imbh-ca-file"),
+    ("clickhouse_url", "--clickhouse-url"),
+    ("clickhouse_ca_file", "--clickhouse-ca-file"),
+    ("clickhouse_database", "--clickhouse-database"),
+    ("clickhouse_table", "--clickhouse-table"),
+];
+
+/// The store flags given on the command line, in the order of `--help`. A value from the
+/// environment or a default is left out. An `--imbh-url` that can carry a user, a password,
+/// or a token, with `@`, `?`, or `#`, is named without its value.
+fn store_flags(matches: &ArgMatches) -> Vec<StoreFlag> {
+    STORE_FLAGS
+        .iter()
+        .filter(|(id, _)| matches.value_source(id) == Some(ValueSource::CommandLine))
+        .map(|&(id, flag)| {
+            let value = matches
+                .get_raw(id)
+                .and_then(|mut values| values.next())
+                .and_then(OsStr::to_str)
+                .filter(|value| id != "imbh_url" || !value.contains(['@', '?', '#']))
+                .map(str::to_owned);
+            StoreFlag { flag, value }
+        })
+        .collect()
+}
+
+/// What finds a required value that is missing, by its flag.
+const TIPS: [(&str, &str); 8] = [
+    (
+        "--namespace",
+        "`kubectl get deployments --all-namespaces` lists each Deployment with its namespace",
+    ),
+    (
+        "--deployment",
+        "`kubectl get deployments --all-namespaces` lists each Deployment with its namespace",
+    ),
+    (
+        "--baseline",
+        "`revgate revisions --namespace <NAMESPACE> --deployment <DEPLOYMENT> --run-id <RUN_ID>` lists the revisions that served the run, oldest first",
+    ),
+    (
+        "--candidate",
+        "`revgate revisions --namespace <NAMESPACE> --deployment <DEPLOYMENT> --run-id <RUN_ID>` lists the revisions that served the run, oldest first",
+    ),
+    (
+        "--expected-per-revision",
+        "`revgate revisions` with the same --run-id and --route counts the spans of each revision, and `revgate send` counts the responses",
+    ),
+    (
+        "--run-id",
+        "a run ID names one test run: give `revgate send --run-id` a new one, then give `revgate compare` the same",
+    ),
+    (
+        "--route",
+        "the route is the SERVER span name `{method} {http.route}`, such as 'GET /checkout', and `revgate doctor --route` checks the spans of one",
+    ),
+    (
+        "<TRACE_ID>",
+        "`revgate compare` names failed traces in its evidence, and `revgate doctor` the traces of each failed check",
+    ),
+];
+
+/// Adds a tip for each missing required value that names the command that finds it.
+fn with_tips(mut error: clap::Error) -> clap::Error {
+    if error.kind() != ErrorKind::MissingRequiredArgument {
+        return error;
+    }
+    let Some(ContextValue::Strings(missing)) = error.get(ContextKind::InvalidArg) else {
+        return error;
+    };
+    let mut tips: Vec<&str> = Vec::new();
+    for arg in missing {
+        let flag = arg.split(' ').next().unwrap_or_default();
+        if let Some((_, tip)) = TIPS.iter().find(|(name, _)| *name == flag)
+            && !tips.contains(tip)
+        {
+            tips.push(tip);
+        }
+    }
+    if !tips.is_empty() {
+        error.insert(
+            ContextKind::Suggested,
+            ContextValue::StyledStrs(tips.into_iter().map(StyledStr::from).collect()),
+        );
+    }
+    error
 }
 
 impl Cli {
     /// Parses the process arguments, exiting with code 2 on any argument error.
     pub fn parse_args() -> Self {
-        let mut cli = Self::parse();
+        let matches = Self::command()
+            .try_get_matches()
+            .unwrap_or_else(|error| with_tips(error).exit());
+        let mut cli = Self::from_arg_matches(&matches)
+            .unwrap_or_else(|error| error.format(&mut Self::command()).exit());
+        if let Some((_, sub)) = matches.subcommand() {
+            cli.rerun = cli.command.rerun(sub);
+        }
         if let Some(store) = cli.command.store_mut()
             && store.store == StoreKind::Clickhouse
         {
@@ -478,6 +674,7 @@ impl Cli {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
 
@@ -511,6 +708,183 @@ mod tests {
         assert!(parse_duration("18446744073709551616s").is_err());
         assert!(parse_duration("18446744073709551615h").is_err());
         assert!(parse_duration("18446744073709551615m").is_err());
+    }
+
+    #[test]
+    fn auto_is_text_on_a_terminal_and_color_needs_a_terminal_that_allows_it() {
+        let text = |color| Rendering::Text { color };
+        for (format, terminal, allowed, want) in [
+            (OutputFormat::Auto, true, true, text(true)),
+            (OutputFormat::Auto, true, false, text(false)),
+            (OutputFormat::Auto, false, true, Rendering::Json),
+            (OutputFormat::Text, true, true, text(true)),
+            (OutputFormat::Text, true, false, text(false)),
+            (OutputFormat::Text, false, true, text(false)),
+            (OutputFormat::Json, true, true, Rendering::Json),
+            (OutputFormat::Json, false, false, Rendering::Json),
+        ] {
+            assert_eq!(
+                format.rendering(terminal, allowed),
+                want,
+                "{format:?} {terminal} {allowed}"
+            );
+        }
+    }
+
+    fn rerun_of(args: &[&str]) -> Rerun {
+        let matches = Cli::command().try_get_matches_from(args).unwrap();
+        let (_, sub) = matches.subcommand().unwrap();
+        Cli::from_arg_matches(&matches).unwrap().command.rerun(sub)
+    }
+
+    fn flag(flag: &'static str, value: Option<&str>) -> StoreFlag {
+        StoreFlag {
+            flag,
+            value: value.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn the_next_command_repeats_only_the_store_flags_given_on_the_command_line() {
+        let trace = "4bf92f3577b34da6a3ce929d0e0e4736";
+        assert_eq!(rerun_of(&["revgate", "trace", trace]), Rerun::default());
+        assert_eq!(
+            rerun_of(&[
+                "revgate",
+                "trace",
+                trace,
+                "--clickhouse-table",
+                "spans",
+                "--store",
+                "clickhouse",
+                "--clickhouse-url",
+                "http://ch:8123",
+                "--clickhouse-database",
+                "otel",
+            ])
+            .store,
+            [
+                flag("--store", Some("clickhouse")),
+                flag("--clickhouse-url", Some("http://ch:8123")),
+                flag("--clickhouse-database", Some("otel")),
+                flag("--clickhouse-table", Some("spans")),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_imbh_url_that_can_carry_a_secret_is_named_without_its_value() {
+        for url in [
+            "http://u:p@imbh:4318",
+            "http://imbh:4318/?token=t",
+            "http://imbh:4318/#t",
+        ] {
+            assert_eq!(
+                rerun_of(&[
+                    "revgate",
+                    "trace",
+                    "4bf92f3577b34da6a3ce929d0e0e4736",
+                    "--imbh-url",
+                    url
+                ])
+                .store,
+                [flag("--imbh-url", None)],
+                "{url}"
+            );
+        }
+        assert_eq!(
+            rerun_of(&[
+                "revgate",
+                "trace",
+                "4bf92f3577b34da6a3ce929d0e0e4736",
+                "--imbh-url",
+                "http://imbh:4318"
+            ])
+            .store,
+            [flag("--imbh-url", Some("http://imbh:4318"))]
+        );
+    }
+
+    #[test]
+    fn each_command_carries_its_filters_into_the_next_command() {
+        let filters = [
+            "--namespace",
+            "demo",
+            "--deployment",
+            "checkout",
+            "--run-id",
+            "smoke-42",
+            "--route",
+            "GET /checkout",
+        ];
+        let want = Rerun {
+            store: Vec::new(),
+            namespace: Some("demo".parse().unwrap()),
+            deployment: Some("checkout".parse().unwrap()),
+            run_id: Some("smoke-42".parse().unwrap()),
+            route: Some("GET /checkout".parse().unwrap()),
+        };
+        for command in ["revisions", "doctor"] {
+            let args: Vec<&str> = ["revgate", command].into_iter().chain(filters).collect();
+            assert_eq!(rerun_of(&args), want, "{command}");
+        }
+        let compare: Vec<&str> = ["revgate", "compare"]
+            .into_iter()
+            .chain(filters)
+            .chain([
+                "--baseline",
+                "64b8d95f77",
+                "--candidate",
+                "75bc9649b6",
+                "--expected-per-revision",
+                "100",
+            ])
+            .collect();
+        assert_eq!(rerun_of(&compare), want);
+        assert_eq!(
+            rerun_of(&[
+                "revgate",
+                "send",
+                "--url",
+                "http://app/",
+                "--run-id",
+                "r",
+                "--count",
+                "1"
+            ]),
+            Rerun::default()
+        );
+    }
+
+    fn tips(args: &[&str]) -> String {
+        with_tips(Cli::command().try_get_matches_from(args).unwrap_err()).to_string()
+    }
+
+    #[test]
+    fn a_missing_value_names_the_command_that_finds_it_once() {
+        let text = tips(&[
+            "revgate",
+            "compare",
+            "--namespace",
+            "demo",
+            "--deployment",
+            "checkout",
+        ]);
+        for tip in TIPS.iter().take(7).skip(2).map(|(_, tip)| tip) {
+            assert_eq!(text.matches(tip).count(), 1, "{tip}: {text}");
+        }
+        assert!(!text.contains(TIPS[0].1), "{text}");
+        let text = tips(&["revgate", "trace"]);
+        assert!(text.contains(&format!("tip: {}", TIPS[7].1)), "{text}");
+        assert_eq!(text.matches("tip:").count(), 1, "{text}");
+    }
+
+    #[test]
+    fn another_error_gets_no_tip() {
+        let text = tips(&["revgate", "compare", "--output", "yaml"]);
+        assert!(!text.contains("tip:"), "{text}");
+        let text = tips(&["revgate", "revisions"]);
+        assert!(text.contains(TIPS[0].1), "{text}");
     }
 }
 

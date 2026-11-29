@@ -1,10 +1,12 @@
-use std::io::{self, Write};
+use std::env;
+use std::io::{self, IsTerminal, Write};
 use std::process::ExitCode;
 #[cfg(feature = "kubernetes")]
 use std::time::Instant;
 
 use revgate::cli::{
-    Cli, Command, CompareArgs, DoctorArgs, RevisionsArgs, SchemaName, SendArgs, TraceArgs,
+    Cli, Command, CompareArgs, DoctorArgs, Rendering, RevisionsArgs, SchemaName, SendArgs,
+    TraceArgs,
 };
 use revgate::cli::{StoreArgs, StoreKind};
 use revgate::clickhouse;
@@ -15,6 +17,7 @@ use revgate::diagnosis::{Check, Diagnosis};
 use revgate::domain::ClusterView;
 use revgate::domain::RevisionSummary;
 use revgate::imbh;
+use revgate::report::text::Rerun;
 use revgate::report::{
     self, COMPARE_SCHEMA, DOCTOR_SCHEMA, EXIT_INTERNAL, REVISIONS_SCHEMA, Report, SEND_SCHEMA,
     TRACE_SCHEMA,
@@ -186,8 +189,20 @@ fn write_stdout(text: &str) -> io::Result<()> {
     stdout.flush()
 }
 
+/// Color is allowed unless `NO_COLOR` is set to a value or `TERM` is `dumb`.
+fn color_allowed() -> bool {
+    let no_color = env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty());
+    let dumb = env::var_os("TERM").is_some_and(|term| term == "dumb");
+    !no_color && !dumb
+}
+
 fn main() -> ExitCode {
-    let report = match Cli::parse_args().command {
+    let cli = Cli::parse_args();
+    let rendering = cli
+        .command
+        .output()
+        .map(|output| output.rendering(io::stdout().is_terminal(), color_allowed()));
+    let report = match cli.command {
         Command::Schema { command } => {
             let schema = match command {
                 SchemaName::Compare => COMPARE_SCHEMA,
@@ -198,11 +213,11 @@ fn main() -> ExitCode {
             };
             (Ok(schema.trim_end().to_owned()), 0)
         }
-        Command::Compare(args) => encode(compare(&args)),
-        Command::Revisions(args) => encode(revisions(&args)),
-        Command::Doctor(args) => encode(doctor(&args)),
-        Command::Trace(args) => encode(trace(&args)),
-        Command::Send(args) => encode(send(&args)),
+        Command::Compare(args) => encode(compare(&args), rendering, &cli.rerun),
+        Command::Revisions(args) => encode(revisions(&args), rendering, &cli.rerun),
+        Command::Doctor(args) => encode(doctor(&args), rendering, &cli.rerun),
+        Command::Trace(args) => encode(trace(&args), rendering, &cli.rerun),
+        Command::Send(args) => encode(send(&args), rendering, &cli.rerun),
     };
     let (text, code) = match report {
         (Ok(text), code) => (text, code),
@@ -218,9 +233,14 @@ fn main() -> ExitCode {
     ExitCode::from(code)
 }
 
-fn encode(report: Report) -> (serde_json::Result<String>, u8) {
-    (
-        serde_json::to_string(&report.output),
-        report.status.exit_code(),
-    )
+fn encode(
+    report: Report,
+    rendering: Option<Rendering>,
+    rerun: &Rerun,
+) -> (serde_json::Result<String>, u8) {
+    let text = match rendering {
+        Some(Rendering::Text { color }) => Ok(report::text::render(&report, rerun, color)),
+        Some(Rendering::Json) | None => serde_json::to_string(&report.output),
+    };
+    (text, report.status.exit_code())
 }

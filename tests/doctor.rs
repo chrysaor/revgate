@@ -554,3 +554,103 @@ fn the_schema_check_rejects_an_output_that_breaks_the_contract() {
     extra["error"] = json!("boom");
     assert!(!validator.is_valid(&extra), "{extra}");
 }
+
+mod text {
+    use super::*;
+    use common::{next_commands, text_stdout, with_output};
+
+    fn both(args: &[String]) -> (Output, Value, String) {
+        let json = run(&with_output(args, "json"));
+        let text = run(&with_output(args, "text"));
+        assert_eq!(text.status.code(), json.status.code());
+        (text.clone(), json_stdout(&json), text_stdout(&text))
+    }
+
+    #[test]
+    fn each_check_is_a_line_of_the_json_values_and_a_failed_one_names_its_traces() {
+        let mut spans = rows(100);
+        for i in [70, 12, 55, 31] {
+            spans[i]["revision"] = json!(null);
+        }
+        spans[3]["name"] = json!("checkout");
+        let imbh = FakeImbh::serving(spans);
+        let args = with(base_args(Some(&imbh.url)), "--run-id", "smoke-42");
+
+        let (output, json, text) = both(&args);
+
+        assert_eq!(output.status.code(), Some(1));
+        assert!(
+            text.starts_with("CHECKS FAILED  2 of 5 checks failed\n"),
+            "{text}"
+        );
+        let checks = json["checks"].as_array().unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        for check in checks {
+            let name = check["name"].as_str().unwrap();
+            let at = lines
+                .iter()
+                .position(|line| line.split_whitespace().nth(1) == Some(name))
+                .unwrap_or_else(|| panic!("no line of {name}: {text}"));
+            let words: Vec<&str> = lines[at].split_whitespace().collect();
+            assert_eq!(words[0], check["result"].as_str().unwrap());
+            match check.get("spans") {
+                Some(spans) => assert_eq!(words[2..], [spans.to_string().as_str(), "spans"]),
+                None => assert_eq!(
+                    words[2..],
+                    [check["failing"].to_string().as_str(), "failing"]
+                ),
+            }
+            let shown: Vec<&str> = lines[at + 1..]
+                .iter()
+                .take_while(|line| line.starts_with("          "))
+                .filter(|line| !line.trim_start().starts_with("fix "))
+                .map(|line| line.split_whitespace().last().unwrap())
+                .collect();
+            let trace_ids: Vec<&str> = check
+                .get("trace_ids")
+                .map(|ids| {
+                    ids.as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|id| id.as_str().unwrap())
+                        .collect()
+                })
+                .unwrap_or_default();
+            assert_eq!(shown, trace_ids, "{name}: {text}");
+            let fix = lines
+                .get(at + 1)
+                .is_some_and(|line| line.trim_start().starts_with("fix "));
+            assert_eq!(fix, check["result"] == "failed", "{name}: {text}");
+        }
+        let first = checks[1]["trace_ids"][0].as_str().unwrap();
+        assert_eq!(
+            next_commands(&text),
+            [format!("revgate trace {first} --imbh-url {}", imbh.url)]
+        );
+    }
+
+    #[test]
+    fn every_check_passing_suggests_the_revisions_command_with_the_same_filters() {
+        let imbh = FakeImbh::serving(rows(3));
+        let args = with(
+            with(base_args(Some(&imbh.url)), "--run-id", "smoke-42"),
+            "--route",
+            "GET /checkout",
+        );
+
+        let (output, _, text) = both(&args);
+
+        assert_eq!(output.status.code(), Some(0));
+        assert!(
+            text.starts_with("OK  every check passed in 3 spans\n"),
+            "{text}"
+        );
+        assert_eq!(
+            next_commands(&text),
+            [format!(
+                "revgate revisions --namespace demo --deployment checkout --run-id smoke-42 --route 'GET /checkout' --imbh-url {}",
+                imbh.url
+            )]
+        );
+    }
+}

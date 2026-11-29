@@ -649,3 +649,101 @@ fn the_schema_check_rejects_an_output_that_breaks_the_contract() {
         assert!(!validator.is_valid(&output), "{pointer}: {output}");
     }
 }
+
+mod text {
+    use super::*;
+    use common::{field, next_commands, row, text_stdout, with_output};
+
+    #[test]
+    fn the_counts_and_each_revision_are_the_json_values_and_revisions_comes_next() {
+        let app = FakeApp::start(split_by_index);
+        let args = args(&format!("{}/checkout", app.url), 20);
+
+        let json = json_stdout(&run(&with_output(&args, "json")));
+        let output = run(&with_output(&args, "text"));
+        let text = text_stdout(&output);
+
+        assert_eq!(output.status.code(), Some(0));
+        assert_eq!(
+            text.lines().next().unwrap(),
+            format!(
+                "OK  {} of {} requests answered",
+                json["answered"], json["requested"]
+            )
+        );
+        assert_eq!(field(&text, "run"), json["run_id"].as_str());
+        for name in ["requested", "sent", "answered"] {
+            assert_eq!(field(&text, name), Some(json[name].to_string().as_str()));
+        }
+        for revision in json["revisions"].as_array().unwrap() {
+            let words = row(&text, revision["revision"].as_str().unwrap());
+            assert_eq!(words[1], revision["answered"].to_string());
+            let statuses: Vec<String> = revision["statuses"]
+                .as_object()
+                .unwrap()
+                .iter()
+                .map(|(status, n)| format!("{status}: {n}"))
+                .collect();
+            assert_eq!(words[2..].join(" "), statuses.join(", "));
+        }
+        let shown: Vec<String> = text
+            .lines()
+            .map(|line| line.split_whitespace().collect::<Vec<_>>())
+            .filter(|words| words.first().is_some_and(|id| id.len() == 32))
+            .map(|words| words[1..].join(" "))
+            .collect();
+        let evidence: Vec<String> = json["revisions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|revision| {
+                revision["evidence"].as_array().unwrap().iter().map(|e| {
+                    format!(
+                        "HTTP {} {}",
+                        e["http_status"],
+                        revision["revision"].as_str().unwrap()
+                    )
+                })
+            })
+            .collect();
+        assert_eq!(shown, evidence, "the trace IDs differ between runs: {text}");
+        assert_eq!(
+            next_commands(&text),
+            [
+                "revgate revisions --run-id run-42",
+                "add --namespace and --deployment"
+            ]
+        );
+    }
+
+    #[test]
+    fn an_unreachable_app_shows_the_error_with_exit_8() {
+        let output = run(&with_output(&args(&unreachable_url(), 2), "text"));
+
+        assert_eq!(output.status.code(), Some(8));
+        let text = text_stdout(&output);
+        assert!(
+            text.starts_with("INCOMPLETE  0 of 2 requests answered\n"),
+            "{text}"
+        );
+        assert!(field(&text, "error").unwrap().starts_with("io: "), "{text}");
+    }
+
+    #[test]
+    fn no_header_value_and_no_url_reach_the_text() {
+        let app = FakeApp::start(split_by_index);
+        let url = format!("{}/checkout?token={SECRET}", app.url);
+        let args = with(
+            args(&url, 4),
+            &["--header", &format!("authorization=Bearer {SECRET}")],
+        );
+
+        let output = run(&with_output(&args, "text"));
+
+        assert_eq!(output.status.code(), Some(0));
+        let text = text_stdout(&output);
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(!text.contains(SECRET) && !text.contains(&app.url), "{text}");
+        assert!(!stderr.contains(SECRET), "{stderr}");
+    }
+}

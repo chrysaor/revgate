@@ -257,10 +257,47 @@ pub fn warm_up() {
 }
 
 pub fn run_with_env(args: &[String], vars: &[(&str, &str)]) -> Output {
-    warm_up();
     let mut command = Command::new(env!("CARGO_BIN_EXE_revgate"));
+    command.args(args);
+    with_env(&mut command, vars).output().unwrap()
+}
+
+const ON_TERMINAL: &str = "
+import os, pty, sys
+pid, fd = pty.fork()
+if pid == 0:
+    os.execv(sys.argv[1], sys.argv[1:])
+out = b''
+while True:
+    try:
+        chunk = os.read(fd, 65536)
+    except OSError:
+        break
+    if not chunk:
+        break
+    out += chunk
+_, status = os.waitpid(pid, 0)
+sys.stdout.buffer.write(out)
+sys.exit(os.waitstatus_to_exitcode(status))
+";
+
+pub fn on_terminal(args: &[String], vars: &[(&str, &str)]) -> (Option<i32>, String) {
+    let mut command = Command::new("python3");
     command
+        .args(["-I", "-c", ON_TERMINAL, env!("CARGO_BIN_EXE_revgate")])
         .args(args)
+        .env_remove("NO_COLOR")
+        .env("TERM", "xterm-256color");
+    let output = with_env(&mut command, vars).output().unwrap();
+    let shown = String::from_utf8(output.stdout)
+        .unwrap()
+        .replace("\r\n", "\n");
+    (output.status.code(), shown)
+}
+
+fn with_env<'a>(command: &'a mut Command, vars: &[(&str, &str)]) -> &'a mut Command {
+    warm_up();
+    command
         .env_remove("REVGATE_IMBH_URL")
         .env_remove("REVGATE_IMBH_CA_FILE")
         .env_remove("REVGATE_STORE")
@@ -271,14 +308,78 @@ pub fn run_with_env(args: &[String], vars: &[(&str, &str)]) -> Output {
         .env_remove("REVGATE_CLICKHOUSE_USER")
         .env_remove("REVGATE_CLICKHOUSE_PASSWORD")
         .env_remove("REVGATE_CLUSTER")
+        .env_remove("REVGATE_OUTPUT")
         .env_remove("KUBERNETES_SERVICE_HOST")
         .env_remove("KUBERNETES_SERVICE_PORT")
         .env(
             "KUBECONFIG",
             Path::new(env!("CARGO_TARGET_TMPDIR")).join("no-kubeconfig"),
         )
-        .envs(vars.iter().copied());
-    command.output().unwrap()
+        .envs(vars.iter().copied())
+}
+
+pub fn with_output(args: &[String], format: &str) -> Vec<String> {
+    let mut args = args.to_vec();
+    match args.iter().position(|a| a == "--output") {
+        Some(at) => args[at + 1] = format.to_owned(),
+        None => args.extend(["--output".to_owned(), format.to_owned()]),
+    }
+    args
+}
+
+pub fn is_hidden(c: char) -> bool {
+    (c.is_control() && c != '\n')
+        || matches!(
+            c,
+            '\u{061c}'
+                | '\u{200e}'
+                | '\u{200f}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2066}'..='\u{2069}'
+        )
+}
+
+pub fn text_stdout(output: &Output) -> String {
+    let stdout = String::from_utf8(output.stdout.clone()).unwrap();
+    assert!(
+        serde_json::from_str::<Value>(&stdout).is_err(),
+        "stdout is JSON: {stdout}"
+    );
+    let hidden: Vec<char> = stdout.chars().filter(|c| is_hidden(*c)).collect();
+    assert!(hidden.is_empty(), "stdout holds {hidden:?}: {stdout}");
+    stdout
+}
+
+pub fn field<'a>(text: &'a str, label: &str) -> Option<&'a str> {
+    text.lines().find_map(|line| {
+        line.trim_start()
+            .strip_prefix(label)
+            .filter(|rest| rest.starts_with("  "))
+            .map(str::trim)
+    })
+}
+
+pub fn row<'a>(text: &'a str, first: &str) -> Vec<&'a str> {
+    text.lines()
+        .map(|line| line.split_whitespace().collect::<Vec<_>>())
+        .find(|words| words.first() == Some(&first))
+        .unwrap_or_else(|| panic!("no line starts with {first}: {text}"))
+}
+
+pub fn next_commands(text: &str) -> Vec<&str> {
+    text.lines()
+        .skip_while(|line| *line != "next")
+        .skip(1)
+        .map(str::trim)
+        .collect()
+}
+
+pub fn assert_rate(shown: &str, http_5xx: &Value, observed: &Value) {
+    let shown: f64 = shown.strip_suffix('%').unwrap().parse().unwrap();
+    let rate = http_5xx.as_f64().unwrap() * 100.0 / observed.as_f64().unwrap();
+    assert!((shown - rate).abs() <= 0.005, "{shown} is not {rate}");
 }
 
 pub fn json_stdout(output: &Output, schema: &Value) -> Value {

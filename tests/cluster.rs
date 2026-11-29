@@ -454,3 +454,65 @@ fn a_credential_plugin_that_never_ends_still_ends_within_the_timeout() {
     assert_ends_within(Duration::from_secs(2), &args, &config);
     assert_eq!(api.connections(), 0);
 }
+
+mod text {
+    use super::*;
+    use common::{field, row, text_stdout, with_output};
+
+    #[test]
+    fn the_replica_sets_and_those_without_spans_are_the_json_values() {
+        let imbh = imbh();
+        let api = api(Some(deployment()), rollout());
+        let config = kubeconfig("cluster-text", &[("fake", &api.url)], "fake");
+        let args = args(&imbh, &["--cluster"]);
+
+        let json = json_stdout(&run(&with_output(&args, "json"), &config, &[]));
+        let output = run(&with_output(&args, "text"), &config, &[]);
+        let text = text_stdout(&output);
+
+        assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+        for revision in json["revisions"].as_array().unwrap() {
+            let words = row(&text, revision["revision"].as_str().unwrap());
+            let set = &revision["replica_set"];
+            assert_eq!(
+                words[6..],
+                [
+                    set["revision"].to_string(),
+                    format!("{}/{}", set["ready_replicas"], set["replicas"])
+                ]
+            );
+        }
+        for revision in json["without_spans"].as_array().unwrap() {
+            let words = row(&text, revision["revision"].as_str().unwrap());
+            let set = &revision["replica_set"];
+            assert_eq!(
+                words[1..],
+                [
+                    set["revision"].to_string(),
+                    format!("{}/{}", set["ready_replicas"], set["replicas"])
+                ]
+            );
+        }
+        assert!(text.contains("\n  without spans\n"), "{text}");
+    }
+
+    #[test]
+    fn a_cluster_failure_shows_its_error_with_exit_7() {
+        let imbh = imbh();
+        let api = api(None, rollout());
+        let config = kubeconfig("cluster-text-missing", &[("fake", &api.url)], "fake");
+        let args = args(&imbh, &["--cluster", "--output", "text"]);
+
+        let output = run(&args, &config, &[]);
+
+        assert_eq!(output.status.code(), Some(7));
+        let text = text_stdout(&output);
+        assert!(text.starts_with("CLUSTER FAILED  "), "{text}");
+        assert!(
+            field(&text, "error")
+                .unwrap()
+                .starts_with("cannot read Deployment checkout in namespace demo"),
+            "{text}"
+        );
+    }
+}
