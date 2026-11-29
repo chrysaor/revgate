@@ -444,9 +444,9 @@ fn a_url_with_a_user_a_password_or_a_query_is_an_argument_error_that_does_not_sh
 
             let output = run(&args, &vars);
 
-            assert_eq!(output.status.code(), Some(2), "{url} {from_env}");
+            assert_eq!(output.status.code(), Some(2));
             assert!(output.stdout.is_empty());
-            assert!(!stdout_and_stderr(&output).contains(&secret), "{output:?}");
+            assert!(!stdout_and_stderr(&output).contains(&secret));
         }
     }
 }
@@ -495,7 +495,7 @@ fn the_imbh_store_ignores_the_clickhouse_credentials() {
     .map(String::from)
     .to_vec();
 
-    let output = run(&args, &login("pw\n"));
+    let output = run(&args, &login(&format!("{}\n", password())));
 
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     assert_eq!(imbh.request_lines()[0], "POST /api/query HTTP/1.1");
