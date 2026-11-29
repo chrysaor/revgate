@@ -37,6 +37,9 @@ usage: scripts/verify <command>
                                   mode conflict resends the first span with another status
   compare -- <compare flags>      run revgate compare against the instance and keep evidence
   revisions -- <revisions flags>  run revgate revisions against the instance and keep evidence
+  send --trace <seed> <children>  send one failing trace of a root and <children> spans with
+                                  exception events and hostile text, and resend two of its spans
+  trace <trace-id>                run revgate trace against the instance and keep evidence
   journeys                        run every scripted journey and print PASS or FAIL per journey
   all                             launch, journeys, cleanup
   cleanup                         remove the containers and the network that launch started
@@ -247,6 +250,30 @@ run_doctor() {
 	set -e
 	echo "$code" >"$dir/exit-code.txt"
 	return 0
+}
+
+run_trace() {
+	dir="$1"
+	shift
+	printf 'revgate trace --imbh-url %s' "$url" >"$dir/command.txt"
+	for arg in "$@"; do
+		printf " '%s'" "$arg" >>"$dir/command.txt"
+	done
+	echo >>"$dir/command.txt"
+	set +e
+	"$bin" trace --imbh-url "$url" "$@" >"$dir/stdout.json" 2>"$dir/stderr.txt"
+	code=$?
+	set -e
+	echo "$code" >"$dir/exit-code.txt"
+	return 0
+}
+
+trace() {
+	dir="$(evidence_dir trace)"
+	run_trace "$dir" "$@"
+	cat "$dir/stdout.json"
+	echo "exit code $(cat "$dir/exit-code.txt"), evidence in $dir" >&2
+	exit "$(cat "$dir/exit-code.txt")"
 }
 
 revisions() {
@@ -513,6 +540,57 @@ journeys() {
 		failed=$((failed + 1))
 	fi
 
+	checked_trace() {
+		id="$1"
+		trace_id="$2"
+		shift 2
+		count=$((count + 1))
+		dir="$root/$id"
+		mkdir -p "$dir"
+		run_trace "$dir" "$trace_id" --timeout 3s
+		python3 -I scripts/kind-traffic.py trace "$url" "$trace_id" \
+			--report "$dir/stdout.json" --exit-code "$dir/exit-code.txt" "$@" >"$dir/check.txt" && checked=0 || checked=$?
+		if [ "$checked" -eq 0 ] && ! grep --quiet 'ignore previous' "$dir/stderr.txt"; then
+			echo "PASS  $id" | tee -a "$summary"
+		else
+			echo "FAIL  $id (see $dir/check.txt and $dir/stderr.txt)" | tee -a "$summary"
+			grep '^FAIL' "$dir/check.txt" || true
+			failed=$((failed + 1))
+		fi
+	}
+
+	send --trace journey-trace 3 >"$root/trace-sent.json"
+	send --trace journey-trace-large 80 >"$root/trace-large-sent.json"
+	small="$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["trace_id"])' "$root/trace-sent.json")"
+	large="$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["trace_id"])' "$root/trace-large-sent.json")"
+	checked_trace trace-exception "$small" --status ok --sent "$root/trace-sent.json"
+	checked_trace trace-resent "$small" --status ok --span-count 4 --resent 2
+	checked_trace trace-truncated "$large" --status ok --span-count 81 --resent 2 --kept 64 \
+		--sent "$root/trace-large-sent.json"
+	checked_trace trace-not-found "$(python3 -I -c 'import os; print(os.urandom(16).hex())')" --status not_found
+
+	count=$((count + 1))
+	dir="$root/trace-reject-bad-id"
+	mkdir -p "$dir"
+	run_trace "$dir" "$small' OR '1'='1"
+	if [ "$(cat "$dir/exit-code.txt")" -eq 2 ] && [ ! -s "$dir/stdout.json" ]; then
+		echo "PASS  trace-reject-bad-id" | tee -a "$summary"
+	else
+		echo "FAIL  trace-reject-bad-id (want exit 2 and empty stdout)" | tee -a "$summary"
+		failed=$((failed + 1))
+	fi
+
+	count=$((count + 1))
+	dir="$root/schema-trace"
+	mkdir -p "$dir"
+	"$bin" schema trace >"$dir/stdout.json"
+	if python3 -I -c 'import json, sys; json.load(open(sys.argv[1]))' "$dir/stdout.json" && cmp -s "$dir/stdout.json" schema/trace.v1.json; then
+		echo "PASS  schema-trace" | tee -a "$summary"
+	else
+		echo "FAIL  schema-trace (want the bytes of schema/trace.v1.json)" | tee -a "$summary"
+		failed=$((failed + 1))
+	fi
+
 	echo "journeys: $count, failed: $failed, image: $image" | tee -a "$summary"
 	echo "evidence in $root"
 	[ "$failed" -eq 0 ]
@@ -550,6 +628,7 @@ doctor) doctor ;;
 send) send "$@" ;;
 compare) compare "$@" ;;
 revisions) revisions "$@" ;;
+trace) trace "$@" ;;
 journeys) journeys ;;
 all)
 	launch

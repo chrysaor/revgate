@@ -1,4 +1,4 @@
-import argparse, datetime, importlib.util, json, os, pathlib, subprocess, sys, time, urllib.error, urllib.request
+import argparse, datetime, importlib.util, json, os, pathlib, subprocess, sys, time, unicodedata, urllib.error, urllib.request
 
 ROUTE = "GET /checkout"
 EXIT_CODES = {"pass": 0, "regression": 1, "inconclusive": 3}
@@ -309,6 +309,122 @@ def doctor(args):
     return checks.finish()
 
 
+TRACE_EXIT_CODES = {"ok": 0, "not_found": 6}
+MAX_SPANS, MAX_EXCEPTIONS, NAME_LIMIT, MESSAGE_LIMIT = 64, 4, 256, 1024
+HIDDEN = {"\u061c", "\u200e", "\u200f", "\u2028", "\u2029"} | {chr(c) for c in range(0x202A, 0x202F)} | {chr(c) for c in range(0x2066, 0x206A)}
+
+
+def shown(text, limit):
+    if text is None:
+        return None, False
+    kept = ""
+    for c in text:
+        c = "\ufffd" if unicodedata.category(c) == "Cc" or c in HIDDEN else c
+        if len((kept + c).encode()) > limit:
+            return kept, True
+        kept += c
+    return kept, False
+
+
+def attribute_text(value):
+    return value if value is None or isinstance(value, str) else json.dumps(value, separators=(",", ":"))
+
+
+def stored_trace(imbh_url, trace_id):
+    rows = query(imbh_url, "SELECT hex(span_id) AS span_id, hex(parent_span_id) AS parent_span_id, name, kind, service, "
+                           "arrow_cast(start_time, 'Int64') AS start_ns, duration_ns, status_code, status_message, "
+                           f"attributes, resource, events FROM spans WHERE hex(trace_id) = {sql_literal(trace_id)}")
+    spans = {}
+    for row in rows:
+        events = json.loads(row["events"]) if row["events"] else []
+        spans[row["span_id"].lower()] = {
+            "span_id": row["span_id"].lower(),
+            "parent_span_id": row["parent_span_id"].lower() if row["parent_span_id"] else None,
+            "name": row["name"], "kind": row["kind"].lower(), "service": row["service"], "start_ns": row["start_ns"],
+            "duration_ns": row["duration_ns"], "status_code": row["status_code"].lower(), "status_message": row["status_message"],
+            "http_status": json.loads(row["attributes"]).get("http.response.status_code"),
+            "revision": json.loads(row["resource"]).get("k8s.pod.label.pod-template-hash"),
+            "exceptions": [[attribute_text(e.get("attributes", {}).get("exception.type")),
+                            attribute_text(e.get("attributes", {}).get("exception.message"))]
+                           for e in events if e.get("name") == "exception"],
+        }
+    return len(rows), spans
+
+
+def expected_view(spans):
+    failure = lambda s: s["status_code"] == "error" or s["exceptions"] or 500 <= (s["http_status"] or 0) <= 599
+    ordered = sorted(spans.values(), key=lambda s: (s["start_ns"], s["span_id"]))
+    truncated = len(ordered) > MAX_SPANS
+    if truncated:
+        ordered = sorted(sorted(ordered, key=lambda s: not failure(s))[:MAX_SPANS], key=lambda s: (s["start_ns"], s["span_id"]))
+    view = []
+    for s in ordered:
+        texts = []
+        def cut(text, limit):
+            kept, was_cut = shown(text, limit)
+            texts.append(was_cut)
+            return kept
+        view.append({
+            "span_id": s["span_id"], "parent_span_id": s["parent_span_id"], "name": cut(s["name"], NAME_LIMIT),
+            "kind": s["kind"], "service": cut(s["service"], NAME_LIMIT), "start_time": rfc_3339(s["start_ns"]),
+            "duration_ns": s["duration_ns"], "status_code": s["status_code"],
+            "status_message": cut(s["status_message"], MESSAGE_LIMIT), "http_status": s["http_status"],
+            "revision": s["revision"],
+            "exceptions": [{"type": cut(t, NAME_LIMIT), "message": cut(m, MESSAGE_LIMIT)} for t, m in s["exceptions"][:MAX_EXCEPTIONS]],
+        })
+        truncated = truncated or any(texts) or len(s["exceptions"]) > MAX_EXCEPTIONS
+    return truncated, view
+
+
+def trace(args):
+    checks = Checks()
+    report = json.load(open(args.report))
+    exit_code = int(open(args.exit_code).read())
+    stored, spans = stored_trace(args.imbh_url, args.trace_id)
+    status = "ok" if spans else "not_found"
+    checks.expect(report.get("status") == args.status, f"status is {report.get('status')}, want {args.status}")
+    checks.expect(status == args.status, f"imbhd holds {len(spans)} spans of {args.trace_id}, so the status is {status}")
+    checks.expect(exit_code == TRACE_EXIT_CODES[args.status], f"exit code is {exit_code}, want {TRACE_EXIT_CODES[args.status]}")
+    checks.expect(report.get("trace_id") == args.trace_id, f"trace_id is {report.get('trace_id')}, want {args.trace_id}")
+    checks.expect("stacktrace" not in open(args.report).read(), "the report holds no stack trace")
+    if args.status == "not_found":
+        checks.expect(sorted(report) == ["schema_version", "status", "trace_id"], f"the not_found object has the keys {sorted(report)}")
+        return checks.finish()
+    truncated, view = expected_view(spans)
+    checks.expect(report.get("span_count") == len(spans), f"span_count is {report.get('span_count')}, imbhd holds {len(spans)} distinct spans in {stored} rows")
+    checks.expect(report.get("truncated") == truncated, f"truncated is {report.get('truncated')}, want {truncated}")
+    got = report.get("spans", [])
+    checks.expect(len(got) == len(view), f"the report keeps {len(got)} spans, want {len(view)}")
+    differ = [want["span_id"] for g, want in zip(got, view) if g != want]
+    checks.expect(not differ and len(got) == len(view),
+                  f"every span equals the span that imbhd stores, with its text shown and cut: {len(differ)} differ, first {differ[:1]}")
+    if args.span_count is not None:
+        checks.expect(len(spans) == args.span_count, f"imbhd holds {len(spans)} distinct spans, the journey sent {args.span_count}")
+    if args.resent is not None:
+        checks.expect(stored - len(spans) == args.resent, f"imbhd holds {stored - len(spans)} resent rows, want {args.resent}")
+    if args.kept is not None:
+        checks.expect(len(got) == args.kept and report.get("truncated") is True,
+                      f"the report keeps {len(got)} spans with truncated {report.get('truncated')}, want {args.kept} and true")
+    if args.sent:
+        sent = json.load(open(args.sent))
+        for span_id, exceptions in sent["exceptions"].items():
+            checks.expect(spans.get(span_id, {}).get("exceptions") == exceptions,
+                          f"imbhd stores the exceptions of span {span_id} as they were sent")
+        kept = {s.get("span_id") for s in got}
+        checks.expect(set(sent["failures"]) <= kept, f"the report keeps every failing span {sent['failures']}")
+    if args.log:
+        request = next((r for r in read_log([args.log]) if r["trace_id"] == args.trace_id), None)
+        checks.expect(request is not None and request["status"] == 500, f"the sender saw {args.trace_id} fail: {request}")
+        want = [{"type": "InjectedFailure", "message": f"injected failure for request {request and request['i']}: FAIL_PERCENT is {args.fail_percent}"}]
+        server = [s for s in got if s.get("kind") == "server" and s.get("name") == ROUTE]
+        checks.expect(len(server) == 1 and server[0].get("exceptions") == want and server[0].get("status_code") == "error"
+                      and server[0].get("http_status") == 500,
+                      f"the SERVER span holds the exception {json.dumps(want)}: {json.dumps(server)}")
+    if got:
+        print("example span: " + json.dumps(got[0])[:2000])
+    return checks.finish()
+
+
 def main():
     parser = argparse.ArgumentParser(description="Drive the checkout app on kind and compare what the sender saw with revgate.")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -386,6 +502,20 @@ def main():
     p.add_argument("--check", action="append", default=[], help="<name>=<ok|failed>:<count>, in the order of the report")
     p.add_argument("--truncated", action="store_true", help="IMBH holds more rows than doctor reads")
     p.set_defaults(func=doctor)
+
+    p = commands.add_parser("trace", help="compare a revgate trace report with the spans that imbhd stores for the trace")
+    p.add_argument("imbh_url")
+    p.add_argument("trace_id")
+    p.add_argument("--report", required=True)
+    p.add_argument("--exit-code", required=True)
+    p.add_argument("--status", required=True, choices=sorted(TRACE_EXIT_CODES))
+    p.add_argument("--span-count", type=int, help="distinct spans that the journey sent")
+    p.add_argument("--resent", type=int, help="rows that imbhd holds twice")
+    p.add_argument("--kept", type=int, help="spans that a truncated report keeps")
+    p.add_argument("--sent", help="the JSON that send-spans.py --trace printed")
+    p.add_argument("--log", help="a sender log of the checkout app that holds the trace")
+    p.add_argument("--fail-percent", type=int, help="FAIL_PERCENT of the revision that served the trace")
+    p.set_defaults(func=trace)
 
     args = parser.parse_args()
     sys.exit(args.func(args) or 0)
