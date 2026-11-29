@@ -68,7 +68,8 @@ def main():
         spans, failed, resent = [], [], []
         for i in range(count):
             status = 500 if i < failures else 200
-            attrs = {"revgate.run_id": run_id, "http.response.status_code": status, "http.request.method": "GET"}
+            recorded = str(status) if mode == "text" else "five hundred" if mode == "not-a-number" and i == 0 else status
+            attrs = {"revgate.run_id": run_id, "http.response.status_code": recorded, "http.request.method": "GET"}
             body, trace_id = span(f"{run_id}/{revision}/{i}", "GET /checkout", SERVER, attrs, now + i)
             spans.append(body)
             if i < 20:

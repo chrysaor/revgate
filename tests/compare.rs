@@ -104,23 +104,19 @@ fn trace_id(revision: &str, index: usize) -> String {
     format!("{prefix:x}{index:031x}")
 }
 
-fn row(revision: &str, index: usize, status: Value) -> Value {
+fn row(revision: &str, index: usize, http_status: Value) -> Value {
     json!({
         "trace_id": trace_id(revision, index).to_uppercase(),
         "span_id": format!("{index:016X}"),
         "revision": revision,
-        "attributes": json!({
-            "http.request.method": "GET",
-            "http.response.status_code": status,
-            "revgate.run_id": "smoke-42",
-        }).to_string(),
+        "http_status": http_status,
     })
 }
 
 fn rows(revision: &str, count: usize, failing: impl Fn(usize) -> bool) -> Vec<Value> {
     (0..count)
         .rev()
-        .map(|i| row(revision, i, json!(if failing(i) { 500 } else { 200 })))
+        .map(|i| row(revision, i, json!(if failing(i) { 500.0 } else { 200.0 })))
         .collect()
 }
 
@@ -368,8 +364,8 @@ fn resent_spans_count_once_per_revision() {
     let failing = |i: usize| i < 10;
     let mut spans = Vec::new();
     for i in 0..100 {
-        let baseline = row(BASELINE, i, json!(200));
-        let candidate = row(CANDIDATE, i, json!(if failing(i) { 500 } else { 200 }));
+        let baseline = row(BASELINE, i, json!(200.0));
+        let candidate = row(CANDIDATE, i, json!(if failing(i) { 500.0 } else { 200.0 }));
         let mut resent = candidate.clone();
         resent["trace_id"] = json!(trace_id(CANDIDATE, i));
         spans.extend([baseline.clone(), candidate, baseline, resent]);
@@ -388,11 +384,11 @@ fn resent_spans_count_once_per_revision() {
 #[test]
 fn rows_that_share_a_span_id_and_differ_are_a_query_failure_with_exit_4() {
     let other_revision = {
-        let mut row = row(BASELINE, 7, json!(200));
+        let mut row = row(BASELINE, 7, json!(200.0));
         row["trace_id"] = json!(trace_id(CANDIDATE, 7));
         row
     };
-    for conflict in [row(CANDIDATE, 7, json!(500)), other_revision] {
+    for conflict in [row(CANDIDATE, 7, json!(500.0)), other_revision] {
         let mut spans = rows(BASELINE, 100, |_| false);
         spans.extend(rows(CANDIDATE, 100, |_| false));
         spans.push(conflict);
@@ -410,15 +406,35 @@ fn rows_that_share_a_span_id_and_differ_are_a_query_failure_with_exit_4() {
 }
 
 #[test]
-fn a_numeric_string_status_code_is_accepted() {
+fn a_status_that_imbh_reads_as_a_whole_number_counts() {
     let mut spans = rows(BASELINE, 100, |_| false);
-    spans.extend((0..100).map(|i| row(CANDIDATE, i, json!(if i < 6 { "503" } else { "200" }))));
+    spans.extend((0..100).map(|i| row(CANDIDATE, i, json!(if i < 6 { 503.0 } else { 204.0 }))));
     let imbh = FakeImbh::serving(spans);
 
     let output = run(&base_args(Some(&imbh.url)));
 
     assert_eq!(output.status.code(), Some(1));
-    assert_eq!(json_stdout(&output)["candidate"], tally(CANDIDATE, 100, 6));
+    let report = json_stdout(&output);
+    assert_eq!(report["candidate"], tally(CANDIDATE, 100, 6));
+    assert_eq!(report["evidence"][0]["http_status"], json!(503));
+}
+
+#[test]
+fn a_status_that_imbh_cannot_read_as_a_number_is_a_query_failure_with_exit_4() {
+    for status in [json!(null), json!(500.5)] {
+        let mut spans = rows(BASELINE, 100, |_| false);
+        spans.extend(rows(CANDIDATE, 99, |_| false));
+        spans.push(row(CANDIDATE, 99, status.clone()));
+        let imbh = FakeImbh::serving(spans);
+
+        let output = run(&base_args(Some(&imbh.url)));
+
+        assert_eq!(output.status.code(), Some(4), "status {status}");
+        let report = json_stdout(&output);
+        assert_eq!(report["status"], "query_failed");
+        let error = report["error"].as_str().unwrap();
+        assert!(error.contains("http.response.status_code"), "{error}");
+    }
 }
 
 #[test]
@@ -550,6 +566,19 @@ fn imbh_receives_a_post_to_api_query_naming_the_route_and_run() {
     assert!(sql.contains("'smoke-42'"), "{sql}");
     assert!(sql.contains(&format!("'{BASELINE}'")), "{sql}");
     assert!(sql.contains(&format!("'{CANDIDATE}'")), "{sql}");
+    let columns = sql
+        .strip_prefix("SELECT ")
+        .and_then(|rest| rest.split_once(" FROM spans "))
+        .map(|(columns, _)| columns);
+    assert_eq!(
+        columns,
+        Some(
+            "hex(trace_id) AS trace_id, hex(span_id) AS span_id, \
+             json_get_str(resource, 'k8s.pod.label.pod-template-hash') AS revision, \
+             json_get_num(attributes, 'http.response.status_code') AS http_status"
+        ),
+        "{sql}"
+    );
 }
 
 #[test]
@@ -624,16 +653,11 @@ fn the_schema_check_rejects_an_output_that_breaks_the_contract() {
 
 #[test]
 fn a_response_of_several_megabytes_is_read_in_full() {
-    let padding = "x".repeat(10_000);
-    let mut spans = rows(BASELINE, 100, |_| false);
-    spans.extend(rows(CANDIDATE, 100, |_| false));
-    for span in &mut spans {
-        let mut attributes: Value =
-            serde_json::from_str(span["attributes"].as_str().unwrap()).unwrap();
-        attributes["padding"] = json!(padding);
-        span["attributes"] = json!(attributes.to_string());
-    }
-    let imbh = FakeImbh::serving(spans);
+    let mut spans = rows(BASELINE, 20_000, |_| false);
+    spans.extend(rows(CANDIDATE, 20_000, |_| false));
+    let body = Value::Array(spans).to_string();
+    assert!(body.len() > 2_000_000, "{} bytes", body.len());
+    let imbh = FakeImbh::start(move |_| (200, body.clone()));
 
     let output = run(&base_args(Some(&imbh.url)));
 
@@ -643,7 +667,10 @@ fn a_response_of_several_megabytes_is_read_in_full() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(json_stdout(&output)["candidate"], tally(CANDIDATE, 100, 0));
+    assert_eq!(
+        json_stdout(&output)["candidate"],
+        tally(CANDIDATE, 20_000, 0)
+    );
 }
 
 #[test]
