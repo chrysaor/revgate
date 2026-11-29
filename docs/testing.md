@@ -78,7 +78,9 @@ CI runs every mutant on every pull request and on `main`. A run takes about seve
 
 `scripts/ci-changes.sh` reads the files that a pull request changes. A pull request that changes only documentation skips the real `imbhd`, kind, and mutation jobs. The mutation job also needs a change to the crate, its tests, or its configuration. A push to `main` runs every job.
 
-While the repository is private, the macOS check runs only on a push to `main`, because a private repository pays ten times the Linux rate for a macOS minute. A public repository runs it on every pull request. `check (macos-latest)` is a required check only while the repository is public.
+The `ci` job waits for every other job and fails when one of them failed or was cancelled. It is the only required check of `main`, because GitHub reports a skipped matrix job under a name without its matrix value, and a required check with the full name would never arrive.
+
+While the repository is private, the macOS check runs only on a push to `main`, because a private repository pays ten times the Linux rate for a macOS minute. A public repository runs it on every pull request.
 
 `scripts/ci-install.sh` downloads actionlint, cargo-deny, cargo-mutants, and zizmor as release archives and checks the SHA-256 of each. To change a version, change its URL and its hash there.
 
