@@ -367,6 +367,68 @@ impl RevisionSummary {
     }
 }
 
+/// What the Kubernetes API reports about the ReplicaSet of one revision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReplicaSetState {
+    /// The `deployment.kubernetes.io/revision` annotation. The Deployment controller gives
+    /// each new Pod template the next number, and a template that comes back gets a new one.
+    pub revision: NonZeroU64,
+    /// `spec.replicas`, the Pods that the Deployment wants of this revision.
+    pub replicas: u32,
+    /// `status.readyReplicas`, the Pods of this revision that are ready.
+    pub ready_replicas: u32,
+}
+
+/// A ReplicaSet of a Deployment: its `pod-template-hash` and its state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClusterRevision {
+    pub revision: Revision,
+    pub replica_set: ReplicaSetState,
+}
+
+/// A revision that served spans, with its ReplicaSet when the cluster still has one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClusterSummary {
+    pub summary: RevisionSummary,
+    pub replica_set: Option<ReplicaSetState>,
+}
+
+/// The revisions of a Deployment from its spans and from its ReplicaSets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClusterView {
+    /// Every revision that served spans, in the order of the summaries.
+    pub revisions: Vec<ClusterSummary>,
+    /// The ReplicaSets whose revision served no span, ordered by ReplicaSet revision and then
+    /// by hash.
+    pub without_spans: Vec<ClusterRevision>,
+}
+
+impl ClusterView {
+    /// Gives each summary the ReplicaSet with its hash, and lists the other ReplicaSets
+    /// apart. The hashes of `replica_sets` must be distinct.
+    pub fn join(summaries: Vec<RevisionSummary>, replica_sets: &[ClusterRevision]) -> Self {
+        let mut by_hash: BTreeMap<&Revision, &ClusterRevision> =
+            replica_sets.iter().map(|r| (&r.revision, r)).collect();
+        let revisions = summaries
+            .into_iter()
+            .map(|summary| ClusterSummary {
+                replica_set: by_hash
+                    .remove(&summary.tally.revision)
+                    .map(|r| r.replica_set),
+                summary,
+            })
+            .collect();
+        let mut without_spans: Vec<ClusterRevision> = by_hash.into_values().cloned().collect();
+        without_spans.sort_by(|a, b| {
+            (a.replica_set.revision, &a.revision).cmp(&(b.replica_set.revision, &b.revision))
+        });
+        Self {
+            revisions,
+            without_spans,
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod allowances {
     use proptest::prelude::*;
@@ -539,6 +601,63 @@ mod tests {
     #[test]
     fn no_spans_give_no_revisions() {
         assert_eq!(RevisionSummary::from_spans(&[]), Vec::new());
+    }
+
+    fn replica_set(hash: &str, revision: u64, replicas: u32, ready: u32) -> ClusterRevision {
+        ClusterRevision {
+            revision: hash.parse().unwrap(),
+            replica_set: ReplicaSetState {
+                revision: NonZeroU64::new(revision).unwrap(),
+                replicas,
+                ready_replicas: ready,
+            },
+        }
+    }
+
+    #[test]
+    fn each_revision_gets_its_replica_set_and_the_others_are_listed_apart() {
+        let summaries = [
+            summary("75bc9649b6", 3, 1, 10, 50),
+            summary("64b8d95f77", 2, 1, 60, 70),
+            summary("5d4f8c7b9a", 1, 0, 80, 80),
+        ];
+        let replica_sets = [
+            replica_set("9c8b7a6d5e", 4, 1, 0),
+            replica_set("64b8d95f77", 3, 1, 1),
+            replica_set("11aa22bb33", 1, 0, 0),
+            replica_set("75bc9649b6", 2, 2, 2),
+        ];
+        let view = ClusterView::join(summaries.to_vec(), &replica_sets);
+        assert_eq!(
+            view.revisions,
+            vec![
+                ClusterSummary {
+                    summary: summaries[0].clone(),
+                    replica_set: Some(replica_sets[3].replica_set),
+                },
+                ClusterSummary {
+                    summary: summaries[1].clone(),
+                    replica_set: Some(replica_sets[1].replica_set),
+                },
+                ClusterSummary {
+                    summary: summaries[2].clone(),
+                    replica_set: None,
+                },
+            ]
+        );
+        assert_eq!(
+            view.without_spans,
+            vec![replica_sets[2].clone(), replica_sets[0].clone()]
+        );
+    }
+
+    #[test]
+    fn replica_sets_of_one_revision_number_are_ordered_by_hash() {
+        let replica_sets = [replica_set("b", 1, 0, 0), replica_set("a", 1, 0, 0)];
+        assert_eq!(
+            ClusterView::join(Vec::new(), &replica_sets).without_spans,
+            vec![replica_sets[1].clone(), replica_sets[0].clone()]
+        );
     }
 }
 
@@ -841,6 +960,61 @@ mod properties {
             let total: u64 = summaries.iter().map(|s| s.tally.observed).sum();
             prop_assert_eq!(total, spans.len() as u64);
         }
+
+        #[test]
+        fn a_view_keeps_every_summary_and_places_every_replica_set_once(
+            spans in timed_spans(),
+            (replica_sets, shuffled) in replica_sets().prop_flat_map(|sets| (Just(sets.clone()), Just(sets).prop_shuffle())),
+        ) {
+            let summaries = RevisionSummary::from_spans(&spans);
+            let view = ClusterView::join(summaries.to_vec(), &replica_sets);
+            prop_assert_eq!(&ClusterView::join(summaries.clone(), &shuffled), &view);
+            let kept: Vec<RevisionSummary> = view.revisions.iter().map(|r| r.summary.clone()).collect();
+            prop_assert_eq!(&kept, &summaries);
+            for revision in &view.revisions {
+                let wanted = replica_sets
+                    .iter()
+                    .find(|r| r.revision == revision.summary.tally.revision)
+                    .map(|r| r.replica_set);
+                prop_assert_eq!(revision.replica_set, wanted);
+            }
+            let served: BTreeSet<&Revision> = summaries.iter().map(|s| &s.tally.revision).collect();
+            let mut apart: Vec<ClusterRevision> = replica_sets
+                .iter()
+                .filter(|r| !served.contains(&r.revision))
+                .cloned()
+                .collect();
+            apart.sort_by(|a, b| (a.replica_set.revision, &a.revision).cmp(&(b.replica_set.revision, &b.revision)));
+            prop_assert_eq!(&view.without_spans, &apart);
+        }
+    }
+
+    fn replica_sets() -> impl Strategy<Value = Vec<ClusterRevision>> {
+        proptest::sample::subsequence(vec!["a", "b", "c", "d", "e", "f"], 0..=6).prop_flat_map(
+            |hashes| {
+                let count = hashes.len();
+                (
+                    Just(hashes),
+                    proptest::collection::vec((1u64..4, any::<u32>(), any::<u32>()), count),
+                )
+                    .prop_map(|(hashes, states)| {
+                        hashes
+                            .into_iter()
+                            .zip(states)
+                            .map(
+                                |(hash, (revision, replicas, ready_replicas))| ClusterRevision {
+                                    revision: hash.parse().unwrap(),
+                                    replica_set: ReplicaSetState {
+                                        revision: NonZeroU64::new(revision).unwrap(),
+                                        replicas,
+                                        ready_replicas,
+                                    },
+                                },
+                            )
+                            .collect()
+                    })
+            },
+        )
     }
 
     fn start_nanos() -> impl Strategy<Value = i64> {
