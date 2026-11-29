@@ -3,7 +3,7 @@ set -eu
 
 cd "$(dirname -- "$0")/.."
 
-core="src/domain.rs src/verdict.rs src/report.rs src/diagnosis.rs src/trace.rs src/send.rs"
+core="src/domain.rs src/verdict.rs src/report.rs src/report/text.rs src/diagnosis.rs src/trace.rs src/send.rs"
 fail=0
 
 report() {
@@ -28,6 +28,8 @@ report "src/diagnosis.rs depends on a module other than domain:" \
 	"$(grep -nE 'crate::' src/diagnosis.rs | grep -vE 'crate::domain' || true)"
 report "src/trace.rs depends on a module other than domain:" \
 	"$(grep -nE 'crate::' src/trace.rs | grep -vE 'crate::domain' || true)"
+report "src/report/text.rs reads something other than the report, the domain types, and the cleaning rule of trace:" \
+	"$(sed '/^#\[cfg(test)\]/,$d' src/report/text.rs | grep -nE 'crate::|serde' | grep -vE 'crate::(domain|trace::clean)' || true)"
 report "src/send.rs depends on a module other than domain and verdict:" \
 	"$(grep -nE 'crate::' src/send.rs | grep -vE 'crate::(domain|verdict)' || true)"
 

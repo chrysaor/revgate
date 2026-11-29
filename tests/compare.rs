@@ -1114,3 +1114,263 @@ mod over_tls {
         }
     }
 }
+
+mod text {
+    use super::*;
+    use common::{assert_rate, field, next_commands, row, text_stdout, with_output};
+
+    fn both(args: &[String], vars: &[(&str, &str)]) -> (Output, Value, String) {
+        let json = run_with_env(&with_output(args, "json"), vars);
+        let text = run_with_env(&with_output(args, "text"), vars);
+        assert_eq!(text.status.code(), json.status.code());
+        (text.clone(), json_stdout(&json), text_stdout(&text))
+    }
+
+    fn assert_tally(text: &str, tally: &Value, role: &str) {
+        let words = row(text, tally["revision"].as_str().unwrap());
+        assert_eq!(words.len(), 5, "{words:?}");
+        assert_eq!(words[1], tally["observed"].to_string());
+        assert_eq!(words[2], tally["http_5xx"].to_string());
+        assert_rate(words[3], &tally["http_5xx"], &tally["observed"]);
+        assert_eq!(words[4], role);
+    }
+
+    fn points(shown: &str) -> f64 {
+        shown.strip_suffix(" pp").unwrap().parse().unwrap()
+    }
+
+    #[test]
+    fn a_regression_shows_every_value_of_the_json_and_the_trace_command_of_its_evidence() {
+        let mut spans = rows(BASELINE, 100, |i| i < 2);
+        spans.extend(rows(CANDIDATE, 100, |i| i % 10 == 7));
+        let imbh = FakeImbh::serving(spans);
+
+        let (output, json, text) = both(&base_args(Some(&imbh.url)), &[]);
+
+        assert_eq!(output.status.code(), Some(1));
+        assert!(text.starts_with("REGRESSION  "), "{text}");
+        assert_tally(&text, &json["baseline"], "baseline");
+        assert_tally(&text, &json["candidate"], "candidate");
+        let delta = points(field(&text, "difference").unwrap());
+        assert!((delta - json["delta_pp"].as_f64().unwrap()).abs() <= 0.005);
+        assert!(field(&text, "difference").unwrap().starts_with('+'));
+        assert_eq!(
+            points(field(&text, "allowed").unwrap()),
+            json["max_delta_pp"].as_f64().unwrap()
+        );
+        assert_eq!(
+            field(&text, "expected").unwrap(),
+            format!("{} spans per revision", json["expected_per_revision"])
+        );
+        let evidence: Vec<Value> = text
+            .lines()
+            .map(str::split_whitespace)
+            .filter_map(|mut words| {
+                let id = words.next()?;
+                (id.len() == 32 && words.next() == Some("HTTP")).then(|| {
+                    json!({"trace_id": id, "http_status": words.next().unwrap().parse::<u16>().unwrap()})
+                })
+            })
+            .collect();
+        assert_eq!(Value::Array(evidence), json["evidence"]);
+        let first = json["evidence"][0]["trace_id"].as_str().unwrap();
+        assert_eq!(
+            next_commands(&text),
+            [format!("revgate trace {first} --imbh-url {}", imbh.url)]
+        );
+    }
+
+    #[test]
+    fn a_pass_says_the_rate_did_not_rise_and_has_no_next_command_without_evidence() {
+        let mut spans = rows(BASELINE, 100, |_| false);
+        spans.extend(rows(CANDIDATE, 100, |_| false));
+        let imbh = FakeImbh::serving(spans);
+
+        let (output, json, text) = both(&base_args(Some(&imbh.url)), &[]);
+
+        assert_eq!(output.status.code(), Some(0));
+        assert!(
+            text.starts_with("PASS  the 5xx rate of the candidate did not rise"),
+            "{text}"
+        );
+        assert_tally(&text, &json["baseline"], "baseline");
+        assert_tally(&text, &json["candidate"], "candidate");
+        assert_eq!(field(&text, "difference"), Some("0 pp"));
+        assert!(!text.contains("evidence"), "{text}");
+        assert!(next_commands(&text).is_empty(), "{text}");
+    }
+
+    #[test]
+    fn an_inconclusive_run_names_the_short_revision_and_the_doctor_command() {
+        let mut spans = rows(BASELINE, 100, |_| false);
+        spans.extend(rows(CANDIDATE, 80, |_| false));
+        let imbh = FakeImbh::serving(spans);
+        let args = with(base_args(Some(&imbh.url)), "--timeout", "1s");
+
+        let (output, json, text) = both(&args, &[]);
+
+        assert_eq!(output.status.code(), Some(3));
+        assert_eq!(
+            text.lines().next(),
+            Some("INCONCLUSIVE  fewer spans than expected: the candidate has 80 of 100")
+        );
+        assert_tally(&text, &json["baseline"], "baseline");
+        assert_tally(&text, &json["candidate"], "candidate");
+        assert_eq!(field(&text, "difference"), None);
+        assert_eq!(
+            next_commands(&text),
+            [format!(
+                "revgate doctor --namespace demo --deployment checkout --run-id smoke-42 --route 'GET /checkout' --imbh-url {}",
+                imbh.url
+            )]
+        );
+    }
+
+    #[test]
+    fn a_query_failure_shows_its_error() {
+        let imbh = FakeImbh::start(|_| (500, "boom".to_owned()));
+
+        let (output, json, text) = both(&base_args(Some(&imbh.url)), &[]);
+
+        assert_eq!(output.status.code(), Some(4));
+        assert!(text.starts_with("QUERY FAILED  "), "{text}");
+        assert_eq!(field(&text, "error"), json["error"].as_str());
+        assert!(next_commands(&text).is_empty(), "{text}");
+    }
+
+    #[test]
+    fn without_output_a_pipe_gets_json_and_revgate_output_chooses_text() {
+        let mut spans = rows(BASELINE, 100, |_| false);
+        spans.extend(rows(CANDIDATE, 100, |_| false));
+        let imbh = FakeImbh::serving(spans);
+        let mut args = base_args(Some(&imbh.url));
+        let at = args.iter().position(|a| a == "--output").unwrap();
+        args.drain(at..at + 2);
+
+        let piped = run(&args);
+        let auto = run(&with_output(&args, "auto"));
+        let chosen = run_with_env(&args, &[("REVGATE_OUTPUT", "text")]);
+        let flag_wins = run_with_env(&with_output(&args, "json"), &[("REVGATE_OUTPUT", "text")]);
+
+        assert_eq!(json_stdout(&piped)["status"], "pass");
+        assert_eq!(json_stdout(&auto)["status"], "pass");
+        assert!(text_stdout(&chosen).starts_with("PASS  "));
+        assert_eq!(json_stdout(&flag_wins)["status"], "pass");
+        let bad = run_with_env(&args, &[("REVGATE_OUTPUT", "yaml")]);
+        assert_eq!(bad.status.code(), Some(2));
+        assert!(bad.stdout.is_empty());
+    }
+
+    #[test]
+    fn the_next_command_repeats_no_value_from_the_environment_and_no_credential() {
+        let mut spans = rows(BASELINE, 100, |_| false);
+        spans.extend(rows(CANDIDATE, 100, |i| i == 3));
+        let imbh = FakeImbh::serving(spans);
+        let args = with_output(&base_args(None), "text");
+
+        let from_env = text_stdout(&run_with_env(&args, &[("REVGATE_IMBH_URL", &imbh.url)]));
+        let with_user = imbh.url.replace("http://", "http://user:s3cret@");
+        let with_credential = text_stdout(&run(&with_output(&base_args(Some(&with_user)), "text")));
+
+        let id = trace_id(CANDIDATE, 3);
+        assert_eq!(next_commands(&from_env), [format!("revgate trace {id}")]);
+        assert_eq!(
+            next_commands(&with_credential),
+            [format!("revgate trace {id}"), "add --imbh-url".to_owned()]
+        );
+        assert!(!with_credential.contains("s3cret"), "{with_credential}");
+    }
+
+    #[test]
+    fn a_missing_revision_names_the_command_that_lists_the_revisions() {
+        let args: Vec<String> = base_args(None)
+            .into_iter()
+            .filter(|a| a != "--baseline" && a != BASELINE && a != "--candidate" && a != CANDIDATE)
+            .collect();
+
+        let output = run(&with_output(&args, "text"));
+
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains("--baseline <BASELINE>"), "{stderr}");
+        assert_eq!(
+            stderr
+                .matches("tip: `revgate revisions --namespace")
+                .count(),
+            1,
+            "{stderr}"
+        );
+    }
+}
+
+mod terminal {
+    use super::*;
+    use common::{on_terminal, with_output};
+
+    fn regression_args(imbh: &FakeImbh) -> Vec<String> {
+        let mut args = base_args(Some(&imbh.url));
+        let at = args.iter().position(|a| a == "--output").unwrap();
+        args.drain(at..at + 2);
+        args
+    }
+
+    fn imbh() -> FakeImbh {
+        let mut spans = rows(BASELINE, 100, |_| false);
+        spans.extend(rows(CANDIDATE, 100, |i| i < 10));
+        FakeImbh::serving(spans)
+    }
+
+    #[test]
+    fn a_terminal_gets_the_text_with_a_colored_status_after_the_progress() {
+        let imbh = imbh();
+        let args = regression_args(&imbh);
+        let piped = run(&with_output(&args, "text"));
+
+        let (code, shown) = on_terminal(&args, &[]);
+
+        assert_eq!(code, Some(1));
+        let progress = String::from_utf8(piped.stderr).unwrap();
+        let text = String::from_utf8(piped.stdout).unwrap();
+        let colored = text.replacen("REGRESSION", "\u{1b}[1;31mREGRESSION\u{1b}[0m", 1);
+        assert_eq!(shown, format!("{progress}{colored}"));
+    }
+
+    #[test]
+    fn no_color_and_a_dumb_terminal_get_the_text_without_color() {
+        let imbh = imbh();
+        let args = regression_args(&imbh);
+        let piped = run(&with_output(&args, "text"));
+        let want = format!(
+            "{}{}",
+            String::from_utf8(piped.stderr).unwrap(),
+            String::from_utf8(piped.stdout).unwrap()
+        );
+
+        for vars in [[("NO_COLOR", "1")], [("TERM", "dumb")]] {
+            assert_eq!(
+                on_terminal(&args, &vars),
+                (Some(1), want.clone()),
+                "{vars:?}"
+            );
+        }
+        let (_, empty) = on_terminal(&args, &[("NO_COLOR", "")]);
+        assert!(empty.contains("\u{1b}[1;31mREGRESSION\u{1b}[0m"), "{empty}");
+    }
+
+    #[test]
+    fn json_on_a_terminal_is_still_json_and_schema_ignores_the_terminal() {
+        let imbh = imbh();
+        let (code, shown) = on_terminal(&with_output(&regression_args(&imbh), "json"), &[]);
+        assert_eq!(code, Some(1));
+        let (_, json) = shown.split_once('\n').unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(json).unwrap()["status"],
+            "regression"
+        );
+
+        let (code, shown) = on_terminal(&["schema".to_owned(), "compare".to_owned()], &[]);
+        assert_eq!(code, Some(0));
+        assert_eq!(shown, revgate::report::COMPARE_SCHEMA);
+    }
+}

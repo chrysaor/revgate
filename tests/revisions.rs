@@ -569,3 +569,74 @@ fn the_kube_context_needs_the_cluster_mode_even_when_revgate_cluster_is_false() 
     }
     assert_eq!(imbh.request_count(), 0);
 }
+
+mod text {
+    use super::*;
+    use common::{assert_rate, next_commands, row, text_stdout, with_output};
+
+    fn both(args: &[String]) -> (Output, Value, String) {
+        let json = run(&with_output(args, "json"));
+        let text = run(&with_output(args, "text"));
+        assert_eq!(text.status.code(), json.status.code());
+        (text.clone(), json_stdout(&json), text_stdout(&text))
+    }
+
+    #[test]
+    fn the_revisions_are_a_table_of_the_json_values_and_fill_the_compare_command() {
+        let mut spans = rows(NEWER, 100, NEWER_START, |i| i < 7);
+        spans.extend(rows(OLDER, 80, OLDER_START, |_| false));
+        let imbh = FakeImbh::serving(spans);
+        let args = with(
+            with(base_args(Some(&imbh.url)), "--run-id", "smoke-42"),
+            "--route",
+            "GET /checkout",
+        );
+
+        let (output, json, text) = both(&args);
+
+        assert_eq!(output.status.code(), Some(0));
+        assert!(
+            text.starts_with("OK  2 revisions served spans, oldest first\n"),
+            "{text}"
+        );
+        let revisions = json["revisions"].as_array().unwrap();
+        let mut at = Vec::new();
+        for revision in revisions {
+            let name = revision["revision"].as_str().unwrap();
+            let words = row(&text, name);
+            assert_eq!(words.len(), 6, "{words:?}");
+            assert_eq!(words[1], revision["observed"].to_string());
+            assert_eq!(words[2], revision["http_5xx"].to_string());
+            assert_rate(words[3], &revision["http_5xx"], &revision["observed"]);
+            assert_eq!(words[4], revision["first_seen"].as_str().unwrap());
+            assert_eq!(words[5], revision["last_seen"].as_str().unwrap());
+            at.push(text.find(&format!("\n  {name} ")).unwrap());
+        }
+        assert!(at.is_sorted(), "{text}");
+        assert_eq!(
+            next_commands(&text),
+            [format!(
+                "revgate compare --namespace demo --deployment checkout --run-id smoke-42 --route 'GET /checkout' --baseline {} --candidate {} --expected-per-revision 80 --imbh-url {}",
+                revisions[0]["revision"].as_str().unwrap(),
+                revisions[1]["revision"].as_str().unwrap(),
+                imbh.url
+            )]
+        );
+    }
+
+    #[test]
+    fn no_revision_suggests_the_doctor_command_with_the_same_filters() {
+        let imbh = FakeImbh::serving(Vec::new());
+
+        let (output, _, text) = both(&with(base_args(Some(&imbh.url)), "--store", "imbh"));
+
+        assert_eq!(output.status.code(), Some(0));
+        assert_eq!(
+            text,
+            format!(
+                "OK  no revision served a matching span\n\nnext\n  revgate doctor --namespace demo --deployment checkout --store imbh --imbh-url {}\n",
+                imbh.url
+            )
+        );
+    }
+}

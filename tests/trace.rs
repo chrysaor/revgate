@@ -483,3 +483,154 @@ fn the_schema_check_rejects_an_output_that_breaks_the_contract() {
         assert!(!validator.is_valid(&output), "{pointer}: {output}");
     }
 }
+
+mod text {
+    use super::*;
+    use common::{field, next_commands, text_stdout, with_output};
+
+    fn both(args: &[String]) -> (Output, Value, String) {
+        let json = run(&with_output(args, "json"));
+        let text = run(&with_output(args, "text"));
+        assert_eq!(text.status.code(), json.status.code());
+        (text.clone(), json_stdout(&json), text_stdout(&text))
+    }
+
+    fn duration_ns(shown: &str) -> (f64, f64) {
+        let (number, unit) = shown.split_once(' ').unwrap();
+        let factor = match unit {
+            "ns" => 1.0,
+            "µs" => 1e3,
+            "ms" => 1e6,
+            "s" => 1e9,
+            other => panic!("unit {other}"),
+        };
+        let decimals = number.split_once('.').map_or(0, |(_, d)| d.len());
+        (
+            number.parse::<f64>().unwrap() * factor,
+            factor / 10f64.powi(decimals as i32) / 2.0,
+        )
+    }
+
+    #[test]
+    fn the_spans_are_a_tree_by_parent_with_the_values_of_the_json() {
+        let mut child = row(1);
+        child["parent_span_id"] = json!("0000000000000000");
+        let mut grandchild = row(2);
+        grandchild["parent_span_id"] = json!("0000000000000001");
+        grandchild["service"] = Value::Null;
+        let imbh = FakeImbh::serving(vec![grandchild, child, failing_root()]);
+
+        let (output, json, text) = both(&args(Some(&imbh.url), TRACE));
+
+        assert_eq!(output.status.code(), Some(0));
+        assert_eq!(
+            text.lines().next().unwrap(),
+            format!(
+                "OK  trace {}, {} spans",
+                json["trace_id"].as_str().unwrap(),
+                json["span_count"]
+            )
+        );
+        let tree: Vec<&str> = text.lines().skip(2).collect();
+        let nodes: Vec<&str> = tree
+            .iter()
+            .copied()
+            .filter(|line| !line.contains("message ") && !line.contains("exception "))
+            .collect();
+        let spans = json["spans"].as_array().unwrap();
+        assert_eq!(nodes.len(), spans.len(), "{text}");
+        let expected_lead = ["  ", "  └── ", "      └── "];
+        for ((line, span), lead) in nodes.iter().zip(spans).zip(expected_lead) {
+            let rest = line
+                .strip_prefix(lead)
+                .unwrap_or_else(|| panic!("{line:?} under {lead:?}"));
+            let words: Vec<&str> = rest.split("  ").collect();
+            let mut want = vec![
+                span["name"].as_str().unwrap(),
+                span["kind"].as_str().unwrap(),
+            ];
+            if let Some(service) = span["service"].as_str() {
+                want.push(service);
+            }
+            assert_eq!(words[..want.len()], want[..], "{line}");
+            let (ns, error) = duration_ns(words[want.len()]);
+            assert!(
+                (ns - span["duration_ns"].as_f64().unwrap()).abs() <= error,
+                "{line}"
+            );
+            assert_eq!(words[want.len() + 1], span["status_code"].as_str().unwrap());
+            let mut tail: Vec<String> = Vec::new();
+            if let Some(status) = span["http_status"].as_u64() {
+                tail.push(format!("HTTP {status}"));
+            }
+            if let Some(revision) = span["revision"].as_str() {
+                tail.push(format!("revision {revision}"));
+            }
+            assert_eq!(words[want.len() + 2..], tail[..], "{line}");
+        }
+        let root = &spans[0];
+        assert_eq!(field(&text, "│   message"), root["status_message"].as_str());
+        let exception = &root["exceptions"][0];
+        assert_eq!(
+            field(&text, "│   exception").unwrap(),
+            format!(
+                "{}: {}",
+                exception["type"].as_str().unwrap(),
+                exception["message"].as_str().unwrap()
+            )
+        );
+        assert!(next_commands(&text).is_empty(), "{text}");
+    }
+
+    #[test]
+    fn hidden_characters_that_the_app_wrote_never_reach_the_terminal() {
+        let mut root = failing_root();
+        root["name"] = json!(HOSTILE);
+        root["service"] = json!(HOSTILE);
+        root["status_message"] = json!(HOSTILE);
+        root["events"] = events(&[(Some(HOSTILE), Some(HOSTILE))]);
+        let imbh = FakeImbh::serving(vec![root, row(1)]);
+
+        let output = run(&with_output(&args(Some(&imbh.url), TRACE), "text"));
+
+        assert_eq!(output.status.code(), Some(0));
+        let text = text_stdout(&output);
+        assert!(
+            !text.contains('\u{1b}') && !text.contains('\u{202e}'),
+            "{text}"
+        );
+        assert_eq!(text.matches(HOSTILE_SHOWN).count(), 5, "{text}");
+        assert_eq!(text.lines().count(), 6, "{text}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(stderr, format!("revgate: trace {TRACE}: 2 spans\n"));
+    }
+
+    #[test]
+    fn a_trace_that_is_not_found_says_so_with_exit_6() {
+        let imbh = FakeImbh::serving(Vec::new());
+
+        let (output, json, text) = both(&args(Some(&imbh.url), TRACE));
+
+        assert_eq!(output.status.code(), Some(6));
+        assert_eq!(
+            text.lines().next().unwrap(),
+            format!(
+                "NOT FOUND  the trace store holds no span of trace {}",
+                json["trace_id"].as_str().unwrap()
+            )
+        );
+    }
+
+    #[test]
+    fn a_missing_trace_id_names_the_commands_that_find_one() {
+        let output = run(&["trace".to_owned(), "--output".to_owned(), "text".to_owned()]);
+
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            stderr.contains("tip: `revgate compare` names failed traces in its evidence"),
+            "{stderr}"
+        );
+    }
+}
