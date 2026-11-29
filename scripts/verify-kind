@@ -328,6 +328,9 @@ journeys() {
 	run="$id-$suffix"
 	mkdir -p "$root/$id"
 	baseline="$(roll 0 1)"
+	revisions_run="kind-revisions-$suffix"
+	mkdir -p "$root/kind-revisions"
+	send_requests "$root/kind-revisions" "$revisions_run" 20 before
 	node_kubectl --namespace demo patch deployment checkout --type merge --patch '{"spec":{"minReadySeconds":3600,"progressDeadlineSeconds":3700}}' >/dev/null
 	node_kubectl --namespace demo set env deployment/checkout FAIL_PERCENT=10 ROLLOUT=3 >/dev/null
 	tries=0
@@ -365,6 +368,7 @@ journeys() {
 		sleep 0.25
 	done
 	describe_state "paused mid-rollout: $baseline and $candidate both answered /healthz through the checkout Service"
+	send_requests "$root/kind-revisions" "$revisions_run" 40 during
 	send_requests "$root/$id" "$run" 200 requests
 	if $traffic wait "$imbh_url" "$run" 200 >"$root/$id/stored.txt" &&
 		$traffic resend "$imbh_url" "$run" 20 >>"$root/$id/stored.txt" &&
@@ -380,6 +384,27 @@ journeys() {
 			echo "FAIL  imbhd did not hold the 200 spans of the run, then 220 after the resend"
 		} >"$root/$id/check.txt"
 		record "$id" 1 "$root/$id"
+	fi
+	dir="$root/kind-revisions"
+	node_kubectl --namespace demo get replicasets --selector app=checkout --no-headers \
+		--output 'custom-columns=HASH:.metadata.labels.pod-template-hash,REVISION:.metadata.annotations.deployment\.kubernetes\.io/revision,READY:.status.readyReplicas' \
+		>"$dir/replicasets.txt"
+	if $traffic wait "$imbh_url" "$revisions_run" 60 >"$dir/stored.txt"; then
+		printf "revgate revisions --imbh-url %s --namespace demo --deployment checkout --run-id '%s' --route 'GET /checkout' --timeout 30s\n" \
+			"$imbh_url" "$revisions_run" >"$dir/command.txt"
+		"$bin" revisions --imbh-url "$imbh_url" --namespace demo --deployment checkout --run-id "$revisions_run" \
+			--route 'GET /checkout' --timeout 30s >"$dir/stdout.json" 2>"$dir/stderr.txt" && revisions_status=0 || revisions_status=$?
+		echo "$revisions_status" >"$dir/exit-code.txt"
+		$traffic revisions "$imbh_url" "$revisions_run" --route 'GET /checkout' --report "$dir/stdout.json" \
+			--exit-code "$dir/exit-code.txt" --order "$baseline,$candidate" --replicasets "$dir/replicasets.txt" \
+			"$dir/before.jsonl" "$dir/during.jsonl" >"$dir/check.txt" && verdict_status=0 || verdict_status=$?
+		record kind-revisions "$verdict_status" "$dir"
+	else
+		{
+			cat "$dir/stored.txt"
+			echo "FAIL  imbhd did not hold the 60 spans of $revisions_run"
+		} >"$dir/check.txt"
+		record kind-revisions 1 "$dir"
 	fi
 	restore_rollout
 	node_kubectl --namespace demo rollout status deployment/checkout --timeout=180s >>"$rollouts"

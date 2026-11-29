@@ -1,4 +1,4 @@
-import argparse, importlib.util, json, os, pathlib, subprocess, sys, time, urllib.error, urllib.request
+import argparse, datetime, importlib.util, json, os, pathlib, subprocess, sys, time, urllib.error, urllib.request
 
 ROUTE = "GET /checkout"
 EXIT_CODES = {"pass": 0, "regression": 1, "inconclusive": 3}
@@ -203,6 +203,77 @@ def attributes(args):
     return checks.finish()
 
 
+def rfc_3339(nanos):
+    seconds, fraction = divmod(nanos, 1_000_000_000)
+    moment = datetime.datetime(1970, 1, 1) + datetime.timedelta(seconds=seconds)
+    return moment.strftime("%Y-%m-%dT%H:%M:%S") + f".{fraction:09d}Z"
+
+
+def stored_revisions(imbh_url, run_id, route):
+    revision = "json_get_str(resource, 'k8s.pod.label.pod-template-hash')"
+    span = "concat(hex(trace_id), hex(span_id))"
+    status = "json_get_num(attributes, 'http.response.status_code')"
+    where = (f"kind = 'SERVER' AND json_get_str(resource, 'k8s.namespace.name') = 'demo' "
+             f"AND json_get_str(resource, 'k8s.deployment.name') = 'checkout' "
+             f"AND json_get_str(attributes, 'revgate.run_id') = {sql_literal(run_id)}")
+    if route is not None:
+        where += f" AND name = {sql_literal(route)}"
+    rows = query(imbh_url, f"SELECT {revision} AS revision, count(*) AS stored, count(DISTINCT {span}) AS observed, "
+                           f"count(DISTINCT CASE WHEN {status} >= 500 AND {status} < 600 THEN {span} END) AS http_5xx, "
+                           "min(arrow_cast(start_time, 'Int64')) AS first_ns, max(arrow_cast(start_time, 'Int64')) AS last_ns "
+                           f"FROM spans WHERE {where} GROUP BY {revision}")
+    return {row["revision"]: row for row in rows}
+
+
+def revisions(args):
+    checks = Checks()
+    report = json.load(open(args.report))
+    exit_code = int(open(args.exit_code).read())
+    listed = report.get("revisions", [])
+    order = [entry.get("revision") for entry in listed]
+    checks.expect(report.get("status") == "ok", f"status is {report.get('status')}, want ok")
+    checks.expect(exit_code == 0, f"exit code is {exit_code}, want 0")
+    checks.expect(order == args.order, f"revisions are {order}, want {args.order}, oldest first")
+    stored = stored_revisions(args.imbh_url, args.run_id, args.route)
+    checks.expect(sorted(stored) == sorted(order), f"imbhd groups the spans into {sorted(stored)}, revgate lists {sorted(order)}")
+    for entry in listed:
+        row = stored.get(entry.get("revision"), {})
+        got = {key: entry.get(key) for key in ("observed", "http_5xx", "first_seen", "last_seen")}
+        want = {"observed": row.get("observed"), "http_5xx": row.get("http_5xx"),
+                "first_seen": rfc_3339(row["first_ns"]) if "first_ns" in row else None,
+                "last_seen": rfc_3339(row["last_ns"]) if "last_ns" in row else None}
+        checks.expect(got == want, f"{entry.get('revision')}: revgate reports {json.dumps(got)}, "
+                                   f"imbhd computes {json.dumps(want)} from {row.get('stored')} stored rows")
+        if args.resent is not None:
+            resent = (row.get("stored") or 0) - (row.get("observed") or 0)
+            checks.expect(resent == args.resent, f"{entry.get('revision')}: imbhd holds {resent} resent rows, want {args.resent}")
+    firsts = [entry.get("first_seen") for entry in listed]
+    checks.expect(firsts == sorted(firsts), f"first_seen is in ascending order: {firsts}")
+    for item in args.expect:
+        revision, counts = item.split("=")
+        observed, http_5xx = (int(n) for n in counts.split(":"))
+        entry = next((e for e in listed if e.get("revision") == revision), {})
+        checks.expect(entry.get("observed") == observed and entry.get("http_5xx") == http_5xx,
+                      f"{revision}: revgate observed {entry.get('observed')}, http_5xx {entry.get('http_5xx')}; want {observed}, {http_5xx}")
+    if args.logs:
+        sender = tally(read_log(args.logs))
+        for revision, seen in sorted(sender.items()):
+            entry = next((e for e in listed if e.get("revision") == revision), {})
+            checks.expect(entry.get("observed") == seen["observed"] and entry.get("http_5xx") == seen["http_5xx"],
+                          f"{revision}: revgate observed {entry.get('observed')}, http_5xx {entry.get('http_5xx')}; "
+                          f"sender observed {seen['observed']}, http_5xx {seen['http_5xx']}")
+    if args.replicasets:
+        ready = []
+        for line in open(args.replicasets):
+            fields = line.split()
+            if len(fields) == 3 and fields[2].isdigit() and int(fields[2]) > 0:
+                ready.append((int(fields[1]), fields[0]))
+        by_revision = [replicaset for _, replicaset in sorted(ready)]
+        checks.expect(order == by_revision, f"revgate lists {order}, kubectl lists the ReplicaSets with ready Pods "
+                                            f"by deployment.kubernetes.io/revision as {by_revision}")
+    return checks.finish()
+
+
 def main():
     parser = argparse.ArgumentParser(description="Drive the checkout app on kind and compare what the sender saw with revgate.")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -256,6 +327,19 @@ def main():
     p.add_argument("--revisions", required=True, type=lambda value: value.split(","), help="comma-separated pod-template-hash values")
     p.add_argument("logs", nargs="+")
     p.set_defaults(func=attributes)
+
+    p = commands.add_parser("revisions", help="compare a revgate revisions report with imbhd, the sender logs, and the ReplicaSets")
+    p.add_argument("imbh_url")
+    p.add_argument("run_id")
+    p.add_argument("--report", required=True)
+    p.add_argument("--exit-code", required=True)
+    p.add_argument("--route")
+    p.add_argument("--order", required=True, type=lambda value: value.split(","), help="comma-separated hashes, oldest first")
+    p.add_argument("--expect", action="append", default=[], help="<hash>=<count>:<5xx>")
+    p.add_argument("--resent", type=int, help="rows that imbhd holds twice for each revision")
+    p.add_argument("--replicasets", help="file of HASH REVISION READY lines from kubectl")
+    p.add_argument("logs", nargs="*")
+    p.set_defaults(func=revisions)
 
     args = parser.parse_args()
     sys.exit(args.func(args) or 0)
