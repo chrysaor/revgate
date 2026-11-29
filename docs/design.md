@@ -848,6 +848,10 @@ A ninth journey, `kind-revisions-cluster`, runs `revisions --cluster` on the sam
 
 A tenth journey, `kind-send`, uses `revgate send` and no other sender on the same paused rollout. It sends 100 requests of `GET /checkout?i=50`, which both revisions answer with 200, and 100 of `GET /checkout?i=5` with `--concurrency 4`, which the candidate with `FAIL_PERCENT=10` answers with 500. `compare` with the smaller `answered` of the two revisions as `--expected-per-revision` must report `regression`. The journey checks that `imbhd` stores one span per answered request of each revision with the 5xx count of `send`, that `compare` counts the same, and that the `evidence` of `compare` is the first three candidate trace IDs that `send` printed. On 2026-11-29 on Kubernetes 1.37.0, kube-proxy sent 135 of the 200 requests to the baseline and 65 to the candidate, `imbhd` stored exactly those spans with the 36 failures that `send` counted, and `compare` reported `regression` with `--expected-per-revision 65`.
 
+The `kind-example-` journeys run `examples/rollout/deployment.sh` as it is written, with the `kubectl` and the `jq` of the host and the kubeconfig that kind writes. The script holds the rollout with the same `minReadySeconds` of 3600 and `kubectl rollout pause`, and `examples/rollout/judge.sh` probes, sends with `revgate send`, and judges with `compare`. `kind-example-continued` must end with exit code 0 and the candidate on every Pod, `kind-example-undone` with exit code 1 and the baseline on every Pod after `kubectl rollout undo`, and `kind-example-held` with exit code 3 and the rollout still paused with both revisions, because `compare` reports `query_failed` for an `imbhd` URL at a closed port. Each must set `minReadySeconds` and `progressDeadlineSeconds` back to 0 and 600. [Gate a rollout](rollouts.md) explains the script.
+
+The `kind-argo-rollouts-` journeys install Argo Rollouts v1.10.2 and run the Rollout `checkout-canary` of `deploy/kind/argo-rollouts.yaml`, whose analysis step runs `judge.sh` as a Job from an image built from `examples/rollout/argo-rollouts/Dockerfile`. A pass must promote the canary, and a regression and a `query_failed` must abort the Rollout and keep the stable revision.
+
 `tests/` runs these four rows against a fake `imbhd`, and `scripts/verify all` runs the first three against a real `imbhd` with spans that a script sends. `scripts/verify all` also runs `send` against a stand-in app that answers as two revisions and posts the SERVER span of each request to `imbhd`, then judges the run with `compare` and checks the same counts as `kind-send`.
 
 ### What `scripts/verify-kind all` confirmed
@@ -863,6 +867,26 @@ On 2026-11-29 the test passed on Kubernetes 1.37.0 (`kindest/node:v1.37.0@sha256
 - On 1.35.8, 200 requests sent right after the EndpointSlice listed the new Pod as ready all reached the old Pods. kube-proxy routes to a new endpoint some time after the EndpointSlice lists it.
 - A Deployment rejects `minReadySeconds` that is not smaller than `progressDeadlineSeconds`.
 - During the paused rollout the sender saw splits such as 138 and 62 requests, and `compare` reported the same tallies with the resent spans counted once.
+
+On 2026-11-29 on Kubernetes 1.37.0, with `kubectl` 1.32.1 on the host, the example journeys confirmed these facts about `kubectl`:
+
+- `kubectl rollout undo` of a paused Deployment exits 1 with `you cannot rollback a paused deployment; resume it first with 'kubectl rollout resume' and try again`.
+- `kubectl rollout pause` of a paused Deployment exits 1 with `is already paused`, and `kubectl rollout resume` of a Deployment that is not paused exits 1 with `is not paused`.
+- `kubectl rollout status` of a paused Deployment whose rollout has finished exits 0.
+- A change of the template of a paused Deployment creates no ReplicaSet. Ten seconds after `kubectl set env`, the Deployment still had no ReplicaSet for the new template.
+- With `minReadySeconds` raised to 3600 and a baseline whose Pods were a few minutes old, the change gave 3 ready and 0 available replicas and the condition `Available=False` with the reason `MinimumReplicasUnavailable`. The probes of the example journeys still reached both revisions through the Service during such a hold, because an endpoint follows the readiness of a Pod and not `minReadySeconds`.
+- `.spec.minReadySeconds` of 0 is absent from the object, so `--output jsonpath='{.spec.minReadySeconds}'` prints nothing.
+- With `minReadySeconds` at 3600, `kubectl rollout resume` and then `kubectl rollout undo --to-revision` of the baseline brought back the baseline on both Pods and scaled the candidate to 0 once the fields were set back.
+- On macOS, `/bin/sh` is bash 3.2. With `set -e`, `VAR=value ./script && status=0 || status=$?` gave `status` 1, not 126, for a script without its execute bit. dash gave 126. The example therefore acts only when the exit code and the `status` of the report agree.
+
+On the same cluster, Argo Rollouts v1.10.2 confirmed these:
+
+- `kubectl apply` of its `install.yaml` fails for the CRDs `rollouts.argoproj.io` and `analysisruns.argoproj.io` with `metadata.annotations: Too long: may not be more than 262144 bytes`. `kubectl apply --server-side` installs them.
+- A Pod of a Rollout carries `rollouts-pod-template-hash` and no `pod-template-hash`. The Downward API value `metadata.labels['rollouts-pod-template-hash']` equals the `podTemplateHashValue` of `Stable` and `Latest` that the analysis arguments receive.
+- A `setWeight: 50` step on 2 replicas with `maxSurge: 1` and `maxUnavailable: 0` and no traffic routing ran 1 stable and 1 canary Pod behind one Service. 200 requests split 100 to 100 on one run and 89 to 111 on another.
+- A Job that exits 1 makes the metric `Failed`, and with `failureLimit: 0` the Rollout aborts: the canary ReplicaSet goes to 0, the stable one back to 2, the phase is `Degraded`, `status.abort` is true, and `status.currentPodHash` stays the hash of the canary template.
+- The phase is `Degraded` before the abort has finished. On Kubernetes 1.35.8, a Rollout that was `Degraded` with 2 ready replicas still had 1 Pod of the canary, while the stable ReplicaSet scaled from 1 to 2. The journeys wait until `status.updatedReplicas` is 0 as well.
+- A Job that exits 3, after `compare` reported `query_failed`, makes the metric `Failed` as well, and the Rollout aborts the same way. No run of these journeys gave a metric that was `Inconclusive`.
 
 ## Production sampling
 

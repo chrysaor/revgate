@@ -1,0 +1,53 @@
+apiVersion: argoproj.io/v1alpha1
+kind: AnalysisTemplate
+metadata:
+  name: revgate
+spec:
+  args:
+    - name: namespace
+    - name: deployment
+    - name: route
+    - name: app-url
+    - name: imbh-url
+    - name: baseline
+    - name: candidate
+    - name: requests
+      value: "200"
+    - name: max-delta-pp
+      value: "5"
+  metrics:
+    - name: revgate
+      failureLimit: 0
+      provider:
+        job:
+          spec:
+            backoffLimit: 0
+            activeDeadlineSeconds: 600
+            template:
+              spec:
+                restartPolicy: Never
+                containers:
+                  - name: judge
+                    image: revgate-judge:local
+                    imagePullPolicy: IfNotPresent
+                    env:
+                      - name: NAMESPACE
+                        value: "{{args.namespace}}"
+                      - name: DEPLOYMENT
+                        value: "{{args.deployment}}"
+                      - name: ROUTE
+                        value: "{{args.route}}"
+                      - name: APP_URL
+                        value: "{{args.app-url}}"
+                      - name: REVGATE_IMBH_URL
+                        value: "{{args.imbh-url}}"
+                      - name: BASELINE
+                        value: "{{args.baseline}}"
+                      - name: CANDIDATE
+                        value: "{{args.candidate}}"
+                      - name: REQUESTS
+                        value: "{{args.requests}}"
+                      - name: MAX_DELTA_PP
+                        value: "{{args.max-delta-pp}}"
+                      - name: REPORT_DIR
+                        value: /tmp/revgate

@@ -26,7 +26,8 @@ report "comments in scripts and configuration:" \
 		scripts/*.sh scripts/*.py scripts/verify scripts/verify-kind Cargo.toml deny.toml .cargo/mutants.toml \
 		examples/checkout/Cargo.toml examples/checkout/Dockerfile examples/checkout/.dockerignore deploy/kind/*.yaml \
 		examples/spring-boot/Dockerfile examples/spring-boot/.dockerignore examples/spring-boot/.gitignore \
-		examples/spring-boot/collector.yaml \
+		examples/spring-boot/collector.yaml examples/rollout/*.sh examples/rollout/argo-rollouts/*.yaml \
+		examples/rollout/argo-rollouts/Dockerfile .dockerignore \
 		.github/workflows/*.yml .github/dependabot.yml .github/ISSUE_TEMPLATE/*.yml || true)"
 
 [ "$fail" -eq 0 ] && echo "no comments: PASS"

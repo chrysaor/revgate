@@ -10,6 +10,8 @@ The tool stays small by default: it reads traces and needs no cluster access. Wh
 
 The project is at an early stage. `compare`, `revisions`, `doctor`, `trace`, and `send` pass their tests against a fake `imbhd`, against a real `imbhd` 0.9.0 and a real ClickHouse behind a real Collector with spans that a script sends, and on kind clusters with Kubernetes 1.37.0 and 1.35.8, where a sample app on a real Deployment records the spans during rolling updates. See [the design](docs/design.md), [the architecture](docs/architecture.md), and [the tests](docs/testing.md).
 
+`revgate` does not pause or resume a rollout. [Gate a rollout](docs/rollouts.md) shows the whole check, from `kubectl rollout pause` to the verdict and `kubectl rollout resume` or `kubectl rollout undo`, with [scripts](examples/rollout) for a Deployment and for an Argo Rollouts analysis step that the kind test runs as they are written, and a note on Argo CD.
+
 At a terminal, `revgate compare` prints the verdict first and ends with the command to run next. This is the report of a run on kind, where the candidate failed 10 of 100 requests:
 
 ```text
@@ -67,7 +69,7 @@ A rollout that finishes is not a rollout that works. `kubectl rollout status` re
 2. Send test requests with a run ID that no other run uses, with `revgate send` or a sender of your own. The app, or a Collector in front of it, copies the ID to the span attribute `revgate.run_id`.
 3. Run `revgate revisions` to read the two revisions that served the run.
 4. Run `revgate compare` with the two revisions and the fewest spans you expect from each.
-5. Act on the exit code. Continue the rollout on 0, roll back on 1, and treat every other code as no answer.
+5. Act on the exit code. Continue the rollout on 0, roll back on 1, and treat every other code as no answer. [Gate a rollout](docs/rollouts.md) does all five steps with a script.
 
 `revgate` polls IMBH until both revisions report at least `--expected-per-revision` spans or `--timeout` is near. It then compares the 5xx rates:
 
