@@ -4,6 +4,8 @@ This file lists the notable changes in each release. The format follows [Keep a 
 
 ## Unreleased
 
+## 0.2.0 - 2026-11-29
+
 ### Added
 
 - `revisions` lists the `pod-template-hash` values of a Deployment from its SERVER spans in IMBH, oldest first, with the spans observed, the 5xx responses, and the first and the last start time of each. It takes the optional filters `--run-id` and `--route`, sends one query, and calls no Kubernetes API. `schema revisions` prints the JSON Schema of its output, `schema/revisions.v1.json`.
@@ -17,11 +19,12 @@ This file lists the notable changes in each release. The format follows [Keep a 
 - `trace <trace-id>` prints the spans of one trace from IMBH, such as a trace ID from the `evidence` of `compare`, with the kind, service, start time, duration, status, HTTP status, revision, and the type and message of each exception event. It keeps at most 64 spans, the failing spans first, at most 4 exceptions per span, 256 bytes of a name, and 1024 bytes of a message, and says when it left something out. The text that the app wrote is untrusted and stays inside JSON strings, with control and bidirectional formatting characters replaced by U+FFFD. A trace without spans is `not_found` with exit code 6. `schema trace` prints the JSON Schema of its output, `schema/trace.v1.json`.
 - The sample app records an `exception` event and the status `Error` on every request that it fails on purpose.
 - `scripts/verify all` and `scripts/verify-kind all` check `trace` against a real `imbhd` 0.9.0 and against a failed request of the sample app on kind.
+- `scripts/tests-since.sh <tag>` lists the tests and the journeys added, removed, or renamed since a tag, and the release steps include a review of them.
 
 ### Changed
 
 - `compare` selects `json_get_num(attributes, 'http.response.status_code')` in place of the whole `attributes` JSON text of each span, so the `imbhd` response no longer grows with the other attributes. A status that `json_get_num` reads as a whole number now counts even when the app recorded it as a float such as `500.0` or as a string such as `"500.0"` or `"5e2"`. Those used to be a query failure. A numeric string such as `"500"` counts as before.
-- `--max-delta-pp` is a plain decimal: digits, optionally followed by a point and 1 to 9 digits. `1e2`, `+5`, `.5`, `5.`, `-0`, `NaN`, and `inf` are argument errors with exit code 2. `-0` used to be accepted and reported as `-0.0`.
+- `--max-delta-pp` is a plain decimal: digits, optionally followed by a point and 1 to 9 digits. `1e2`, `+5`, `.5`, `5.`, `-0`, `NaN`, and `inf` are argument errors with exit code 2. A value whose digits without the point do not fit in a `u64` is an argument error too. `--max-delta-pp=-0` used to be accepted and reported as `-0.0`.
 
 ### Fixed
 
