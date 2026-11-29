@@ -624,6 +624,35 @@ fn an_attribute_name_outside_the_rule_is_an_argument_error_with_exit_2() {
 }
 
 #[test]
+fn a_captured_request_header_is_not_a_run_id_attribute_because_it_holds_a_list() {
+    let imbh = FakeImbh::serving(Vec::new());
+    for name in [
+        "http.request.header.x-revgate-run-id",
+        "http.request.header.x_revgate_run_id",
+    ] {
+        let mut args = base_args(Some(&imbh.url));
+        args.extend(["--run-id-attribute".to_owned(), name.to_owned()]);
+
+        let output = run(&args);
+
+        assert_eq!(output.status.code(), Some(2), "{name}");
+        assert!(output.stdout.is_empty(), "{name}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            stderr.contains("holds a list of strings")
+                && stderr.contains("transform processor of the Collector"),
+            "{stderr}"
+        );
+    }
+    let mut args = base_args(Some(&imbh.url));
+    args.extend([
+        "--status-attribute".to_owned(),
+        "http.request.header.status".to_owned(),
+    ]);
+    assert_eq!(run(&args).status.code(), Some(3));
+}
+
+#[test]
 fn a_missing_status_names_the_status_attribute_that_the_flag_chose() {
     let mut spans = rows(BASELINE, 100, |_| false);
     spans.extend(rows(CANDIDATE, 99, |_| false));
