@@ -4,9 +4,16 @@ This file lists the notable changes in each release. The format follows [Keep a 
 
 ## Unreleased
 
+### Added
+
+- The cargo feature `kubernetes`, off by default, adds a Kubernetes mode to `revisions`. `--cluster` or `REVGATE_CLUSTER` reads the Deployment and its ReplicaSets from the Kubernetes API with the `kube` crate, with the current kubeconfig context, the context of `--kube-context`, or the service account of the Pod. Each revision gets a `replica_set` object with the `deployment.kubernetes.io/revision` number, the replicas, and the ready replicas of its ReplicaSet, or `null` when the ReplicaSet is gone, and `without_spans` lists the ReplicaSets that served no span. The mode sends two GET requests and writes nothing to the cluster. A failure to read the cluster is the new status `cluster_failed` with exit code 7. `schema/revisions.v1.json` describes both outputs.
+- A build without the `kubernetes` feature rejects `--cluster` and `REVGATE_CLUSTER` with exit code 2. Without the mode, no command reads a kubeconfig or connects to an API server, and a contract test proves it in both builds.
+- `scripts/check.sh` lints and tests the build with the `kubernetes` feature, cargo-mutants tests that build, and the journey `kind-revisions-cluster` of `scripts/verify-kind` compares `revisions --cluster` with the ReplicaSets that `kubectl` reads.
+
 ### Changed
 
 - The build needs Rust 1.95 or later. It needed 1.85. The prebuilt archives of a release need no Rust.
+- `deny.toml` allows `Apache-2.0 WITH LLVM-exception`, the license of `ar_archive_writer`, a build dependency of the `kubernetes` feature that does not reach the binary.
 
 ## 0.2.0 - 2026-11-29
 

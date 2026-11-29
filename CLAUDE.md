@@ -24,8 +24,9 @@ Light for those who want it light, and full support for MCP clients and automate
 
 `docs/architecture.md` explains the structure: a functional core and an imperative shell. `scripts/check-architecture.sh` enforces it.
 
-- The core is `src/domain.rs`, `src/verdict.rs`, `src/diagnosis.rs`, `src/report.rs`, and `src/trace.rs`. It imports no shell module and does no I/O: no `clap`, no `ureq`, no clock, no print macro.
-- The shell is `src/cli.rs`, `src/imbh.rs`, and `src/main.rs`.
+- The core is `src/domain.rs`, `src/verdict.rs`, `src/diagnosis.rs`, `src/report.rs`, and `src/trace.rs`. It imports no shell module and does no I/O: no `clap`, no `ureq`, no `kube`, no `tokio`, no clock, no print macro.
+- The shell is `src/cli.rs`, `src/imbh.rs`, `src/cluster.rs`, and `src/main.rs`.
+- `src/cluster.rs` is the Kubernetes API boundary, built only with the `kubernetes` feature. It reads the Deployment and its ReplicaSets with two GET requests and turns them into domain types in one pure function. Without `--cluster` or `REVGATE_CLUSTER`, no code path reaches it.
 - `src/cli.rs` is the argument boundary. It parses and validates once and builds the types in `src/domain.rs`. Code past it does not validate again.
 - `src/imbh.rs` is the IMBH boundary. It builds the SQL, calls `POST /api/query`, parses rows, and counts each `(trace_id, span_id)` once.
 - `src/report.rs` owns the JSON output and the one mapping from status to exit code.
@@ -36,7 +37,7 @@ Light for those who want it light, and full support for MCP clients and automate
 
 - stdout carries one JSON object. Progress goes to stderr.
 - The command never prompts and ends within `--timeout`.
-- Exit codes: 0 `pass` or `ok`, 1 `regression` or `checks_failed`, 2 argument error, 3 `inconclusive`, 4 `query_failed`, 5 report not written, 6 `not_found`.
+- Exit codes: 0 `pass` or `ok`, 1 `regression` or `checks_failed`, 2 argument error, 3 `inconclusive`, 4 `query_failed`, 5 report not written, 6 `not_found`, 7 `cluster_failed`.
 - Compare rates from the integer counts. Two rounded percentages subtracted in `f64` misjudge an increase that equals the allowance.
 - Values from arguments reach SQL. The domain types restrict their characters. Do not build SQL from a raw string.
 - Text that the app under test wrote in a span is untrusted. Keep it inside JSON strings, bounded and with hidden characters replaced, as `src/trace.rs` does. Never print it to stderr or put it in an error message.
@@ -52,7 +53,7 @@ Light for those who want it light, and full support for MCP clients and automate
 `docs/testing.md` explains each test layer, what it proves, and where a new test goes.
 
 - A change starts with a failing test. Run it, see it fail for the expected reason, then change the code. Do not weaken a test to make it pass.
-- Run `scripts/check.sh` before you claim that a change works.
+- Run `scripts/check.sh` before you claim that a change works. It checks the default build, the build with the `kubernetes` feature, and the build without TLS.
 - Run `scripts/mutants.sh` before you claim that the tests cover a change. The rule is zero missed mutants. Kill a missed mutant with a test. Exclude only an equivalent mutant, in `.cargo/mutants.toml`, with its reason in `docs/testing.md`.
 - Use the `verify-revgate` skill (`.claude/skills/verify-revgate/SKILL.md`) to prove behavior against a real `imbhd`. Its `features/` directory maps what a user can do.
 - A change to a verdict rule starts as a unit test or a property in `src/verdict.rs`.

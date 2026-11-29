@@ -13,11 +13,14 @@
 - `revisions-reject-injected-run-id` exits 2 with empty stdout for a run ID with a quote.
 - `schema-revisions` prints the bytes of `schema/revisions.v1.json`.
 - `kind-revisions` on kind lists the two revisions of a paused rollout, the one that served first first, with the hashes and the order of the ReplicaSets that have ready Pods, and with the tallies that the sender saw.
+- `kind-revisions-cluster` on kind runs the same query with `--cluster` and a build with the `kubernetes` feature. Each revision keeps the fields of `kind-revisions` and gains the `replica_set` that `kubectl` reads, both revisions of the rollout have ready replicas, and `without_spans` lists the ReplicaSets of the earlier journeys.
+- `tests/cluster.rs` and `tests/revisions.rs` cover the mode against a fake API server: exit code 7, `REVGATE_CLUSTER`, `--kube-context`, the timeout, and that no command connects to the cluster without the mode. They run in `scripts/check.sh`, not in `scripts/verify`.
 
 ## How to get to it (user POV)
 
 - Run `revgate revisions --namespace demo --deployment checkout --run-id smoke-42 --route 'GET /checkout'`. `--run-id` and `--route` are optional.
 - Run `revgate schema revisions`.
+- With a build that has the `kubernetes` feature, add `--cluster`, and optionally `--kube-context <name>`.
 
 ## Driving it with scripts/verify
 
@@ -27,7 +30,7 @@ Preconditions:
 
 - **Every journey.** Run `scripts/verify journeys`. The lines `PASS  revisions-oldest-first` through `PASS  schema-revisions` appear. `check.txt` in `revisions-oldest-first` and `revisions-every-route` holds one `ok` line per comparison with `imbhd`.
 - **By hand.** Run `scripts/verify send by-hand bbbbbbbbbb:10:0`, wait a second, run `scripts/verify send by-hand aaaaaaaaaa:10:2`, then `scripts/verify revisions -- --namespace demo --deployment checkout --run-id by-hand --route 'GET /checkout'`. `bbbbbbbbbb` comes first with `"observed":10`, and `aaaaaaaaaa` has `"http_5xx":2`.
-- **On kind.** Run `scripts/verify-kind journeys`. The line `PASS  kind-revisions` appears. `replicasets.txt` in `kind-revisions` lists every ReplicaSet with its hash, its `deployment.kubernetes.io/revision`, and its ready Pods at the moment of the query.
+- **On kind.** Run `scripts/verify-kind journeys`. The lines `PASS  kind-revisions` and `PASS  kind-revisions-cluster` appear. `check.txt` in `kind-revisions-cluster` holds one `ok` line per ReplicaSet comparison. `replicasets.txt` in `kind-revisions` lists every ReplicaSet with its hash, its `deployment.kubernetes.io/revision`, and its ready Pods at the moment of the query.
 
 ## Gotchas
 

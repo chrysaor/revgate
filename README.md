@@ -85,6 +85,36 @@ revgate revisions \
 
 Print the JSON Schema of the output with `revgate schema revisions`. The same schema is in [`schema/revisions.v1.json`](schema/revisions.v1.json).
 
+### Add what the cluster knows
+
+The Kubernetes mode is a cargo feature that is off by default. The release archives and a plain `cargo install` leave it out. Build it with:
+
+```sh
+cargo install revgate --locked --features kubernetes
+```
+
+`revisions --cluster`, or `REVGATE_CLUSTER=1`, then also reads the Deployment and its ReplicaSets from the Kubernetes API, with the current kubeconfig context or with the service account when revgate runs in a Pod. `--kube-context <name>` picks another context. Each revision gets the `deployment.kubernetes.io/revision` number of its ReplicaSet, its replicas, and its ready replicas, and `without_spans` lists the ReplicaSets of the Deployment that served no span of the run:
+
+```json
+{
+	"schema_version": 1,
+	"status": "ok",
+	"revisions": [
+		{"revision": "64b8d95f77", "observed": 100, "http_5xx": 0, "first_seen": "2026-11-29T02:54:07.224467000Z", "last_seen": "2026-11-29T02:54:09.731052000Z", "replica_set": {"revision": 4, "replicas": 2, "ready_replicas": 2}},
+		{"revision": "75bc9649b6", "observed": 100, "http_5xx": 10, "first_seen": "2026-11-29T02:55:12.008113000Z", "last_seen": "2026-11-29T02:55:14.940267000Z", "replica_set": {"revision": 5, "replicas": 1, "ready_replicas": 1}}
+	],
+	"without_spans": [
+		{"revision": "5d4f8c7b9a", "replica_set": {"revision": 3, "replicas": 0, "ready_replicas": 0}}
+	]
+}
+```
+
+- `replica_set` is `null` for a revision whose ReplicaSet the cluster no longer has.
+- The mode sends two GET requests and writes nothing. It needs `get` on `deployments` and `list` on `replicasets` in the namespace.
+- A Deployment that does not exist, a request that the API server refuses, and an API server that does not answer within `--timeout` give `"status":"cluster_failed"` and exit code 7. A failed IMBH query is still exit code 4, and revgate then does not contact the cluster.
+- A build without the feature rejects `--cluster` and `REVGATE_CLUSTER` with exit code 2.
+- Without `--cluster`, no command reads the kubeconfig or contacts the cluster, in either build.
+
 ## Compare two revisions
 
 ```sh

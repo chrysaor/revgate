@@ -10,12 +10,12 @@ This document explains how `revgate` is tested: what each layer proves, what it 
 | Dependency checks | `deny.toml` | `cargo deny check` | cargo-deny 0.20.2, network |
 | Unit tests | `mod tests` in `src/*.rs` | `cargo test --lib` | Rust |
 | Property tests | `mod properties` in `src/*.rs` | `cargo test --lib` | Rust |
-| Contract tests | `tests/compare.rs`, `tests/revisions.rs`, `tests/doctor.rs`, `tests/common/mod.rs` | `cargo test --tests` | Rust |
+| Contract tests | `tests/compare.rs`, `tests/revisions.rs`, `tests/doctor.rs`, `tests/trace.rs`, `tests/cluster.rs`, `tests/common/mod.rs` | `cargo test --tests`, and `cargo test --tests --features kubernetes` for `tests/cluster.rs` | Rust |
 | Mutation tests | `.cargo/mutants.toml` | `scripts/mutants.sh` | cargo-mutants 27.1.0 |
 | Real `imbhd` | `scripts/verify` | `scripts/verify all` | Docker, Python 3, `openssl` |
 | Reproduction on kind | `scripts/verify-kind` | `scripts/verify-kind all` | Docker, Python 3, kind v0.33.0 |
 
-`scripts/check.sh` runs the static checks and the unit, property, and contract tests, and checks the build without TLS. CI runs every layer.
+`scripts/check.sh` runs the static checks and the unit, property, and contract tests in the default build and in the build with the `kubernetes` feature, and checks the build without TLS. CI runs every layer.
 
 ### Static checks
 
@@ -58,7 +58,7 @@ The fake can also listen behind TLS with rustls. The tests in `mod over_tls` cre
 
 `tests/trace.rs` also sends span text with quotes, line breaks, control characters, a bidirectional override, and 5000 bytes, and checks that the output stays one JSON object with that text inside its strings and that stderr does not show it.
 
-Nine tests measure wall time, eight in a build without TLS, because the contract says the command ends within `--timeout`. They are the only tests that depend on the speed of the machine. The first start of the binary in a test process took 300 to 350 ms on macOS on 2026-11-29, and later starts took 2 to 5 ms, so `run_with_env` runs `revgate --version` once before the first command that a test times. The tests of a slow `imbhd` use `--timeout 3s` and measure from the first request that the fake records, which leaves the whole closing reserve of 250 ms as margin. Prefer a request count or the stdout object to a clock in a new test.
+Nine tests measure wall time, eight in a build without TLS, because the contract says the command ends within `--timeout`. They are the only tests that depend on the speed of the machine. The first start of the binary in a test process took 300 to 350 ms on macOS on 2026-11-29, and later starts took 2 to 5 ms, so `common::warm_up` runs `revgate --version` once, and a test that measures time calls it before it starts the clock. The binary with the `kubernetes` feature is larger, and its first start made a test of 2 seconds take 2.5 seconds when the clock started first. The tests of a slow `imbhd` use `--timeout 3s` and measure from the first request that the fake records, which leaves the whole closing reserve of 250 ms as margin. Prefer a request count or the stdout object to a clock in a new test.
 
 ### Mutation tests
 
@@ -66,7 +66,7 @@ Nine tests measure wall time, eight in a build without TLS, because the contract
 
 `scripts/mutants.sh` checks the cargo-mutants version, fixes `PROPTEST_RNG_SEED` so that two runs test the same cases, and runs `cargo mutants`. It exits with 0 when every viable mutant is caught, 2 when a mutant is missed, and 3 when a test timed out. A mutant gets at least 240 seconds of test time. A mutant that breaks polling makes each contract test wait for its own `--timeout` of 10 seconds, and on a runner with two cores the 28 tests of `tests/compare.rs` then take longer than the 30 seconds that cargo-mutants allows by default. Extra arguments go to `cargo mutants`, such as `--file src/verdict.rs` or `--in-diff git.diff`. The results are in `mutants.out/`.
 
-The rule is zero missed mutants. A missed mutant is fixed by a test that fails on it. Only an equivalent mutant, which behaves like the original code, is excluded, in `.cargo/mutants.toml` and in [the list below](#excluded-mutants). cargo-mutants builds the default features, so a mutant in code that only the build without TLS compiles is also excluded when that build does not compile the mutant.
+The rule is zero missed mutants. A missed mutant is fixed by a test that fails on it. Only an equivalent mutant, which behaves like the original code, is excluded, in `.cargo/mutants.toml` and in [the list below](#excluded-mutants). `.cargo/mutants.toml` sets `features = ["kubernetes"]`, so cargo-mutants builds and tests the default features plus the Kubernetes mode, and mutates `src/cluster.rs` and the code behind `#[cfg(feature = "kubernetes")]`. The build without the feature compiles no code that the feature build leaves out: `cli.rs` rejects `--cluster` through the constant `cfg!(feature = "kubernetes")`, so the branch that rejects it is compiled, and mutated, in both builds. A mutant in code that only the build without TLS compiles is excluded when that build does not compile the mutant.
 
 Mutation tests prove that the tests notice a change in behavior. They do not prove that the behavior is right.
 
@@ -75,6 +75,14 @@ CI runs every mutant on every pull request and on `main`, in eight jobs that eac
 ### The build without TLS
 
 `scripts/check.sh` runs `cargo clippy --no-default-features` on every target and `cargo test --no-default-features --test compare without_tls`. The test proves that this build rejects `https://` and `--imbh-ca-file` with exit code 2 and says that it has no TLS support. The other contract tests use `http://` and run in the default build only.
+
+### The Kubernetes mode
+
+`scripts/check.sh` runs `cargo clippy` and `cargo test` once more with `--features kubernetes`. `tests/cluster.rs` compiles only in that build. It serves the Deployment and the ReplicaSet list from a fake API server on `http://127.0.0.1`, named in a kubeconfig that the test writes with a token user. It proves the joined report and its schema, that the command sends exactly two GET requests, `REVGATE_CLUSTER`, `--kube-context`, exit code 7 for a missing Deployment, a forbidden list, a malformed ReplicaSet, and an unreachable server, and that an API server that never answers and a credential plugin that never ends both stop within `--timeout`.
+
+`tests/revisions.rs` runs in both builds. `without_the_cluster_mode_no_command_connects_to_the_kubernetes_api` points a kubeconfig and `KUBERNETES_SERVICE_HOST` at a listener that counts connections, runs every command without the mode and with `REVGATE_CLUSTER` set to `0`, `false`, and the empty string, and requires zero connections. In the build without the feature, `without_kubernetes_support_the_cluster_mode_is_an_argument_error_with_exit_2` proves that `--cluster` and `REVGATE_CLUSTER=1` are argument errors that read neither IMBH nor the cluster. `run_with_env` removes `REVGATE_CLUSTER` and the in-cluster variables and points `KUBECONFIG` at a missing file, so no test reads the kubeconfig of the machine that runs it.
+
+The fake proves the contract of the CLI and how `kube` behaves. The journey `kind-revisions-cluster` of `scripts/verify-kind` proves the ReplicaSet values against a real API server.
 
 ### Real `imbhd`
 
@@ -107,6 +115,7 @@ While the repository is private, the macOS check runs only on a push to `main`, 
 | Polling, the timeout, or the HTTP call | A contract test in `tests/compare.rs` with a fake `imbhd`. |
 | TLS or the CA file | A contract test in `mod over_tls` of `tests/compare.rs`, and a journey in `scripts/verify`. |
 | The SQL or row parsing | A property in `src/imbh.rs`, and a journey in `scripts/verify`. |
+| The Kubernetes mode | A unit test or a property of `replica_set_revisions` in `src/cluster.rs` or of `ClusterView::join` in `src/domain.rs`, a contract test in `tests/cluster.rs` with the fake API server, and the journey `kind-revisions-cluster`. |
 | Rollouts, the sample app, or `deploy/kind/` | A journey in `scripts/verify-kind`. |
 
 ## Start with a failing test
