@@ -294,15 +294,9 @@ fn difference(delta: f64, allowed: f64) -> String {
     }
 }
 
-/// A positive number of points with at least two decimals and two significant digits, without
-/// trailing zeros.
+/// A positive number of points rounded to two significant digits, without trailing zeros.
 fn step(value: f64) -> String {
-    let mut decimals = 2;
-    while decimals < 20 && value * 10f64.powi(decimals - 1) < 1.0 {
-        decimals += 1;
-    }
-    let fixed = format!("{value:.*}", decimals as usize);
-    fixed.trim_end_matches('0').trim_end_matches('.').to_owned()
+    format!("{value:.1e}").parse().unwrap_or(value).to_string()
 }
 
 fn warning_text(warning: WarningOutput) -> &'static str {
