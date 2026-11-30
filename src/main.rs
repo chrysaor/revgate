@@ -26,7 +26,7 @@ use revgate::send::SendTally;
 use revgate::store::{self, TraceStore};
 use revgate::target;
 use revgate::trace::TraceView;
-use revgate::verdict::{evidence, judge};
+use revgate::verdict::judge_routes;
 
 fn open(args: &StoreArgs) -> Box<dyn TraceStore> {
     match args.store {
@@ -55,22 +55,11 @@ fn compare(args: &CompareArgs) -> Report {
         args.timeout,
         args.poll_interval,
     ) {
-        Ok(observation) => {
-            let verdict = judge(
-                &observation.baseline,
-                &observation.candidate,
-                args.expected_per_revision,
-                args.max_delta_pp,
-            );
-            report::verdict(
-                &verdict,
-                &observation.baseline,
-                &observation.candidate,
-                &evidence(observation.candidate_failures),
-                args.expected_per_revision,
-                args.max_delta_pp,
-            )
-        }
+        Ok(observations) => report::compare(
+            &judge_routes(observations, args.expected_per_revision, args.max_delta_pp),
+            args.expected_per_revision,
+            args.max_delta_pp,
+        ),
         Err(error) => {
             eprintln!("revgate: {error}");
             report::query_failed(&error.to_string())

@@ -1,7 +1,9 @@
 use std::cmp::Ordering;
 use std::num::NonZeroU64;
 
-use crate::domain::{HttpStatus, MaxDeltaPp, RevisionTally, ServerSpan, TraceId};
+use crate::domain::{
+    HttpStatus, MaxDeltaPp, RevisionTally, Route, RouteObservation, ServerSpan, TraceId,
+};
 
 pub const MAX_EVIDENCE: usize = 3;
 
@@ -51,6 +53,68 @@ pub enum Verdict {
     Inconclusive {
         reason: InconclusiveReason,
     },
+}
+
+/// The kinds of verdict from best to worst.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Kind {
+    Pass,
+    Inconclusive,
+    Regression,
+}
+
+impl Verdict {
+    pub fn kind(&self) -> Kind {
+        match self {
+            Verdict::Pass { .. } => Kind::Pass,
+            Verdict::Regression { .. } => Kind::Regression,
+            Verdict::Inconclusive { .. } => Kind::Inconclusive,
+        }
+    }
+}
+
+/// The kind of a run of several routes: the worst kind of its verdicts, so one regression
+/// makes the run a regression, and otherwise one inconclusive route makes it inconclusive.
+/// No verdict is a pass.
+pub fn worst<'a>(verdicts: impl IntoIterator<Item = &'a Verdict>) -> Kind {
+    verdicts
+        .into_iter()
+        .map(Verdict::kind)
+        .fold(Kind::Pass, Kind::max)
+}
+
+/// The verdict of one route and the counts and evidence that it rests on.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RouteVerdict {
+    pub route: Route,
+    pub verdict: Verdict,
+    pub baseline: RevisionTally,
+    pub candidate: RevisionTally,
+    pub evidence: Vec<Evidence>,
+}
+
+/// Judges each route on its own spans with the same expected count and allowance, in the
+/// order of the routes.
+pub fn judge_routes(
+    observations: Vec<RouteObservation>,
+    expected_per_revision: NonZeroU64,
+    max_delta_pp: MaxDeltaPp,
+) -> Vec<RouteVerdict> {
+    observations
+        .into_iter()
+        .map(|RouteObservation { route, observation }| RouteVerdict {
+            verdict: judge(
+                &observation.baseline,
+                &observation.candidate,
+                expected_per_revision,
+                max_delta_pp,
+            ),
+            route,
+            baseline: observation.baseline,
+            candidate: observation.candidate,
+            evidence: evidence(observation.candidate_failures),
+        })
+        .collect()
 }
 
 /// `a * b` as `(high, low)` with `a * b = high * 2^64 + low`. Tuples of this form compare
@@ -696,6 +760,74 @@ mod tests {
     }
 
     #[test]
+    fn the_kinds_run_from_pass_through_inconclusive_to_regression() {
+        assert!(Kind::Pass < Kind::Inconclusive);
+        assert!(Kind::Inconclusive < Kind::Regression);
+    }
+
+    #[test]
+    fn one_regression_makes_a_run_of_routes_a_regression_whatever_the_others_are() {
+        let pass = run(tally("base", 100, 0), tally("cand", 100, 0));
+        let regression = run(tally("base", 100, 0), tally("cand", 100, 10));
+        let short = run(tally("base", 100, 0), tally("cand", 80, 0));
+        assert_eq!(worst([&pass, &regression, &short]), Kind::Regression);
+        assert_eq!(worst([&short, &regression]), Kind::Regression);
+        assert_eq!(worst([&regression, &pass]), Kind::Regression);
+        assert_eq!(worst([&pass, &short, &pass]), Kind::Inconclusive);
+        assert_eq!(worst([&short, &pass]), Kind::Inconclusive);
+        assert_eq!(worst([&pass, &pass]), Kind::Pass);
+        assert_eq!(worst([] as [&Verdict; 0]), Kind::Pass);
+    }
+
+    #[test]
+    fn each_route_is_judged_on_its_own_spans_and_keeps_its_evidence() {
+        let observation =
+            |route: &str, candidate: RevisionTally, failures: Vec<ServerSpan>| RouteObservation {
+                route: route.parse().unwrap(),
+                observation: crate::domain::Observation {
+                    baseline: tally("base", 100, 0),
+                    candidate,
+                    candidate_failures: failures,
+                },
+            };
+        let judged = judge_routes(
+            vec![
+                observation("GET /a", tally("cand", 100, 0), Vec::new()),
+                observation(
+                    "GET /b",
+                    tally("cand", 100, 10),
+                    vec![failure('c', 503), failure('b', 500)],
+                ),
+            ],
+            NonZeroU64::new(100).unwrap(),
+            "5".parse().unwrap(),
+        );
+        let got: Vec<(&str, Kind, Vec<char>)> = judged
+            .iter()
+            .map(|j| {
+                (
+                    j.route.as_str(),
+                    j.verdict.kind(),
+                    j.evidence
+                        .iter()
+                        .map(|e| e.trace_id.as_str().chars().next().unwrap())
+                        .collect(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("GET /a", Kind::Pass, vec![]),
+                ("GET /b", Kind::Regression, vec!['b', 'c'])
+            ]
+        );
+        let cart = judged.last().unwrap();
+        assert_eq!(cart.candidate, tally("cand", 100, 10));
+        assert_eq!(cart.baseline, tally("base", 100, 0));
+    }
+
+    #[test]
     fn evidence_is_the_first_three_candidate_failures_by_trace_id() {
         let failures = vec![
             failure('d', 500),
@@ -1213,6 +1345,39 @@ mod properties {
                 let smaller_in_evidence = got.iter().filter(|e| e.trace_id < last.trace_id).count();
                 prop_assert_eq!(smaller_in_input, smaller_in_evidence);
             }
+        }
+
+        #[test]
+        fn a_run_of_routes_is_a_regression_if_any_is_else_inconclusive_if_any_is_else_a_pass(
+            (verdicts, shuffled) in proptest::collection::vec(
+                (counts(200), counts(200), 1..=200u64, 0..=2000u64),
+                0..8,
+            )
+            .prop_map(|runs| {
+                runs.into_iter()
+                    .map(|((bn, b5), (cn, c5), expected, allowance)| {
+                        judge(
+                            &tally("base", bn, b5),
+                            &tally("cand", cn, c5),
+                            NonZeroU64::new(expected).unwrap(),
+                            hundredths(allowance),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .prop_flat_map(|verdicts| (Just(verdicts.clone()), Just(verdicts).prop_shuffle())),
+        ) {
+            let any = |kind: Kind| verdicts.iter().any(|v| v.kind() == kind);
+            let want = if any(Kind::Regression) {
+                Kind::Regression
+            } else if any(Kind::Inconclusive) {
+                Kind::Inconclusive
+            } else {
+                Kind::Pass
+            };
+            prop_assert_eq!(worst(&verdicts), want);
+            prop_assert_eq!(worst(&shuffled), want);
+            prop_assert!(verdicts.iter().all(|v| v.kind() <= want));
         }
 
         #[test]

@@ -6,12 +6,14 @@
 //! bidirectional formatting character, or line separator of a value reaches the terminal. The
 //! only escape sequences in the text are the colors that this module writes.
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{
     CheckOutcome, CheckOutput, ClusterRevisionsOutput, CompareOutput, DoctorOutput, EvidenceOutput,
-    FailureOutput, NotFoundOutput, Output, Report, RevisionOutput, RevisionsOutput, SendOutput,
-    SpanOutput, Status, TallyOutput, TraceOutput, WarningOutput,
+    FailureOutput, NotFoundOutput, Output, Report, ResolutionOutput, RevisionOutput,
+    RevisionsOutput, RouteOutput, RoutesOutput, SendOutput, SpanOutput, Status, TallyOutput,
+    TraceOutput, WarningOutput,
 };
 use crate::domain::{DeploymentName, Namespace, Route, RunId};
 use crate::trace::clean;
@@ -41,6 +43,7 @@ pub fn render(report: &Report, rerun: &Rerun, color: bool) -> String {
     let mut page = Page::default();
     match &report.output {
         Output::Compare(output) => compare(&mut page, output),
+        Output::Routes(output) => routes(&mut page, output),
         Output::Revisions(output) => revisions(&mut page, output),
         Output::ClusterRevisions(output) => cluster_revisions(&mut page, output),
         Output::Doctor(output) => doctor(&mut page, output),
@@ -346,7 +349,36 @@ fn evidence_rows(evidence: &[EvidenceOutput]) -> Vec<Vec<Cell>> {
         .collect()
 }
 
+/// What the text of one verdict shows: the verdict of a route, its counts, and the values
+/// of the run.
+struct Judged<'a> {
+    status: Status,
+    expected_per_revision: u64,
+    max_delta_pp: f64,
+    baseline: &'a TallyOutput,
+    candidate: &'a TallyOutput,
+    delta_pp: Option<f64>,
+    resolution: Option<&'a ResolutionOutput>,
+    evidence: &'a [EvidenceOutput],
+}
+
 fn compare(page: &mut Page, output: &CompareOutput) {
+    judged(
+        page,
+        &Judged {
+            status: output.status,
+            expected_per_revision: output.expected_per_revision,
+            max_delta_pp: output.max_delta_pp,
+            baseline: &output.baseline,
+            candidate: &output.candidate,
+            delta_pp: output.delta_pp,
+            resolution: output.resolution.as_ref(),
+            evidence: &output.evidence,
+        },
+    );
+}
+
+fn judged(page: &mut Page, output: &Judged<'_>) {
     let summary = match (output.status, output.delta_pp) {
         (Status::Regression, _) => {
             "the 5xx rate of the candidate rose by more than the allowance".to_owned()
@@ -357,8 +389,8 @@ fn compare(page: &mut Page, output: &CompareOutput) {
         (Status::Pass, _) => "the 5xx rate of the candidate did not rise".to_owned(),
         _ => {
             let short: Vec<String> = [
-                ("baseline", &output.baseline),
-                ("candidate", &output.candidate),
+                ("baseline", output.baseline),
+                ("candidate", output.candidate),
             ]
             .into_iter()
             .filter(|(_, tally)| tally.observed < output.expected_per_revision)
@@ -383,8 +415,8 @@ fn compare(page: &mut Page, output: &CompareOutput) {
                 right("rate"),
                 left(""),
             ],
-            tally_row(&output.baseline, "baseline"),
-            tally_row(&output.candidate, "candidate"),
+            tally_row(output.baseline, "baseline"),
+            tally_row(output.candidate, "candidate"),
         ],
     );
     page.blank();
@@ -399,7 +431,7 @@ fn compare(page: &mut Page, output: &CompareOutput) {
         left("allowed"),
         left(format!("{} pp", output.max_delta_pp)),
     ]);
-    if let Some(resolution) = &output.resolution {
+    if let Some(resolution) = output.resolution {
         let allowed = output.max_delta_pp;
         facts.push(vec![
             left("resolution"),
@@ -439,7 +471,74 @@ fn compare(page: &mut Page, output: &CompareOutput) {
     if !output.evidence.is_empty() {
         page.blank();
         page.text("  evidence");
-        page.table("    ", evidence_rows(&output.evidence));
+        page.table("    ", evidence_rows(output.evidence));
+    }
+}
+
+/// The routes from the worst verdict to the best, in the order given within one kind.
+fn worst_first(output: &RoutesOutput) -> Vec<&RouteOutput> {
+    let mut order: Vec<&RouteOutput> = output.routes.iter().collect();
+    order.sort_by_key(|route| Reverse(route.kind));
+    order
+}
+
+/// The headline with the worst status, a table of the status of each route, worst first,
+/// and the text of each route as `compare` draws one route, under its name.
+fn routes(page: &mut Page, output: &RoutesOutput) {
+    let total = output.routes.len();
+    let worst = output
+        .routes
+        .iter()
+        .filter(|route| route.status == output.status)
+        .count();
+    let summary = match output.status {
+        Status::Regression => format!(
+            "the 5xx rate of the candidate rose by more than the allowance on {worst} of {total} routes"
+        ),
+        Status::Inconclusive => format!("fewer spans than expected on {worst} of {total} routes"),
+        _ => format!(
+            "the 5xx rate of the candidate stayed within the allowance on all {total} routes"
+        ),
+    };
+    page.headline(output.status, &summary);
+    page.blank();
+    let order = worst_first(output);
+    let mut rows = vec![vec![left("status"), left("difference"), left("route")]];
+    rows.extend(order.iter().map(|route| {
+        vec![
+            tone_cell(Tone::of(route.status), status_word(route.status)),
+            left(route.delta_pp.map_or_else(
+                || "-".to_owned(),
+                |delta| format!("{} pp", difference(delta, output.max_delta_pp)),
+            )),
+            left(route.route.as_str()),
+        ]
+    }));
+    page.table("  ", rows);
+    for route in order {
+        page.blank();
+        page.text(format!("route  {}", route.route));
+        let mut block = Page::default();
+        judged(
+            &mut block,
+            &Judged {
+                status: route.status,
+                expected_per_revision: output.expected_per_revision,
+                max_delta_pp: output.max_delta_pp,
+                baseline: &route.baseline,
+                candidate: &route.candidate,
+                delta_pp: route.delta_pp,
+                resolution: route.resolution.as_ref(),
+                evidence: &route.evidence,
+            },
+        );
+        page.lines.extend(block.lines.into_iter().map(|line| {
+            if line.is_empty() {
+                line
+            } else {
+                std::iter::once(plain("  ")).chain(line).collect()
+            }
+        }));
     }
 }
 
@@ -942,11 +1041,11 @@ fn trace_next(trace_id: &str, rerun: &Rerun) -> Next {
     Next::new("trace").word(trace_id).store(rerun)
 }
 
-fn doctor_next(rerun: &Rerun) -> Next {
+fn doctor_next(rerun: &Rerun, route: Option<&str>) -> Next {
     Next::new("doctor")
         .deployment(rerun)
         .filter("--run-id", run_id(rerun))
-        .filter("--route", route(rerun))
+        .filter("--route", route)
         .store(rerun)
 }
 
@@ -963,7 +1062,7 @@ fn revisions_next(rerun: &Rerun) -> Next {
 fn compare_next(revisions: &[&RevisionOutput], rerun: &Rerun) -> Vec<Next> {
     let [.., baseline, candidate] = revisions else {
         return if revisions.is_empty() {
-            vec![doctor_next(rerun)]
+            vec![doctor_next(rerun, route(rerun))]
         } else {
             Vec::new()
         };
@@ -985,10 +1084,23 @@ fn compare_next(revisions: &[&RevisionOutput], rerun: &Rerun) -> Vec<Next> {
 fn next(output: &Output, rerun: &Rerun) -> Vec<Next> {
     match output {
         Output::Compare(output) => {
-            let doctor = (output.status == Status::Inconclusive).then(|| doctor_next(rerun));
+            let doctor =
+                (output.status == Status::Inconclusive).then(|| doctor_next(rerun, route(rerun)));
             let trace = output
                 .evidence
                 .first()
+                .map(|e| trace_next(&e.trace_id, rerun));
+            doctor.into_iter().chain(trace).collect()
+        }
+        Output::Routes(output) => {
+            let order = worst_first(output);
+            let doctor = order
+                .iter()
+                .find(|route| route.status == Status::Inconclusive)
+                .map(|route| doctor_next(rerun, Some(&route.route)));
+            let trace = order
+                .iter()
+                .find_map(|route| route.evidence.first())
                 .map(|e| trace_next(&e.trace_id, rerun));
             doctor.into_iter().chain(trace).collect()
         }
@@ -1045,7 +1157,9 @@ mod tests {
     use crate::report;
     use crate::send::{RevisionAnswers, SendTally};
     use crate::trace::{Exception, SpanKind, SpanStatus, TraceSpan, TraceView};
-    use crate::verdict::{Evidence, InconclusiveReason, Resolution, Verdict, Warning};
+    use crate::verdict::{
+        Evidence, InconclusiveReason, Resolution, RouteVerdict, Verdict, Warning,
+    };
 
     const OLDER: &str = "64b8d95f77";
     const NEWER: &str = "75bc9649b6";
@@ -1166,6 +1280,149 @@ mod tests {
                 "next",
                 "  revgate trace 4bf92f3577b34da6a3ce929d0e0e4736 --imbh-url http://imbh:4318",
             ])
+        );
+    }
+
+    fn route_verdict(route: &str, verdict: Verdict, candidate: RevisionTally) -> RouteVerdict {
+        RouteVerdict {
+            route: route.parse().unwrap(),
+            verdict,
+            baseline: tally(OLDER, 200, 2),
+            candidate,
+            evidence: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn several_routes_show_the_worst_first_and_each_route_as_it_would_show_alone() {
+        let pass = route_verdict(
+            "GET /",
+            Verdict::Pass {
+                delta_pp: -1.0,
+                resolution: resolution(&[]),
+            },
+            tally(NEWER, 200, 0),
+        );
+        let short = route_verdict(
+            "GET /a b",
+            Verdict::Inconclusive {
+                reason: InconclusiveReason::InsufficientSpans,
+            },
+            tally(NEWER, 0, 0),
+        );
+        let regressed = RouteVerdict {
+            evidence: vec![evidence(TRACE, 500)],
+            ..route_verdict(
+                "POST /cart",
+                Verdict::Regression {
+                    delta_pp: 6.0,
+                    resolution: resolution(&[]),
+                },
+                tally(NEWER, 200, 14),
+            )
+        };
+        let report = report::compare(
+            &[pass, short, regressed],
+            NonZeroU64::new(100).unwrap(),
+            "1".parse().unwrap(),
+        );
+        let rerun = Rerun {
+            route: None,
+            ..rerun()
+        };
+        assert_eq!(
+            render(&report, &rerun, false),
+            lines(&[
+                "REGRESSION  the 5xx rate of the candidate rose by more than the allowance on 1 of 3 routes",
+                "",
+                "  status        difference  route",
+                "  REGRESSION    +6 pp       POST /cart",
+                "  INCONCLUSIVE  -           GET /a b",
+                "  PASS          -1 pp       GET /",
+                "",
+                "route  POST /cart",
+                "  REGRESSION  the 5xx rate of the candidate rose by more than the allowance",
+                "",
+                "    revision    requests  5xx   rate",
+                "    64b8d95f77       200    2  1.00%  baseline",
+                "    75bc9649b6       200   14  7.00%  candidate",
+                "",
+                "    difference  +6 pp",
+                "    allowed     1 pp",
+                "    resolution  0.5 pp per failed request",
+                "    interval    +2.25 to +9.75 pp (95%)",
+                "    expected    100 spans per revision",
+                "",
+                "    evidence",
+                "      4bf92f3577b34da6a3ce929d0e0e4736  HTTP 500",
+                "",
+                "route  GET /a b",
+                "  INCONCLUSIVE  fewer spans than expected: the candidate has 0 of 100",
+                "",
+                "    revision    requests  5xx   rate",
+                "    64b8d95f77       200    2  1.00%  baseline",
+                "    75bc9649b6         0    0      -  candidate",
+                "",
+                "    allowed   1 pp",
+                "    expected  100 spans per revision",
+                "",
+                "route  GET /",
+                "  PASS  the 5xx rate of the candidate did not rise",
+                "",
+                "    revision    requests  5xx   rate",
+                "    64b8d95f77       200    2  1.00%  baseline",
+                "    75bc9649b6       200    0  0.00%  candidate",
+                "",
+                "    difference  -1 pp",
+                "    allowed     1 pp",
+                "    resolution  0.5 pp per failed request",
+                "    interval    +2.25 to +9.75 pp (95%)",
+                "    expected    100 spans per revision",
+                "",
+                "next",
+                "  revgate doctor --namespace demo --deployment checkout --run-id smoke-42 --route 'GET /a b' --imbh-url http://imbh:4318",
+                "  revgate trace 4bf92f3577b34da6a3ce929d0e0e4736 --imbh-url http://imbh:4318",
+            ])
+        );
+    }
+
+    #[test]
+    fn the_headline_of_several_routes_counts_the_short_ones_or_says_all_passed() {
+        let short = |route: &str| {
+            route_verdict(
+                route,
+                Verdict::Inconclusive {
+                    reason: InconclusiveReason::InsufficientSpans,
+                },
+                tally(NEWER, 0, 0),
+            )
+        };
+        let pass = |route: &str| {
+            route_verdict(
+                route,
+                Verdict::Pass {
+                    delta_pp: 0.0,
+                    resolution: resolution(&[]),
+                },
+                tally(NEWER, 200, 2),
+            )
+        };
+        let headline = |judged: &[RouteVerdict]| {
+            let report =
+                report::compare(judged, NonZeroU64::new(100).unwrap(), "1".parse().unwrap());
+            render(&report, &rerun(), false)
+                .lines()
+                .next()
+                .unwrap()
+                .to_owned()
+        };
+        assert_eq!(
+            headline(&[short("GET /a"), pass("GET /b"), short("GET /c")]),
+            "INCONCLUSIVE  fewer spans than expected on 2 of 3 routes"
+        );
+        assert_eq!(
+            headline(&[pass("GET /a"), pass("GET /b")]),
+            "PASS  the 5xx rate of the candidate stayed within the allowance on all 2 routes"
         );
     }
 

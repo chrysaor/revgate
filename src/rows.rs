@@ -9,7 +9,8 @@ use serde::{Deserialize, Deserializer};
 
 use crate::diagnosis::{ObservedSpan, ObservedSpans};
 use crate::domain::{
-    AttributeName, HttpStatus, Revision, ServerSpan, SpanId, StartTime, TimedSpan, TraceId,
+    AttributeName, HttpStatus, Revision, RoutedSpan, Routes, ServerSpan, SpanId, StartTime,
+    TimedSpan, TraceId,
 };
 use crate::store::{DOCTOR_ROW_LIMIT, QueryError};
 use crate::trace::{Exception, SpanKind, SpanStatus, TraceSpan};
@@ -33,7 +34,7 @@ fn status_value<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<f64
     })
 }
 
-/// A row of the query of `compare`.
+/// A SERVER span in a row: its IDs, revision, and status.
 #[derive(Deserialize)]
 pub struct Row {
     trace_id: String,
@@ -43,8 +44,16 @@ pub struct Row {
     http_status: Option<f64>,
 }
 
-/// A row of the query of `revisions`: a row of `compare` and the start in nanoseconds since
-/// the Unix epoch.
+/// A row of the query of `compare`: the span and its name.
+#[derive(Deserialize)]
+pub struct RouteRow {
+    #[serde(flatten)]
+    row: Row,
+    route: String,
+}
+
+/// A row of the query of `revisions`: the span and its start in nanoseconds since the Unix
+/// epoch.
 #[derive(Deserialize)]
 pub struct TimedRow {
     #[serde(flatten)]
@@ -118,6 +127,23 @@ fn parse_row(status: &AttributeName, row: Row) -> Result<ServerSpan, String> {
     })
 }
 
+/// The name of a row must be one of the routes. The error does not repeat the name, which
+/// the app wrote.
+fn parse_route_row(
+    status: &AttributeName,
+    routes: &Routes,
+    row: RouteRow,
+) -> Result<RoutedSpan, String> {
+    let span = parse_row(status, row.row)?;
+    let route = routes
+        .find(&row.route)
+        .ok_or("route is not one of the --route values")?;
+    Ok(RoutedSpan {
+        route: route.clone(),
+        span,
+    })
+}
+
 fn parse_timed_row(status: &AttributeName, timed: TimedRow) -> Result<TimedSpan, String> {
     Ok(TimedSpan {
         span: parse_row(status, timed.row)?,
@@ -177,17 +203,36 @@ fn distinct<R, T: PartialEq>(
     Ok(records.into_values().collect())
 }
 
+/// Names a span of `compare` by its revision and status, and by its route when the query
+/// names more than one.
+fn describe_routed_span(routes: &Routes) -> impl Fn(&RoutedSpan) -> String {
+    let several = routes.as_slice().len() > 1;
+    move |routed| {
+        if several {
+            format!(
+                "route '{}', revision {}, and status {}",
+                routed.route.as_str(),
+                routed.span.revision,
+                routed.span.http_status.code()
+            )
+        } else {
+            describe_span(&routed.span)
+        }
+    }
+}
+
 /// One span per `(trace_id, span_id)` of the rows of `compare`, ordered by those IDs. Rows
-/// that repeat a span with the same revision and status give one span. Rows that share the
-/// IDs and differ in revision or status are an error.
+/// that repeat a span with the same route, revision, and status give one span. Rows that
+/// share the IDs and differ are an error, and so is a row whose name is not one of `routes`.
 pub fn spans(
     store: &str,
     status: &AttributeName,
-    rows: Vec<Row>,
-) -> Result<Vec<ServerSpan>, QueryError> {
-    let ids = |span: &ServerSpan| (span.trace_id.clone(), span.span_id.clone());
-    let parse = |row| parse_row(status, row);
-    distinct(store, rows, parse, ids, describe_span)
+    routes: &Routes,
+    rows: Vec<RouteRow>,
+) -> Result<Vec<RoutedSpan>, QueryError> {
+    let ids = |routed: &RoutedSpan| (routed.span.trace_id.clone(), routed.span.span_id.clone());
+    let parse = |row| parse_route_row(status, routes, row);
+    distinct(store, rows, parse, ids, describe_routed_span(routes))
 }
 
 /// One span per `(trace_id, span_id)` of the rows of `revisions`, with the rules of `spans`.

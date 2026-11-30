@@ -39,6 +39,7 @@ fn row(revision: &str, index: usize, http_status: &str) -> Value {
     json!({
         "trace_id": trace_id(revision, index),
         "span_id": format!("{index:016x}"),
+        "route": "GET /checkout",
         "revision": revision,
         "http_status": http_status,
     })
@@ -153,6 +154,41 @@ fn compare_judges_the_rows_of_clickhouse_with_the_rules_of_imbh() {
 }
 
 #[test]
+fn one_regressed_route_of_two_in_clickhouse_is_a_regression_that_names_it() {
+    let mut served = rows(BASELINE, 100, 0);
+    served.extend(rows(CANDIDATE, 100, 0));
+    for (revision, failures) in [(BASELINE, 0), (CANDIDATE, 10)] {
+        served.extend((0..100).map(|i| {
+            let mut cart = row(revision, 100 + i, if i < failures { "500" } else { "200" });
+            cart["route"] = json!("POST /cart");
+            cart
+        }));
+    }
+    let fake = clickhouse(served);
+    let mut args = compare_args(&fake.url);
+    args.extend(["--route".to_owned(), "POST /cart".to_owned()]);
+
+    let output = run(&args, &[]);
+
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let report = json_stdout(&output, COMPARE_SCHEMA);
+    assert_eq!(report["status"], "regression");
+    let statuses: Vec<(&Value, &Value)> = report["routes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|route| (&route["route"], &route["status"]))
+        .collect();
+    assert_eq!(
+        statuses,
+        [
+            (&json!("GET /checkout"), &json!("pass")),
+            (&json!("POST /cart"), &json!("regression")),
+        ]
+    );
+}
+
+#[test]
 fn every_value_reaches_clickhouse_as_a_query_parameter_and_none_in_the_sql() {
     let fake = clickhouse(Vec::new());
 
@@ -174,7 +210,7 @@ fn every_value_reaches_clickhouse_as_a_query_parameter_and_none_in_the_sql() {
         ("deployment", "checkout"),
         ("namespace", "demo"),
         ("revision_attribute", "k8s.pod.label.pod-template-hash"),
-        ("route", "GET /checkout"),
+        ("routes", "['GET /checkout']"),
         ("run_id", "smoke-42"),
         ("run_id_attribute", "revgate.run_id"),
         ("status_attribute", "http.response.status_code"),
@@ -255,7 +291,7 @@ fn the_attribute_flags_reach_clickhouse_as_query_parameters() {
 }
 
 #[test]
-fn a_route_with_backslashes_quotes_and_a_plus_reaches_clickhouse_with_its_backslashes_escaped() {
+fn the_routes_reach_clickhouse_as_one_array_with_quotes_and_backslashes_escaped() {
     let fake = clickhouse(Vec::new());
 
     let output = run(
@@ -269,8 +305,8 @@ fn a_route_with_backslashes_quotes_and_a_plus_reaches_clickhouse_with_its_backsl
 
     assert_eq!(output.status.code(), Some(3), "{output:?}");
     assert_eq!(
-        fake.clickhouse_queries()[0].param("route"),
-        Some("GET /o'b\\\\r+\\\\N \"x\"")
+        fake.clickhouse_queries()[0].param("routes"),
+        Some("['GET /o\\'b\\\\r+\\\\N \"x\"']")
     );
 }
 

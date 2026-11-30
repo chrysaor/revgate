@@ -12,7 +12,9 @@ use crate::domain::{
 };
 use crate::send::SendTally;
 use crate::trace::{SpanKind, SpanStatus, TraceView};
-use crate::verdict::{Evidence, InconclusiveReason, Resolution, Verdict, Warning};
+use crate::verdict::{
+    Evidence, InconclusiveReason, Kind, Resolution, RouteVerdict, Verdict, Warning, worst,
+};
 
 pub mod text;
 
@@ -125,6 +127,35 @@ pub struct CompareOutput {
     #[serde(flatten)]
     resolution: Option<ResolutionOutput>,
     evidence: Vec<EvidenceOutput>,
+}
+
+/// The verdict of one route of a `compare` of several routes.
+#[derive(Debug, Serialize)]
+pub struct RouteOutput {
+    route: String,
+    status: Status,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<Reason>,
+    baseline: TallyOutput,
+    candidate: TallyOutput,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    delta_pp: Option<f64>,
+    #[serde(flatten)]
+    resolution: Option<ResolutionOutput>,
+    evidence: Vec<EvidenceOutput>,
+    #[serde(skip)]
+    kind: Kind,
+}
+
+/// The report of a `compare` of several routes: the worst status of the routes, the values
+/// that every route shares, and the verdict of each route in the order given.
+#[derive(Debug, Serialize)]
+pub struct RoutesOutput {
+    schema_version: u32,
+    status: Status,
+    expected_per_revision: u64,
+    max_delta_pp: f64,
+    routes: Vec<RouteOutput>,
 }
 
 #[derive(Debug, Serialize)]
@@ -244,6 +275,7 @@ pub struct SendOutput {
 #[serde(untagged)]
 pub enum Output {
     Compare(CompareOutput),
+    Routes(RoutesOutput),
     Revisions(RevisionsOutput),
     ClusterRevisions(ClusterRevisionsOutput),
     Doctor(DoctorOutput),
@@ -293,8 +325,34 @@ fn resolution_output(resolution: &Resolution) -> ResolutionOutput {
     }
 }
 
-/// The report of `compare`. Its status and exit code come from the kind of verdict alone: the
-/// warnings of a compared verdict are fields of the report and change neither.
+fn kind_status(kind: Kind) -> Status {
+    match kind {
+        Kind::Pass => Status::Pass,
+        Kind::Inconclusive => Status::Inconclusive,
+        Kind::Regression => Status::Regression,
+    }
+}
+
+/// The reason, the difference, and the resolution of a verdict, each when it has one.
+fn verdict_parts(verdict: &Verdict) -> (Option<Reason>, Option<f64>, Option<&Resolution>) {
+    match verdict {
+        Verdict::Pass {
+            delta_pp,
+            resolution,
+        }
+        | Verdict::Regression {
+            delta_pp,
+            resolution,
+        } => (None, Some(*delta_pp), Some(resolution)),
+        Verdict::Inconclusive {
+            reason: InconclusiveReason::InsufficientSpans,
+        } => (Some(Reason::InsufficientSpans), None, None),
+    }
+}
+
+/// The report of `compare` for one route. Its status and exit code come from the kind of
+/// verdict alone: the warnings of a compared verdict are fields of the report and change
+/// neither.
 pub fn verdict(
     verdict: &Verdict,
     baseline: &RevisionTally,
@@ -303,24 +361,8 @@ pub fn verdict(
     expected_per_revision: NonZeroU64,
     max_delta_pp: MaxDeltaPp,
 ) -> Report {
-    let (status, reason, delta_pp, resolution) = match verdict {
-        Verdict::Pass {
-            delta_pp,
-            resolution,
-        } => (Status::Pass, None, Some(*delta_pp), Some(resolution)),
-        Verdict::Regression {
-            delta_pp,
-            resolution,
-        } => (Status::Regression, None, Some(*delta_pp), Some(resolution)),
-        Verdict::Inconclusive {
-            reason: InconclusiveReason::InsufficientSpans,
-        } => (
-            Status::Inconclusive,
-            Some(Reason::InsufficientSpans),
-            None,
-            None,
-        ),
-    };
+    let status = kind_status(verdict.kind());
+    let (reason, delta_pp, resolution) = verdict_parts(verdict);
     Report {
         status,
         output: Output::Compare(CompareOutput {
@@ -334,6 +376,53 @@ pub fn verdict(
             max_delta_pp: max_delta_pp.nearest_f64(),
             resolution: resolution.map(resolution_output),
             evidence: evidence_output(evidence),
+        }),
+    }
+}
+
+fn route_output(judged: &RouteVerdict) -> RouteOutput {
+    let kind = judged.verdict.kind();
+    let (reason, delta_pp, resolution) = verdict_parts(&judged.verdict);
+    RouteOutput {
+        route: judged.route.as_str().to_owned(),
+        status: kind_status(kind),
+        reason,
+        baseline: tally_output(&judged.baseline),
+        candidate: tally_output(&judged.candidate),
+        delta_pp,
+        resolution: resolution.map(resolution_output),
+        evidence: evidence_output(&judged.evidence),
+        kind,
+    }
+}
+
+/// The report of `compare`. One route gives the report of its verdict, as `verdict` does.
+/// Several routes give the worst status of their verdicts, whose exit code is the exit code
+/// of the run, and the verdict of each route in the order given.
+pub fn compare(
+    judged: &[RouteVerdict],
+    expected_per_revision: NonZeroU64,
+    max_delta_pp: MaxDeltaPp,
+) -> Report {
+    if let [one] = judged {
+        return verdict(
+            &one.verdict,
+            &one.baseline,
+            &one.candidate,
+            &one.evidence,
+            expected_per_revision,
+            max_delta_pp,
+        );
+    }
+    let status = kind_status(worst(judged.iter().map(|j| &j.verdict)));
+    Report {
+        status,
+        output: Output::Routes(RoutesOutput {
+            schema_version: SCHEMA_VERSION,
+            status,
+            expected_per_revision: expected_per_revision.get(),
+            max_delta_pp: max_delta_pp.nearest_f64(),
+            routes: judged.iter().map(route_output).collect(),
         }),
     }
 }
@@ -647,7 +736,7 @@ mod properties {
     use crate::diagnosis::CheckResult;
     use crate::domain::{
         AttributeName, ClusterRevision, ClusterSummary, ClusterView, HttpStatus, ReplicaSetState,
-        ServerSpan, StartTime, allowances,
+        Routes, ServerSpan, StartTime, allowances,
     };
     use crate::verdict::evidence;
 
@@ -901,8 +990,93 @@ mod properties {
         )
     }
 
+    fn route_verdicts() -> impl Strategy<Value = Vec<RouteVerdict>> {
+        proptest::collection::vec(
+            (
+                prop_oneof!["[ -~]{1,40}", "[a-z]{1,3}", any::<String>()],
+                verdict(),
+                tally(),
+                tally(),
+                failures(),
+            ),
+            1..=Routes::MAX,
+        )
+        .prop_filter_map("a route given twice", |judged| {
+            let routes = Routes::new(
+                judged
+                    .iter()
+                    .map(|(route, ..)| route.parse().ok())
+                    .collect::<Option<Vec<_>>>()?,
+            )
+            .ok()?;
+            Some(
+                routes
+                    .as_slice()
+                    .iter()
+                    .zip(judged)
+                    .map(
+                        |(route, (_, verdict, baseline, candidate, failures))| RouteVerdict {
+                            route: route.clone(),
+                            verdict,
+                            baseline,
+                            candidate,
+                            evidence: evidence(failures),
+                        },
+                    )
+                    .collect(),
+            )
+        })
+    }
+
+    fn status_name(kind: Kind) -> &'static str {
+        match kind {
+            Kind::Pass => "pass",
+            Kind::Inconclusive => "inconclusive",
+            Kind::Regression => "regression",
+        }
+    }
+
     proptest! {
         #![proptest_config(config())]
+
+        #[test]
+        fn a_report_of_routes_matches_the_schema_has_the_worst_status_and_each_route_as_alone(
+            judged in route_verdicts(),
+            expected in 1u64..,
+            allowance in allowances::valid(),
+        ) {
+            let expected = NonZeroU64::new(expected).unwrap();
+            let allowance: MaxDeltaPp = allowances::text(allowance).parse().unwrap();
+            let report = compare(&judged, expected, allowance);
+            let want = judged.iter().map(|j| j.verdict.kind()).max().unwrap();
+            check(&report, status_name(want))?;
+            let output = serde_json::to_value(&report.output).unwrap();
+            let alone: Vec<Value> = judged
+                .iter()
+                .map(|j| {
+                    let report = super::verdict(&j.verdict, &j.baseline, &j.candidate, &j.evidence, expected, allowance);
+                    serde_json::to_value(&report.output).unwrap()
+                })
+                .collect();
+            if let [one] = alone.as_slice() {
+                prop_assert_eq!(&output, one);
+                prop_assert!(output.get("routes").is_none(), "{output}");
+            } else {
+                for field in ["schema_version", "expected_per_revision", "max_delta_pp"] {
+                    prop_assert_eq!(&output[field], &alone[0][field]);
+                }
+                let routes = output["routes"].as_array().unwrap();
+                prop_assert_eq!(routes.len(), judged.len());
+                for ((route, judged), mut alone) in routes.iter().zip(&judged).zip(alone) {
+                    let fields = alone.as_object_mut().unwrap();
+                    for field in ["schema_version", "expected_per_revision", "max_delta_pp"] {
+                        fields.remove(field);
+                    }
+                    fields.insert("route".to_owned(), Value::from(judged.route.as_str()));
+                    prop_assert_eq!(route, &alone);
+                }
+            }
+        }
 
         #[test]
         fn every_verdict_report_matches_the_schema_and_the_exit_code_table(
