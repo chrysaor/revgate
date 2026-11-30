@@ -167,6 +167,46 @@ impl FromStr for Route {
     }
 }
 
+/// The routes of one `compare`: 1 to `Routes::MAX` distinct routes in the order given.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Routes(Vec<Route>);
+
+impl Routes {
+    /// The most routes of one `compare`. ClickHouse takes a query parameter of at most
+    /// 128 KiB after URL encoding, and 32 routes of 512 bytes that each need escaping fit.
+    pub const MAX: usize = 32;
+
+    /// Takes the routes in the order given. No route, more than `MAX`, or a route given
+    /// twice is an error.
+    pub fn new(routes: Vec<Route>) -> Result<Self, String> {
+        if routes.is_empty() {
+            return Err("give at least one --route".to_owned());
+        }
+        if routes.len() > Self::MAX {
+            return Err(format!(
+                "at most {} --route values, got {}",
+                Self::MAX,
+                routes.len()
+            ));
+        }
+        for (index, route) in routes.iter().enumerate() {
+            if routes.iter().take(index).any(|earlier| earlier == route) {
+                return Err(format!("--route '{}' is given twice", route.as_str()));
+            }
+        }
+        Ok(Self(routes))
+    }
+
+    pub fn as_slice(&self) -> &[Route] {
+        &self.0
+    }
+
+    /// The route whose name is `name`.
+    pub fn find(&self, name: &str) -> Option<&Route> {
+        self.0.iter().find(|route| route.as_str() == name)
+    }
+}
+
 fn parse_hex_id(kind: &str, value: &str, len: usize) -> Result<String, String> {
     if value.len() == len && value.chars().all(|c| c.is_ascii_hexdigit()) {
         Ok(value.to_ascii_lowercase())
@@ -371,6 +411,47 @@ impl Observation {
     }
 }
 
+/// A SERVER span of `compare` and the route that its name matched.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoutedSpan {
+    pub route: Route,
+    pub span: ServerSpan,
+}
+
+/// The observation of one route.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RouteObservation {
+    pub route: Route,
+    pub observation: Observation,
+}
+
+impl RouteObservation {
+    /// The observation of each route from the spans of all of them, in the order of the
+    /// routes.
+    pub fn of_routes(
+        routes: &Routes,
+        baseline: &Revision,
+        candidate: &Revision,
+        spans: &[RoutedSpan],
+    ) -> Vec<Self> {
+        routes
+            .as_slice()
+            .iter()
+            .map(|route| {
+                let mine: Vec<ServerSpan> = spans
+                    .iter()
+                    .filter(|routed| &routed.route == route)
+                    .map(|routed| routed.span.clone())
+                    .collect();
+                Self {
+                    route: route.clone(),
+                    observation: Observation::from_spans(baseline, candidate, &mine),
+                }
+            })
+            .collect()
+    }
+}
+
 /// When a span started, in nanoseconds since the Unix epoch in UTC.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct StartTime(i64);
@@ -558,6 +639,89 @@ pub(crate) mod allowances {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    fn routes(names: &[&str]) -> Result<Routes, String> {
+        Routes::new(names.iter().map(|name| name.parse().unwrap()).collect())
+    }
+
+    #[test]
+    fn routes_keep_the_order_given_and_find_each_by_its_name() {
+        let given = ["GET /checkout", "POST /cart", "GET /"];
+        let routes = routes(&given).unwrap();
+        let names: Vec<&str> = routes.as_slice().iter().map(Route::as_str).collect();
+        assert_eq!(names, given);
+        for name in given {
+            assert_eq!(routes.find(name).map(Route::as_str), Some(name));
+        }
+        assert_eq!(routes.find("GET /health"), None);
+        assert_eq!(routes.find("get /checkout"), None);
+    }
+
+    #[test]
+    fn a_route_given_twice_is_an_error_that_names_it() {
+        assert_eq!(
+            routes(&["GET /checkout", "POST /cart", "GET /checkout"]),
+            Err("--route 'GET /checkout' is given twice".to_owned())
+        );
+    }
+
+    #[test]
+    fn one_to_32_routes_are_accepted_and_none_or_33_are_not() {
+        let names: Vec<String> = (0..=Routes::MAX).map(|i| format!("GET /{i}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        assert!(routes(names.get(..1).unwrap()).is_ok());
+        assert!(routes(names.get(..Routes::MAX).unwrap()).is_ok());
+        assert_eq!(
+            routes(&names),
+            Err("at most 32 --route values, got 33".to_owned())
+        );
+        assert_eq!(routes(&[]), Err("give at least one --route".to_owned()));
+    }
+
+    #[test]
+    fn each_route_observes_only_the_spans_of_its_name() {
+        let span = |route: &str, trace: u128, revision: &str, status: u16| RoutedSpan {
+            route: route.parse().unwrap(),
+            span: ServerSpan {
+                trace_id: TraceId::from(trace),
+                span_id: "0000000000000001".parse().unwrap(),
+                revision: revision.parse().unwrap(),
+                http_status: HttpStatus::try_from(status).unwrap(),
+            },
+        };
+        let spans = [
+            span("GET /a", 1, "base", 200),
+            span("GET /b", 2, "cand", 500),
+            span("GET /a", 3, "cand", 503),
+            span("GET /a", 4, "cand", 200),
+        ];
+        let observed = RouteObservation::of_routes(
+            &routes(&["GET /b", "GET /a", "GET /c"]).unwrap(),
+            &"base".parse().unwrap(),
+            &"cand".parse().unwrap(),
+            &spans,
+        );
+        let counts: Vec<(&str, u64, u64, u64, usize)> = observed
+            .iter()
+            .map(|o| {
+                (
+                    o.route.as_str(),
+                    o.observation.baseline.observed,
+                    o.observation.candidate.observed,
+                    o.observation.candidate.http_5xx,
+                    o.observation.candidate_failures.len(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            counts,
+            [
+                ("GET /b", 0, 1, 1, 1),
+                ("GET /a", 1, 2, 1, 1),
+                ("GET /c", 0, 0, 0, 0)
+            ]
+        );
+    }
 
     #[test]
     fn an_identifier_is_1_to_255_ascii_letters_digits_and_underscores() {
@@ -976,6 +1140,22 @@ mod properties {
                     prop_assert_eq!(route.as_str(), value.as_str());
                 }
                 Err(_) => prop_assert!(!valid, "rejected {value:?}"),
+            }
+        }
+
+        #[test]
+        fn routes_are_accepted_exactly_when_there_are_1_to_32_distinct_ones(
+            names in proptest::collection::vec(prop_oneof!["GET /[a-c]", "\\PC{1,8}"], 0..40),
+        ) {
+            let given: Vec<Route> = names.iter().filter_map(|n| n.parse().ok()).collect();
+            let distinct: BTreeSet<&str> = given.iter().map(Route::as_str).collect();
+            let valid = (1..=Routes::MAX).contains(&given.len()) && distinct.len() == given.len();
+            match Routes::new(given.clone()) {
+                Ok(routes) => {
+                    prop_assert!(valid, "accepted {given:?}");
+                    prop_assert_eq!(routes.as_slice(), given.as_slice());
+                }
+                Err(_) => prop_assert!(!valid, "rejected {given:?}"),
             }
         }
 

@@ -14,7 +14,8 @@ use clap::{
 use crate::clickhouse::{self, Login, Table};
 use crate::domain::{
     AttributeName, AttributeNames, DeploymentName, Identifier, MaxDeltaPp, Namespace,
-    REVISION_ATTRIBUTE, RUN_ID_ATTRIBUTE, Revision, Route, RunId, STATUS_ATTRIBUTE, TraceId,
+    REVISION_ATTRIBUTE, RUN_ID_ATTRIBUTE, Revision, Route, Routes, RunId, STATUS_ATTRIBUTE,
+    TraceId,
 };
 use crate::report::text::{Rerun, StoreFlag};
 use crate::store::{CaCertificates, DoctorQuery, RevisionQuery, SpanQuery, TraceQuery};
@@ -276,6 +277,38 @@ fn parse_timeout(value: &str) -> Result<Duration, String> {
 }
 
 #[derive(Debug, Args)]
+struct RouteFlags {
+    /// SERVER span name to compare, `{method} {http.route}`. Give the flag up to 32 times to
+    /// judge each route with one query: the status is then the worst status of the routes.
+    #[arg(long, required = true)]
+    route: Vec<Route>,
+}
+
+/// `--route` given one or more times, checked by `Routes::new`.
+impl Args for Routes {
+    fn augment_args(cmd: clap::Command) -> clap::Command {
+        RouteFlags::augment_args(cmd)
+    }
+
+    fn augment_args_for_update(cmd: clap::Command) -> clap::Command {
+        RouteFlags::augment_args_for_update(cmd)
+    }
+}
+
+impl FromArgMatches for Routes {
+    fn from_arg_matches(matches: &ArgMatches) -> Result<Self, clap::Error> {
+        let flags = RouteFlags::from_arg_matches(matches)?;
+        Routes::new(flags.route)
+            .map_err(|message| clap::Error::raw(ErrorKind::ValueValidation, format!("{message}\n")))
+    }
+
+    fn update_from_arg_matches(&mut self, matches: &ArgMatches) -> Result<(), clap::Error> {
+        *self = Self::from_arg_matches(matches)?;
+        Ok(())
+    }
+}
+
+#[derive(Debug, Args)]
 pub struct CompareArgs {
     #[command(flatten)]
     pub store: StoreArgs,
@@ -288,16 +321,16 @@ pub struct CompareArgs {
     /// Test run ID recorded in the `revgate.run_id` span attribute.
     #[arg(long)]
     pub run_id: RunId,
-    /// SERVER span name to compare, `{method} {http.route}`.
-    #[arg(long)]
-    pub route: Route,
+    #[command(flatten)]
+    pub routes: Routes,
     /// `pod-template-hash` of the baseline revision.
     #[arg(long)]
     pub baseline: Revision,
     /// `pod-template-hash` of the candidate revision.
     #[arg(long)]
     pub candidate: Revision,
-    /// Fewest spans each revision must report before the comparison is conclusive.
+    /// Fewest spans each revision must report on each route before the comparison of the route
+    /// is conclusive.
     #[arg(long)]
     pub expected_per_revision: NonZeroU64,
     /// Largest allowed increase of the 5xx rate, in percentage points, such as `5` or `0.25`,
@@ -321,7 +354,7 @@ impl CompareArgs {
             namespace: self.namespace.clone(),
             deployment: self.deployment.clone(),
             run_id: self.run_id.clone(),
-            route: self.route.clone(),
+            routes: self.routes.clone(),
             baseline: self.baseline.clone(),
             candidate: self.candidate.clone(),
         }
@@ -541,7 +574,10 @@ impl Command {
                 namespace: Some(args.namespace.clone()),
                 deployment: Some(args.deployment.clone()),
                 run_id: Some(args.run_id.clone()),
-                route: Some(args.route.clone()),
+                route: match args.routes.as_slice() {
+                    [route] => Some(route.clone()),
+                    _ => None,
+                },
             },
             Self::Revisions(args) => Rerun {
                 store: store(),
@@ -848,6 +884,68 @@ mod tests {
     }
 
     #[test]
+    fn an_update_of_compare_replaces_its_routes_and_checks_them_again() {
+        let compare = |routes: &[&str]| -> Vec<String> {
+            [
+                "revgate",
+                "compare",
+                "--namespace",
+                "demo",
+                "--deployment",
+                "checkout",
+                "--run-id",
+                "smoke-42",
+                "--baseline",
+                "64b8d95f77",
+                "--candidate",
+                "75bc9649b6",
+                "--expected-per-revision",
+                "100",
+            ]
+            .into_iter()
+            .chain(routes.iter().flat_map(|route| ["--route", route]))
+            .map(str::to_owned)
+            .collect()
+        };
+        let routes = |cli: &Cli| -> Vec<String> {
+            match &cli.command {
+                Command::Compare(args) => args
+                    .routes
+                    .as_slice()
+                    .iter()
+                    .map(|route| route.as_str().to_owned())
+                    .collect(),
+                _ => Vec::new(),
+            }
+        };
+        let mut cli = Cli::try_parse_from(compare(&["GET /a"])).unwrap();
+        cli.try_update_from(compare(&["GET /b", "POST /c"]))
+            .unwrap();
+        assert_eq!(routes(&cli), ["GET /b", "POST /c"]);
+        let error = cli
+            .try_update_from(compare(&["GET /b", "GET /b"]))
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("--route 'GET /b' is given twice"),
+            "{error}"
+        );
+        for command in [
+            Routes::augment_args(clap::Command::new("t")),
+            Routes::augment_args_for_update(clap::Command::new("t")),
+        ] {
+            let matches = command
+                .try_get_matches_from(["t", "--route", "GET /a", "--route", "GET /b"])
+                .unwrap();
+            assert_eq!(
+                Routes::from_arg_matches(&matches).unwrap(),
+                Routes::new(vec!["GET /a".parse().unwrap(), "GET /b".parse().unwrap()]).unwrap()
+            );
+        }
+    }
+
+    #[test]
     fn each_command_carries_its_filters_into_the_next_command() {
         let filters = [
             "--namespace",
@@ -883,6 +981,18 @@ mod tests {
             ])
             .collect();
         assert_eq!(rerun_of(&compare), want);
+        let several: Vec<&str> = compare
+            .iter()
+            .copied()
+            .chain(["--route", "POST /cart"])
+            .collect();
+        assert_eq!(
+            rerun_of(&several),
+            Rerun {
+                route: None,
+                ..want.clone()
+            }
+        );
         assert_eq!(
             rerun_of(&[
                 "revgate",

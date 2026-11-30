@@ -12,7 +12,8 @@ use std::time::{Duration, Instant};
 
 use crate::diagnosis::ObservedSpans;
 use crate::domain::{
-    DeploymentName, Namespace, Observation, Revision, Route, RunId, ServerSpan, TimedSpan, TraceId,
+    DeploymentName, Namespace, Revision, Route, RouteObservation, RoutedSpan, Routes, RunId,
+    TimedSpan, TraceId,
 };
 use crate::trace::TraceSpan;
 
@@ -52,13 +53,13 @@ impl fmt::Display for QueryError {
 
 impl std::error::Error for QueryError {}
 
-/// Selects the SERVER spans of one test run on one route of one Deployment.
+/// Selects the SERVER spans of one test run on the routes of one Deployment.
 #[derive(Debug, Clone)]
 pub struct SpanQuery {
     pub namespace: Namespace,
     pub deployment: DeploymentName,
     pub run_id: RunId,
-    pub route: Route,
+    pub routes: Routes,
     pub baseline: Revision,
     pub candidate: Revision,
 }
@@ -100,7 +101,7 @@ pub trait TraceStore {
     /// The name of the store in messages, such as `IMBH`.
     fn name(&self) -> &'static str;
 
-    fn spans(&self, query: &SpanQuery, timeout: Duration) -> Result<Vec<ServerSpan>, QueryError>;
+    fn spans(&self, query: &SpanQuery, timeout: Duration) -> Result<Vec<RoutedSpan>, QueryError>;
 
     fn timed_spans(
         &self,
@@ -231,7 +232,7 @@ fn observe(
     expected: NonZeroU64,
     deadline: Instant,
     attempt: u32,
-) -> Result<Observation, QueryError> {
+) -> Result<Vec<RouteObservation>, QueryError> {
     let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
         return Err(QueryError {
@@ -240,15 +241,25 @@ fn observe(
         });
     }
     let spans = store.spans(query, remaining)?;
-    let observation = Observation::from_spans(&query.baseline, &query.candidate, &spans);
-    eprintln!(
-        "revgate: query {attempt}: baseline {} observed {}/{expected}, candidate {} observed {}/{expected}",
-        observation.baseline.revision,
-        observation.baseline.observed,
-        observation.candidate.revision,
-        observation.candidate.observed,
-    );
-    Ok(observation)
+    let observations =
+        RouteObservation::of_routes(&query.routes, &query.baseline, &query.candidate, &spans);
+    match observations.as_slice() {
+        [one] => eprintln!(
+            "revgate: query {attempt}: baseline {} observed {}/{expected}, candidate {} observed {}/{expected}",
+            one.observation.baseline.revision,
+            one.observation.baseline.observed,
+            one.observation.candidate.revision,
+            one.observation.candidate.observed,
+        ),
+        all => eprintln!(
+            "revgate: query {attempt}: {} of {} routes have {expected} spans of each revision",
+            all.iter()
+                .filter(|o| o.observation.is_sufficient(expected))
+                .count(),
+            all.len(),
+        ),
+    }
+    Ok(observations)
 }
 
 /// The part of `--timeout` that a command leaves for the process to start, write
@@ -257,21 +268,26 @@ pub fn closing_reserve(timeout: Duration) -> Duration {
     (timeout / 10).min(MAX_CLOSING_RESERVE)
 }
 
-/// Queries until both revisions reach `expected` spans or the polling time runs
-/// out, and returns the last observation. Polling time is `timeout` minus the
-/// closing reserve. Once one query has succeeded, a later query cut off by the
-/// polling time ends polling instead of failing it.
+/// Queries until both revisions of every route reach `expected` spans or the polling time
+/// runs out, and returns the last observation of each route. Polling time is `timeout` minus
+/// the closing reserve. Once one query has succeeded, a later query cut off by the polling
+/// time ends polling instead of failing it.
 pub fn poll(
     store: &dyn TraceStore,
     query: &SpanQuery,
     expected: NonZeroU64,
     timeout: Duration,
     interval: Duration,
-) -> Result<Observation, QueryError> {
+) -> Result<Vec<RouteObservation>, QueryError> {
     let deadline = Instant::now() + timeout - closing_reserve(timeout);
     let mut attempt = 1;
     let mut observation = observe(store, query, expected, deadline, attempt)?;
-    while !observation.is_sufficient(expected) && Instant::now() + interval < deadline {
+    let sufficient = |observations: &[RouteObservation]| {
+        observations
+            .iter()
+            .all(|o| o.observation.is_sufficient(expected))
+    };
+    while !sufficient(&observation) && Instant::now() + interval < deadline {
         thread::sleep(interval);
         attempt += 1;
         match observe(store, query, expected, deadline, attempt) {

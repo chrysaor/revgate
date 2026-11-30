@@ -21,6 +21,7 @@ use serde_json::{Value, json};
 
 const BASELINE: &str = "64b8d95f77";
 const CANDIDATE: &str = "75bc9649b6";
+const ROUTE: &str = "GET /checkout";
 
 fn trace_id(revision: &str, index: usize) -> String {
     let prefix = if revision == BASELINE { 0xb } else { 0xc };
@@ -31,6 +32,7 @@ fn row(revision: &str, index: usize, http_status: Value) -> Value {
     json!({
         "trace_id": trace_id(revision, index).to_uppercase(),
         "span_id": format!("{index:016X}"),
+        "route": ROUTE,
         "revision": revision,
         "http_status": http_status,
     })
@@ -556,6 +558,9 @@ fn argument_errors_exit_2_with_empty_stdout() {
 fn imbh_receives_a_post_to_api_query_naming_the_route_and_run() {
     let mut spans = rows(BASELINE, 100, |_| false);
     spans.extend(rows(CANDIDATE, 100, |_| false));
+    for span in &mut spans {
+        span["route"] = json!("GET /it's");
+    }
     let imbh = FakeImbh::serving(spans);
     let args = with(base_args(Some(&imbh.url)), "--route", "GET /it's");
 
@@ -575,7 +580,7 @@ fn imbh_receives_a_post_to_api_query_naming_the_route_and_run() {
     assert_eq!(
         columns,
         Some(
-            "hex(trace_id) AS trace_id, hex(span_id) AS span_id, \
+            "hex(trace_id) AS trace_id, hex(span_id) AS span_id, name AS route, \
              json_get_str(resource, 'k8s.pod.label.pod-template-hash') AS revision, \
              json_get_num(attributes, 'http.response.status_code') AS http_status"
         ),
@@ -618,7 +623,7 @@ fn the_attribute_flags_name_the_attributes_that_imbh_reads() {
     let (columns, filters) = columns_and_filters(&imbh.first_sql());
     assert_eq!(
         columns,
-        "hex(trace_id) AS trace_id, hex(span_id) AS span_id, \
+        "hex(trace_id) AS trace_id, hex(span_id) AS span_id, name AS route, \
          json_get_str(resource, 'k8s.pod.label.app.kubernetes.io/version') AS revision, \
          json_get_num(attributes, 'status') AS http_status"
     );
@@ -1698,5 +1703,535 @@ mod terminal {
         let (code, shown) = on_terminal(&["schema".to_owned(), "compare".to_owned()], &[]);
         assert_eq!(code, Some(0));
         assert_eq!(shown, revgate::report::COMPARE_SCHEMA);
+    }
+}
+
+mod one_route {
+    use super::*;
+    use common::with_output;
+
+    fn both(spans: Vec<Value>, flag: Option<(&str, &str)>) -> (Option<i32>, String, String) {
+        let imbh = FakeImbh::serving(spans);
+        let mut args = base_args(Some(&imbh.url));
+        if let Some((flag, value)) = flag {
+            args = with(args, flag, value);
+        }
+        let json = run(&with_output(&args, "json"));
+        let text = run(&with_output(&args, "text"));
+        assert_eq!(json.status.code(), text.status.code());
+        let shown = |output: &Output| {
+            String::from_utf8(output.stdout.clone())
+                .unwrap()
+                .replace(&imbh.url, "IMBH")
+        };
+        (json.status.code(), shown(&json), shown(&text))
+    }
+
+    fn regression() -> Vec<Value> {
+        let mut spans = rows(BASELINE, 100, |i| i < 2);
+        spans.extend(rows(CANDIDATE, 100, |i| i % 10 == 7));
+        spans
+    }
+
+    fn pass() -> Vec<Value> {
+        let mut spans = rows(BASELINE, 100, |_| false);
+        spans.extend(rows(CANDIDATE, 100, |_| false));
+        spans
+    }
+
+    #[test]
+    fn a_regression_of_one_route_keeps_the_bytes_it_had_before_several_routes() {
+        let (code, json, text) = both(regression(), None);
+
+        assert_eq!(code, Some(1));
+        assert_eq!(
+            json,
+            concat!(
+                r#"{"schema_version":1,"status":"regression","expected_per_revision":100,"#,
+                r#""baseline":{"revision":"64b8d95f77","observed":100,"http_5xx":2},"#,
+                r#""candidate":{"revision":"75bc9649b6","observed":100,"http_5xx":10},"#,
+                r#""delta_pp":8.0,"max_delta_pp":5.0,"resolution_pp":1.0,"#,
+                r#""interval_pp":{"low":0.988362952597098,"high":14.697911557206822},"#,
+                r#""warnings":["allowance_within_chance"],"evidence":["#,
+                r#"{"trace_id":"c0000000000000000000000000000007","http_status":500},"#,
+                r#"{"trace_id":"c0000000000000000000000000000011","http_status":500},"#,
+                r#"{"trace_id":"c000000000000000000000000000001b","http_status":500}]}"#,
+                "\n"
+            )
+        );
+        assert_eq!(
+            text,
+            "REGRESSION  the 5xx rate of the candidate rose by more than the allowance
+
+  revision    requests  5xx    rate
+  64b8d95f77       100    2   2.00%  baseline
+  75bc9649b6       100   10  10.00%  candidate
+
+  difference  +8 pp
+  allowed     5 pp
+  resolution  1 pp per failed request
+  interval    +0.99 to +14.7 pp (95%)
+  expected    100 spans per revision
+
+  warning  the allowance is inside the interval: chance alone can decide the verdict at these counts
+
+  evidence
+    c0000000000000000000000000000007  HTTP 500
+    c0000000000000000000000000000011  HTTP 500
+    c000000000000000000000000000001b  HTTP 500
+
+next
+  revgate trace c0000000000000000000000000000007 --imbh-url IMBH
+"
+        );
+    }
+
+    #[test]
+    fn a_pass_of_one_route_keeps_the_bytes_it_had_before_several_routes() {
+        let (code, json, text) = both(pass(), None);
+
+        assert_eq!(code, Some(0));
+        assert_eq!(
+            json,
+            concat!(
+                r#"{"schema_version":1,"status":"pass","expected_per_revision":100,"#,
+                r#""baseline":{"revision":"64b8d95f77","observed":100,"http_5xx":0},"#,
+                r#""candidate":{"revision":"75bc9649b6","observed":100,"http_5xx":0},"#,
+                r#""delta_pp":0.0,"max_delta_pp":5.0,"resolution_pp":1.0,"#,
+                r#""interval_pp":{"low":-2.7041544834568483,"high":2.7041544834568483},"#,
+                r#""warnings":[],"evidence":[]}"#,
+                "\n"
+            )
+        );
+        assert_eq!(
+            text,
+            "PASS  the 5xx rate of the candidate did not rise
+
+  revision    requests  5xx   rate
+  64b8d95f77       100    0  0.00%  baseline
+  75bc9649b6       100    0  0.00%  candidate
+
+  difference  0 pp
+  allowed     5 pp
+  resolution  1 pp per failed request
+  interval    -2.7 to +2.7 pp (95%)
+  expected    100 spans per revision
+"
+        );
+    }
+
+    #[test]
+    fn an_inconclusive_route_keeps_the_bytes_it_had_before_several_routes() {
+        let mut spans = rows(BASELINE, 100, |_| false);
+        spans.extend(rows(CANDIDATE, 80, |_| false));
+
+        let (code, json, text) = both(spans, Some(("--timeout", "1s")));
+
+        assert_eq!(code, Some(3));
+        assert_eq!(
+            json,
+            concat!(
+                r#"{"schema_version":1,"status":"inconclusive","reason":"insufficient_spans","#,
+                r#""expected_per_revision":100,"#,
+                r#""baseline":{"revision":"64b8d95f77","observed":100,"http_5xx":0},"#,
+                r#""candidate":{"revision":"75bc9649b6","observed":80,"http_5xx":0},"#,
+                r#""max_delta_pp":5.0,"evidence":[]}"#,
+                "\n"
+            )
+        );
+        assert_eq!(
+            text,
+            "INCONCLUSIVE  fewer spans than expected: the candidate has 80 of 100
+
+  revision    requests  5xx   rate
+  64b8d95f77       100    0  0.00%  baseline
+  75bc9649b6        80    0  0.00%  candidate
+
+  allowed   5 pp
+  expected  100 spans per revision
+
+next
+  revgate doctor --namespace demo --deployment checkout --run-id smoke-42 --route 'GET /checkout' --imbh-url IMBH
+"
+        );
+    }
+
+    #[test]
+    fn conflicting_rows_of_one_route_keep_the_bytes_they_had_before_several_routes() {
+        let mut spans = pass();
+        spans.push(row(CANDIDATE, 7, json!(500.0)));
+
+        let (code, json, text) = both(spans, None);
+
+        let error = "IMBH row 200: trace_id c0000000000000000000000000000007 span_id 0000000000000007 \
+                     has revision 75bc9649b6 and status 500, and an earlier row of the same span has \
+                     revision 75bc9649b6 and status 200";
+        assert_eq!(code, Some(4));
+        assert_eq!(
+            json,
+            format!(r#"{{"schema_version":1,"status":"query_failed","error":"{error}"}}"#) + "\n"
+        );
+        assert_eq!(
+            text,
+            format!("QUERY FAILED  the query to the trace store failed\n\n  error  {error}\n")
+        );
+    }
+}
+
+mod several_routes {
+    use super::*;
+    use common::{next_commands, text_stdout, with_output};
+
+    const CART: &str = "POST /cart";
+
+    fn routed(
+        route: &str,
+        offset: usize,
+        revision: &str,
+        count: usize,
+        failing: impl Fn(usize) -> bool,
+    ) -> Vec<Value> {
+        (0..count)
+            .map(|i| {
+                let mut row = row(
+                    revision,
+                    offset + i,
+                    json!(if failing(i) { 500.0 } else { 200.0 }),
+                );
+                row["route"] = json!(route);
+                row
+            })
+            .collect()
+    }
+
+    fn checkout_pass() -> Vec<Value> {
+        let mut spans = routed(ROUTE, 0, BASELINE, 100, |_| false);
+        spans.extend(routed(ROUTE, 0, CANDIDATE, 100, |_| false));
+        spans
+    }
+
+    fn cart_regression() -> Vec<Value> {
+        let mut spans = routed(CART, 0x1000, BASELINE, 100, |i| i < 2);
+        spans.extend(routed(CART, 0x1000, CANDIDATE, 100, |i| i % 10 == 7));
+        spans
+    }
+
+    fn cart_short() -> Vec<Value> {
+        let mut spans = routed(CART, 0x1000, BASELINE, 100, |_| false);
+        spans.extend(routed(CART, 0x1000, CANDIDATE, 80, |_| false));
+        spans
+    }
+
+    fn args(url: &str, routes: &[&str]) -> Vec<String> {
+        let mut args = base_args(Some(url));
+        let at = args.iter().position(|a| a == "--route").unwrap();
+        args.drain(at..at + 2);
+        for route in routes {
+            args.extend(["--route".to_owned(), (*route).to_owned()]);
+        }
+        args
+    }
+
+    fn alone(route: &str, spans: Vec<Value>, timeout: &str) -> Value {
+        let imbh = FakeImbh::serving(spans);
+        let output = run(&with(args(&imbh.url, &[route]), "--timeout", timeout));
+        let mut report = json_stdout(&output);
+        let object = report.as_object_mut().unwrap();
+        for key in ["schema_version", "expected_per_revision", "max_delta_pp"] {
+            object.remove(key);
+        }
+        object.insert("route".to_owned(), json!(route));
+        report
+    }
+
+    #[test]
+    fn a_regression_on_one_of_two_routes_exits_1_and_names_that_route() {
+        let mut spans = checkout_pass();
+        spans.extend(cart_regression());
+        let imbh = FakeImbh::serving(spans);
+
+        let output = run(&args(&imbh.url, &[ROUTE, CART]));
+
+        assert_eq!(output.status.code(), Some(1));
+        let report = json_stdout(&output);
+        assert!(
+            String::from_utf8(output.stdout.clone())
+                .unwrap()
+                .starts_with(concat!(
+                    r#"{"schema_version":1,"status":"regression","expected_per_revision":100,"#,
+                    r#""max_delta_pp":5.0,"routes":[{"route":"GET /checkout","status":"pass","#
+                )),
+            "{report}"
+        );
+        assert_eq!(report["routes"][0], alone(ROUTE, checkout_pass(), "10s"));
+        assert_eq!(report["routes"][1], alone(CART, cart_regression(), "10s"));
+        assert_eq!(report["routes"][1]["status"], "regression");
+        assert_eq!(report["routes"].as_array().unwrap().len(), 2);
+        assert_eq!(imbh.request_count(), 1);
+    }
+
+    #[test]
+    fn the_routes_keep_the_order_of_the_command_line() {
+        let mut spans = checkout_pass();
+        spans.extend(cart_regression());
+        let imbh = FakeImbh::serving(spans);
+
+        let report = json_stdout(&run(&args(&imbh.url, &[CART, ROUTE])));
+
+        assert_eq!(report["routes"][0]["route"], CART);
+        assert_eq!(report["routes"][1]["route"], ROUTE);
+    }
+
+    #[test]
+    fn one_query_asks_for_every_route() {
+        let imbh = FakeImbh::serving(Vec::new());
+
+        let output = run(&with(
+            args(&imbh.url, &[ROUTE, "GET /o'brien"]),
+            "--timeout",
+            "1s",
+        ));
+
+        assert_eq!(output.status.code(), Some(3));
+        let sql = imbh.first_sql();
+        assert!(sql.contains("name AS route"), "{sql}");
+        assert!(
+            sql.contains("AND name IN ('GET /checkout', 'GET /o''brien') AND"),
+            "{sql}"
+        );
+    }
+
+    #[test]
+    fn a_route_short_of_spans_is_inconclusive_and_the_other_is_judged_on_its_spans() {
+        let mut spans = checkout_pass();
+        spans.extend(cart_short());
+        let imbh = FakeImbh::serving(spans);
+
+        let output = run(&with(args(&imbh.url, &[ROUTE, CART]), "--timeout", "1s"));
+
+        assert_eq!(output.status.code(), Some(3));
+        let report = json_stdout(&output);
+        assert_eq!(report["status"], "inconclusive");
+        assert_eq!(report["routes"][0], alone(ROUTE, checkout_pass(), "1s"));
+        assert_eq!(report["routes"][1], alone(CART, cart_short(), "1s"));
+        assert_eq!(report["routes"][1]["reason"], "insufficient_spans");
+    }
+
+    #[test]
+    fn polling_goes_on_until_every_route_has_its_spans() {
+        let mut first = checkout_pass();
+        first.extend(cart_short());
+        let first = Value::Array(first).to_string();
+        let mut later = checkout_pass();
+        later.extend(cart_regression());
+        let later = Value::Array(later).to_string();
+        let imbh = FakeImbh::start(move |index| {
+            (
+                200,
+                if index == 0 {
+                    first.clone()
+                } else {
+                    later.clone()
+                },
+            )
+        });
+
+        let output = run(&args(&imbh.url, &[ROUTE, CART]));
+
+        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(imbh.request_count(), 2);
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            stderr.contains("query 1: 1 of 2 routes have 100 spans of each revision"),
+            "{stderr}"
+        );
+        assert!(
+            stderr.contains("query 2: 2 of 2 routes have 100 spans of each revision"),
+            "{stderr}"
+        );
+    }
+
+    #[test]
+    fn a_regression_outweighs_an_inconclusive_route() {
+        let mut spans = cart_regression();
+        let mut short = routed("GET /slow", 0x2000, BASELINE, 100, |_| false);
+        short.extend(routed("GET /slow", 0x2000, CANDIDATE, 10, |_| false));
+        spans.extend(short);
+        let imbh = FakeImbh::serving(spans);
+
+        let output = run(&with(
+            args(&imbh.url, &["GET /slow", CART]),
+            "--timeout",
+            "1s",
+        ));
+
+        assert_eq!(output.status.code(), Some(1));
+        let report = json_stdout(&output);
+        assert_eq!(report["status"], "regression");
+        assert_eq!(report["routes"][0]["status"], "inconclusive");
+    }
+
+    #[test]
+    fn every_route_that_passes_makes_the_run_pass() {
+        let mut spans = checkout_pass();
+        let mut cart = routed(CART, 0x1000, BASELINE, 100, |_| false);
+        cart.extend(routed(CART, 0x1000, CANDIDATE, 100, |i| i < 3));
+        spans.extend(cart);
+        let imbh = FakeImbh::serving(spans);
+
+        let output = run(&args(&imbh.url, &[ROUTE, CART]));
+
+        assert_eq!(output.status.code(), Some(0));
+        let report = json_stdout(&output);
+        assert_eq!(report["status"], "pass");
+        assert_eq!(report["routes"][1]["evidence"].as_array().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn a_route_given_twice_or_33_routes_are_an_argument_error_with_exit_2() {
+        let imbh = FakeImbh::serving(Vec::new());
+        let many: Vec<String> = (0..33).map(|i| format!("GET /{i}")).collect();
+        let many: Vec<&str> = many.iter().map(String::as_str).collect();
+        for (routes, message) in [
+            (
+                vec![ROUTE, CART, ROUTE],
+                "--route 'GET /checkout' is given twice",
+            ),
+            (many, "at most 32 --route values, got 33"),
+        ] {
+            let output = run(&args(&imbh.url, &routes));
+
+            assert_eq!(output.status.code(), Some(2));
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            assert!(stderr.contains(message), "{stderr}");
+            assert!(output.stdout.is_empty());
+        }
+        assert_eq!(imbh.request_count(), 0);
+    }
+
+    #[test]
+    fn a_row_of_a_route_that_was_not_asked_for_is_a_query_failure_that_does_not_repeat_its_name() {
+        let mut spans = checkout_pass();
+        let mut stray = row(CANDIDATE, 0x3000, json!(200.0));
+        stray["route"] = json!("GET /secret-\u{1b}[31m");
+        spans.push(stray);
+        for routes in [vec![ROUTE], vec![ROUTE, CART]] {
+            let imbh = FakeImbh::serving(spans.clone());
+
+            let output = run(&args(&imbh.url, &routes));
+
+            assert_eq!(output.status.code(), Some(4));
+            let report = json_stdout(&output);
+            let error = report["error"].as_str().unwrap();
+            assert!(
+                error.contains("route is not one of the --route values"),
+                "{error}"
+            );
+            assert!(!error.contains("secret"), "{error}");
+            assert!(!String::from_utf8_lossy(&output.stderr).contains("secret"));
+        }
+    }
+
+    #[test]
+    fn rows_of_one_span_on_two_routes_are_a_query_failure_that_names_both() {
+        let mut spans = checkout_pass();
+        spans.extend(cart_regression());
+        let mut twin = row(CANDIDATE, 7, json!(200.0));
+        twin["route"] = json!(CART);
+        spans.push(twin);
+        let imbh = FakeImbh::serving(spans);
+
+        let output = run(&args(&imbh.url, &[ROUTE, CART]));
+
+        assert_eq!(output.status.code(), Some(4));
+        let error = json_stdout(&output)["error"].as_str().unwrap().to_owned();
+        assert!(
+            error.ends_with(&format!(
+                "trace_id {} span_id {:016x} has route 'POST /cart', revision {CANDIDATE}, and status 200, \
+                 and an earlier row of the same span has route 'GET /checkout', revision {CANDIDATE}, and status 200",
+                trace_id(CANDIDATE, 7),
+                7
+            )),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn the_text_shows_the_worst_route_first_and_every_route_as_it_would_show_alone() {
+        let mut spans = checkout_pass();
+        spans.extend(cart_regression());
+        let imbh = FakeImbh::serving(spans);
+
+        let output = run(&with_output(&args(&imbh.url, &[ROUTE, CART]), "text"));
+
+        assert_eq!(output.status.code(), Some(1));
+        let text = text_stdout(&output).replace(&imbh.url, "IMBH");
+        let alone = |route: &str, spans: Vec<Value>| {
+            let imbh = FakeImbh::serving(spans);
+            let text = text_stdout(&run(&with_output(&args(&imbh.url, &[route]), "text")));
+            let body = text.split("\n\nnext\n").next().unwrap().to_owned();
+            body.lines()
+                .map(|line| {
+                    if line.is_empty() {
+                        String::new()
+                    } else {
+                        format!("  {line}")
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let want = format!(
+            "REGRESSION  the 5xx rate of the candidate rose by more than the allowance on 1 of 2 routes
+
+  status      difference  route
+  REGRESSION  +8 pp       POST /cart
+  PASS        0 pp        GET /checkout
+
+route  POST /cart
+{}
+
+route  GET /checkout
+{}
+
+next
+  revgate trace c0000000000000000000000000001007 --imbh-url IMBH
+",
+            alone(CART, cart_regression()),
+            alone(ROUTE, checkout_pass()),
+        );
+        assert_eq!(text, want);
+        assert_eq!(
+            next_commands(&text),
+            ["revgate trace c0000000000000000000000000001007 --imbh-url IMBH"]
+        );
+    }
+
+    #[test]
+    fn the_text_of_an_inconclusive_route_suggests_doctor_for_that_route() {
+        let mut spans = checkout_pass();
+        spans.extend(cart_short());
+        let imbh = FakeImbh::serving(spans);
+
+        let output = run(&with_output(
+            &with(args(&imbh.url, &[ROUTE, CART]), "--timeout", "1s"),
+            "text",
+        ));
+
+        assert_eq!(output.status.code(), Some(3));
+        let text = text_stdout(&output);
+        assert!(
+            text.starts_with(
+                "INCONCLUSIVE  fewer spans than expected on 1 of 2 routes\n\n  status        difference  route\n  INCONCLUSIVE  -           POST /cart\n  PASS          0 pp        GET /checkout\n"
+            ),
+            "{text}"
+        );
+        assert_eq!(
+            next_commands(&text),
+            [format!(
+                "revgate doctor --namespace demo --deployment checkout --run-id smoke-42 --route 'POST /cart' --imbh-url {}",
+                imbh.url
+            )]
+        );
     }
 }

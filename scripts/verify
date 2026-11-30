@@ -46,9 +46,10 @@ usage: scripts/verify <command>
                                   in front of imbhd at $tls_url and of ClickHouse at
                                   $clickhouse_tls_url with a CA in $tls_dir/ca.pem
   doctor                          check that the instance is ours and answers
-  send [--deployment <name>] <run-id> <rev:count:5xx[:mode]>
+  send [--deployment <name>] [--route <name>] <run-id> <rev:count:5xx[:mode]>
                                   send SERVER spans for one run, one item per revision,
-                                  of Deployment checkout unless --deployment names another;
+                                  of Deployment checkout unless --deployment names another,
+                                  named GET /checkout unless --route names another;
                                   mode text records every status as a string,
                                   mode not-a-number records the first status as a word,
                                   mode nan-status records the first status as the string NaN,
@@ -510,6 +511,9 @@ journeys() {
 	send --deployment doctor-many journey-doctor aaaaaaaaaa:10100:0 >/dev/null
 	send --deployment renamed journey-renamed aaaaaaaaaa:100:0:renamed bbbbbbbbbb:100:10:renamed >/dev/null
 	send --deployment quoted journey-quoted aaaaaaaaaa:100:0:quoted-route bbbbbbbbbb:100:0:quoted-route >/dev/null
+	send --deployment routes journey-routes aaaaaaaaaa:100:0 bbbbbbbbbb:100:0 >/dev/null
+	send --deployment routes --route 'POST /cart' journey-routes aaaaaaaaaa:100:0 bbbbbbbbbb:100:10 >/dev/null
+	send --deployment routes --route "GET /o'brien\\N\\" journey-routes aaaaaaaaaa:100:0 bbbbbbbbbb:100:0 >/dev/null
 	if ! synced >"$root/synced.txt"; then
 		cat "$root/synced.txt"
 		exit 1
@@ -603,6 +607,19 @@ journeys() {
 	journey compare-renamed-attributes-from-environment 1 '"candidate":{"revision":"bbbbbbbbbb","observed":100,"http_5xx":10},"delta_pp":10.0' \
 		--run-id journey-renamed --route 'GET /checkout'
 	unset REVGATE_REVISION_ATTRIBUTE REVGATE_RUN_ID_ATTRIBUTE REVGATE_STATUS_ATTRIBUTE
+	compare_deployment=routes
+	journey compare-routes-one-regressed 1 '"routes":[{"route":"GET /checkout","status":"pass",' \
+		--run-id journey-routes --route 'GET /checkout' --route 'POST /cart'
+	journey compare-routes-names-the-regressed-route 1 '{"route":"POST /cart","status":"regression","baseline"' \
+		--run-id journey-routes --route 'GET /checkout' --route 'POST /cart'
+	journey compare-routes-short 3 '{"route":"GET /missing","status":"inconclusive","reason":"insufficient_spans"' \
+		--run-id journey-routes --route 'GET /checkout' --route 'GET /missing'
+	journey compare-routes-regression-over-inconclusive 1 '{"schema_version":1,"status":"regression",' \
+		--run-id journey-routes --route 'GET /missing' --route 'POST /cart'
+	journey compare-routes-quoted 0 "{\"route\":\"GET /o'brien\\\\N\\\\\",\"status\":\"pass\"" \
+		--run-id journey-routes --route 'GET /checkout' --route "GET /o'brien\\N\\"
+	journey compare-routes-one-route-alone 1 '{"schema_version":1,"status":"regression","expected_per_revision":100,"baseline"' \
+		--run-id journey-routes --route 'POST /cart'
 	compare_deployment=checkout
 
 	revisions_journey() {
@@ -981,6 +998,13 @@ journeys() {
 	text_compare text-compare-regression 1 imbh journey-regression
 	text_compare text-compare-inconclusive 3 imbh journey-short
 	text_compare clickhouse-text-compare-regression 1 clickhouse journey-regression
+	text_routes() {
+		text_journey "$1" "$2" "$3" compare --namespace demo --deployment routes --baseline aaaaaaaaaa \
+			--candidate bbbbbbbbbb --expected-per-revision 100 --max-delta-pp 5 --timeout 3s --run-id journey-routes \
+			--route 'GET /checkout' --route 'GET /missing' --route 'POST /cart'
+	}
+	text_routes text-compare-routes 1 imbh
+	text_routes clickhouse-text-compare-routes 1 clickhouse
 	text_journey text-revisions 0 imbh revisions --namespace demo --deployment checkout --run-id journey-revisions \
 		--route 'GET /checkout' --timeout 3s
 	text_journey text-revisions-none 0 imbh revisions --namespace demo --deployment checkout --run-id journey-none \

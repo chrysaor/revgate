@@ -80,9 +80,54 @@ def duration(ns):
     return f"{ns / 1e9:.2f} s"
 
 
+RANK = {"pass": 0, "inconclusive": 1, "regression": 2}
+RUN = ("schema_version", "expected_per_revision", "max_delta_pp")
+
+
+def route_blocks(text):
+    blocks, name = {}, None
+    for line in text.splitlines():
+        if line.startswith("route  "):
+            name = line[len("route  "):]
+            blocks[name] = []
+        elif line == "next":
+            name = None
+        elif name is not None:
+            blocks[name].append(line[2:] if line.startswith("  ") else line)
+    return {name: "\n".join(lines).strip("\n") for name, lines in blocks.items()}
+
+
+def check_routes(c, report, text):
+    routes = report["routes"]
+    worst = [r for r in routes if r["status"] == report["status"]]
+    if report["status"] == "regression":
+        summary = f"the 5xx rate of the candidate rose by more than the allowance on {len(worst)} of {len(routes)} routes"
+    elif report["status"] == "inconclusive":
+        summary = f"fewer spans than expected on {len(worst)} of {len(routes)} routes"
+    else:
+        summary = f"the 5xx rate of the candidate stayed within the allowance on all {len(routes)} routes"
+    c.expect(headline(text) == summary, f"the headline says {summary!r}")
+    order = sorted(routes, key=lambda r: -RANK[r["status"]])
+    lines = text.splitlines()
+    table = list(itertools.takewhile(lambda line: line != "", lines[3:]))
+    c.expect(lines[2].split() == ["status", "difference", "route"], "a table of the routes follows the headline")
+    shown = [(line[2:].split("  ")[0], line.rstrip().rsplit("  ", 1)[-1].strip()) for line in table]
+    c.expect(shown == [(WORDS[r["status"]], r["route"]) for r in order], "the table has a row for each route of the JSON, worst first")
+    blocks = route_blocks(text)
+    c.expect(list(blocks) == [r["route"] for r in order], "a block under the name of each route follows, worst first")
+    for route in order:
+        alone = {**{k: report[k] for k in RUN}, **{k: v for k, v in route.items() if k != "route"}}
+        block = blocks.get(route["route"], "")
+        c.expect(block.startswith(WORDS[route["status"]] + "  "), f"the block of {route['route']!r} starts with {WORDS[route['status']]}")
+        check_compare(c, alone, block)
+
+
 def check_compare(c, report, text):
     if report["status"] == "query_failed":
         c.expect(field(text, "error") == report["error"], "the error is the error of the JSON")
+        return
+    if "routes" in report:
+        check_routes(c, report, text)
         return
     if report["status"] == "regression":
         summary = "the 5xx rate of the candidate rose by more than the allowance"

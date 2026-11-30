@@ -54,11 +54,15 @@ def post(urls, body):
 
 def main():
     args = sys.argv[1:]
-    deployment = "checkout"
-    if len(args) > 2 and args[1] == "--deployment":
-        deployment = args[2]
+    deployment, route = "checkout", "GET /checkout"
+    while len(args) > 2 and args[1] in ("--deployment", "--route"):
+        if args[1] == "--deployment":
+            deployment = args[2]
+        else:
+            route = args[2]
         del args[1:3]
     url, run_id = args[0], args[1]
+    seed = f"{deployment}/{run_id}" + ("" if route == "GET /checkout" else f"/{route}")
     plan = {}
     for item in args[2:]:
         revision, count, failures, *mode = item.split(":")
@@ -89,13 +93,13 @@ def main():
                 del attrs["http.response.status_code"]
             if mode == "renamed":
                 attrs = renamed(attrs)
-            name = "GET" if i == 0 and mode == "no-route" else QUOTED_ROUTE if mode == "quoted-route" else "GET /checkout"
-            body, trace_id = span(f"{deployment}/{run_id}/{revision}/{i}", name, SERVER, attrs, now + i)
+            name = "GET" if i == 0 and mode == "no-route" else QUOTED_ROUTE if mode == "quoted-route" else route
+            body, trace_id = span(f"{seed}/{revision}/{i}", name, SERVER, attrs, now + i)
             spans.append(body)
             if i < 20:
                 if mode == "conflict" and i == 0:
                     attrs = dict(attrs, **{"http.response.status_code": 700 - status})
-                resent.append(span(f"{deployment}/{run_id}/{revision}/{i}", name, SERVER, attrs, now + i)[0])
+                resent.append(span(f"{seed}/{revision}/{i}", name, SERVER, attrs, now + i)[0])
             if status == 500:
                 failed.append(trace_id)
         noise_attrs = renamed if mode == "renamed" else dict

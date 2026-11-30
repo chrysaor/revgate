@@ -5,8 +5,8 @@ use std::time::Duration;
 use serde::de::DeserializeOwned;
 
 use crate::diagnosis::ObservedSpans;
-use crate::domain::{AttributeName, AttributeNames, ServerSpan, TimedSpan};
-use crate::rows::{self, Event, ObservedRow, Row, TimedRow, TraceRow};
+use crate::domain::{AttributeName, AttributeNames, RoutedSpan, Routes, TimedSpan};
+use crate::rows::{self, Event, ObservedRow, RouteRow, TimedRow, TraceRow};
 use crate::store::{
     self, CaCertificates, DOCTOR_ROW_LIMIT, DoctorQuery, QueryError, RevisionQuery, SpanQuery,
     TraceQuery, TraceStore,
@@ -45,18 +45,24 @@ impl SpanQuery {
     pub fn imbh_sql(&self, attributes: &AttributeNames) -> String {
         let revision = revision_column(attributes);
         format!(
-            "SELECT hex(trace_id) AS trace_id, hex(span_id) AS span_id, {revision} AS revision, \
-             {status} AS http_status \
+            "SELECT hex(trace_id) AS trace_id, hex(span_id) AS span_id, name AS route, \
+             {revision} AS revision, {status} AS http_status \
              FROM spans \
              WHERE kind = 'SERVER' \
-             AND name = {route} \
+             AND name IN ({routes}) \
              AND json_get_str(resource, 'k8s.namespace.name') = {namespace} \
              AND json_get_str(resource, 'k8s.deployment.name') = {deployment} \
              AND {run_id_column} = {run_id} \
              AND {revision} IN ({baseline}, {candidate})",
             status = status_column(attributes),
             run_id_column = run_id_column(attributes),
-            route = sql_literal(self.route.as_str()),
+            routes = self
+                .routes
+                .as_slice()
+                .iter()
+                .map(|route| sql_literal(route.as_str()))
+                .collect::<Vec<_>>()
+                .join(", "),
             namespace = sql_literal(self.namespace.as_str()),
             deployment = sql_literal(self.deployment.as_str()),
             run_id = sql_literal(self.run_id.as_str()),
@@ -163,8 +169,12 @@ fn decode_rows<R: DeserializeOwned>(body: &str) -> Result<Vec<R>, QueryError> {
 }
 
 /// Parses a `/api/query` response body of `SpanQuery::imbh_sql` with `rows::spans`.
-pub fn parse_spans(status: &AttributeName, body: &str) -> Result<Vec<ServerSpan>, QueryError> {
-    rows::spans(STORE, status, decode_rows::<Row>(body)?)
+pub fn parse_spans(
+    status: &AttributeName,
+    routes: &Routes,
+    body: &str,
+) -> Result<Vec<RoutedSpan>, QueryError> {
+    rows::spans(STORE, status, routes, decode_rows::<RouteRow>(body)?)
 }
 
 /// Parses a `/api/query` response body of `RevisionQuery::imbh_sql` with `rows::timed_spans`.
@@ -234,9 +244,9 @@ impl TraceStore for Client {
         STORE
     }
 
-    fn spans(&self, query: &SpanQuery, timeout: Duration) -> Result<Vec<ServerSpan>, QueryError> {
+    fn spans(&self, query: &SpanQuery, timeout: Duration) -> Result<Vec<RoutedSpan>, QueryError> {
         let body = self.post(&query.imbh_sql(&self.attributes), timeout)?;
-        parse_spans(&self.attributes.status, &body)
+        parse_spans(&self.attributes.status, &query.routes, &body)
     }
 
     fn timed_spans(
@@ -283,12 +293,21 @@ mod tests {
 
     use super::*;
 
-    use crate::domain::StartTime;
+    use crate::domain::{Routes, StartTime};
 
     fn row(trace: &str, span: &str, revision: &str, http_status: Value) -> Value {
         serde_json::json!({
-            "trace_id": trace, "span_id": span, "revision": revision, "http_status": http_status
+            "trace_id": trace, "span_id": span, "route": "GET /", "revision": revision,
+            "http_status": http_status
         })
+    }
+
+    fn parse_spans(status: &AttributeName, body: &str) -> Result<Vec<RoutedSpan>, QueryError> {
+        super::parse_spans(
+            status,
+            &Routes::new(vec!["GET /".parse().unwrap()]).unwrap(),
+            body,
+        )
     }
 
     fn one_row(http_status: Value) -> String {
@@ -311,7 +330,7 @@ mod tests {
         let spans = parse_spans(&status_attribute(), &body).unwrap();
         let got: Vec<(&str, u16)> = spans
             .iter()
-            .map(|s| (s.trace_id.as_str(), s.http_status.code()))
+            .map(|s| (s.span.trace_id.as_str(), s.span.http_status.code()))
             .collect();
         assert_eq!(
             got,
@@ -346,7 +365,7 @@ mod tests {
     fn a_row_without_a_status_code_is_an_error() {
         assert!(parse_spans(&status_attribute(), &one_row(Value::Null)).is_err());
         let body = serde_json::json!([{
-            "trace_id": "a".repeat(32), "span_id": "1".repeat(16), "revision": "rev"
+            "trace_id": "a".repeat(32), "span_id": "1".repeat(16), "route": "GET /", "revision": "rev"
         }]);
         assert!(parse_spans(&status_attribute(), &body.to_string()).is_err());
     }
@@ -471,7 +490,7 @@ mod properties {
 
     use super::*;
 
-    use crate::domain::{Observation, Route, SpanId, TraceId};
+    use crate::domain::{Route, RouteObservation, Routes, ServerSpan, SpanId, TraceId};
 
     fn config() -> Config {
         Config {
@@ -525,34 +544,61 @@ mod properties {
             .prop_filter_map("not a route", |s| s.parse().ok())
     }
 
+    pub(super) fn routes() -> impl Strategy<Value = Routes> {
+        proptest::collection::vec(route(), 1..5)
+            .prop_filter_map("a route given twice", |routes| Routes::new(routes).ok())
+    }
+
     fn span_query() -> impl Strategy<Value = SpanQuery> {
-        (token(), token(), token(), route(), token(), token()).prop_map(
-            |(namespace, deployment, run_id, route, baseline, candidate)| SpanQuery {
+        (token(), token(), token(), routes(), token(), token()).prop_map(
+            |(namespace, deployment, run_id, routes, baseline, candidate)| SpanQuery {
                 namespace,
                 deployment,
                 run_id,
-                route,
+                routes,
                 baseline,
                 candidate,
             },
         )
     }
 
-    fn reference_query() -> SpanQuery {
+    fn reference_query(routes: usize) -> SpanQuery {
         SpanQuery {
             namespace: "demo".parse().unwrap(),
             deployment: "checkout".parse().unwrap(),
             run_id: "smoke-42".parse().unwrap(),
-            route: "GET /checkout".parse().unwrap(),
+            routes: Routes::new(
+                (0..routes)
+                    .map(|i| format!("GET /{i}").parse().unwrap())
+                    .collect(),
+            )
+            .unwrap(),
             baseline: "aaaaaaaaaa".parse().unwrap(),
             candidate: "bbbbbbbbbb".parse().unwrap(),
         }
+    }
+
+    /// The routes of the rows of `Span`: a plain one, and one with a quote, a backslash, and
+    /// the text that ClickHouse reads as null.
+    const ROUTES: [&str; 2] = ["GET /a", "GET /o'b\\N"];
+
+    fn span_routes() -> Routes {
+        Routes::new(ROUTES.iter().map(|r| r.parse().unwrap()).collect()).unwrap()
+    }
+
+    pub(super) fn parse_routed(body: &str) -> Result<Vec<RoutedSpan>, QueryError> {
+        parse_spans(&status_attribute(), &span_routes(), body)
+    }
+
+    pub(super) fn parse_plain(body: &str) -> Result<Vec<ServerSpan>, QueryError> {
+        parse_routed(body).map(|routed| routed.into_iter().map(|r| r.span).collect())
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
     struct Span {
         trace: u8,
         span: u8,
+        route: u8,
         revision: u8,
         status: u16,
     }
@@ -560,19 +606,19 @@ mod properties {
     const REVISIONS: [&str; 3] = ["base", "cand", "other"];
 
     fn spans() -> impl Strategy<Value = Vec<Span>> {
-        proptest::collection::btree_map((0u8..8, 0u8..4), (0u8..3, 100u16..600), 0..24).prop_map(
-            |spans| {
+        proptest::collection::btree_map((0u8..8, 0u8..4), (0u8..2, 0u8..3, 100u16..600), 0..24)
+            .prop_map(|spans| {
                 spans
                     .into_iter()
-                    .map(|((trace, span), (revision, status))| Span {
+                    .map(|((trace, span), (route, revision, status))| Span {
                         trace,
                         span,
+                        route,
                         revision,
                         status,
                     })
                     .collect()
-            },
-        )
+            })
     }
 
     fn ids(span: &Span) -> (String, String) {
@@ -592,6 +638,7 @@ mod properties {
         serde_json::json!({
             "trace_id": trace_id,
             "span_id": span_id,
+            "route": ROUTES[usize::from(span.route)],
             "revision": REVISIONS[usize::from(span.revision)],
             "http_status": f64::from(span.status),
         })
@@ -607,28 +654,42 @@ mod properties {
             .collect()
     }
 
-    fn observe(body: &str) -> (Vec<(TraceId, SpanId, u16)>, Observation) {
-        let spans = parse_spans(&status_attribute(), body).unwrap();
-        let mut keys: Vec<(TraceId, SpanId, u16)> = spans
+    type Key = (TraceId, SpanId, String, u16);
+
+    fn observe(body: &str) -> (Vec<Key>, Vec<RouteObservation>) {
+        let spans = parse_routed(body).unwrap();
+        let mut keys: Vec<Key> = spans
             .iter()
-            .map(|s| (s.trace_id.clone(), s.span_id.clone(), s.http_status.code()))
+            .map(|s| {
+                (
+                    s.span.trace_id.clone(),
+                    s.span.span_id.clone(),
+                    s.route.as_str().to_owned(),
+                    s.span.http_status.code(),
+                )
+            })
             .collect();
         keys.sort();
-        let mut observation = Observation::from_spans(
+        let mut observations = RouteObservation::of_routes(
+            &span_routes(),
             &REVISIONS[0].parse().unwrap(),
             &REVISIONS[1].parse().unwrap(),
             &spans,
         );
-        observation
-            .candidate_failures
-            .sort_by(|a, b| (&a.trace_id, &a.span_id).cmp(&(&b.trace_id, &b.span_id)));
-        (keys, observation)
+        for routed in &mut observations {
+            routed
+                .observation
+                .candidate_failures
+                .sort_by(|a, b| (&a.trace_id, &a.span_id).cmp(&(&b.trace_id, &b.span_id)));
+        }
+        (keys, observations)
     }
 
-    fn conflicting(span: &Span, revision_offset: u8, status_offset: u16) -> Span {
+    fn conflicting(span: &Span, (route, revision, status): (u8, u8, u16)) -> Span {
         Span {
-            revision: (span.revision + revision_offset) % 3,
-            status: 100 + (span.status - 100 + status_offset) % 500,
+            route: (span.route + route) % 2,
+            revision: (span.revision + revision) % 3,
+            status: 100 + (span.status - 100 + status) % 500,
             ..span.clone()
         }
     }
@@ -649,6 +710,7 @@ mod properties {
                     prop_oneof![
                         Just("trace_id".to_owned()),
                         Just("span_id".to_owned()),
+                        Just("route".to_owned()),
                         Just("revision".to_owned()),
                         Just("http_status".to_owned()),
                         any::<String>(),
@@ -679,6 +741,13 @@ mod properties {
         (
             field("[0-9a-fA-F]{32}".prop_map(Value::from).boxed()),
             field("[0-9a-fA-F]{16}".prop_map(Value::from).boxed()),
+            field(
+                prop_oneof![
+                    proptest::sample::select(ROUTES.to_vec()).prop_map(Value::from),
+                    "GET /[a-c]|get /a|GET /a ".prop_map(Value::from),
+                ]
+                .boxed(),
+            ),
             field("[A-Za-z0-9._-]{1,12}".prop_map(Value::from).boxed()),
             field(
                 prop_oneof![
@@ -689,10 +758,11 @@ mod properties {
                 .boxed(),
             ),
         )
-            .prop_map(|(trace_id, span_id, revision, http_status)| {
+            .prop_map(|(trace_id, span_id, route, revision, http_status)| {
                 let fields = [
                     ("trace_id", trace_id),
                     ("span_id", span_id),
+                    ("route", route),
                     ("revision", revision),
                     ("http_status", http_status),
                 ];
@@ -726,15 +796,16 @@ mod properties {
             names in attribute_names(),
         ) {
             let (skeleton, literals) = split_literals(&query.imbh_sql(&names)).unwrap();
-            let (reference, _) =
-                split_literals(&reference_query().imbh_sql(&AttributeNames::default())).unwrap();
+            let routes = query.routes.as_slice();
+            let (reference, _) = split_literals(
+                &reference_query(routes.len()).imbh_sql(&AttributeNames::default()),
+            )
+            .unwrap();
             prop_assert_eq!(skeleton, reference);
             let revision_key = names.revision.as_str();
-            let expected = [
-                revision_key,
-                names.status.as_str(),
-                "SERVER",
-                query.route.as_str(),
+            let mut expected = vec![revision_key, names.status.as_str(), "SERVER"];
+            expected.extend(routes.iter().map(Route::as_str));
+            expected.extend([
                 "k8s.namespace.name",
                 query.namespace.as_str(),
                 "k8s.deployment.name",
@@ -744,19 +815,19 @@ mod properties {
                 revision_key,
                 query.baseline.as_str(),
                 query.candidate.as_str(),
-            ];
-            prop_assert_eq!(literals, expected.map(str::to_owned).to_vec());
+            ]);
+            prop_assert_eq!(literals, expected.into_iter().map(str::to_owned).collect::<Vec<_>>());
         }
 
         #[test]
         fn parse_spans_never_panics_on_any_text(bytes in proptest::collection::vec(any::<u8>(), 0..300)) {
-            let _ = parse_spans(&status_attribute(), &String::from_utf8_lossy(&bytes));
+            let _ = parse_routed(&String::from_utf8_lossy(&bytes));
         }
 
         #[test]
         fn parse_spans_never_panics_on_any_json(value in any_row()) {
-            let _ = parse_spans(&status_attribute(), &value.to_string());
-            let _ = parse_spans(&status_attribute(), &Value::Array(vec![value]).to_string());
+            let _ = parse_routed(&value.to_string());
+            let _ = parse_routed(&Value::Array(vec![value]).to_string());
         }
 
         #[test]
@@ -764,18 +835,23 @@ mod properties {
             (conflict, rows) in spans()
                 .prop_filter("no span", |spans| !spans.is_empty())
                 .prop_flat_map(|spans| {
-                    let offsets = prop_oneof![(1u8..3, Just(0u16)), (Just(0u8), 1u16..500), (1u8..3, 1u16..500)];
+                    let offsets = prop_oneof![
+                        (Just(1u8), Just(0u8), Just(0u16)),
+                        (Just(0u8), 1u8..3, Just(0u16)),
+                        (Just(0u8), Just(0u8), 1u16..500),
+                        (0u8..2, 1u8..3, 1u16..500),
+                    ];
                     let copies = proptest::collection::vec((1usize..4, any::<bool>()), spans.len());
                     (Just(spans.clone()), 0..spans.len(), offsets, copies)
                 })
-                .prop_flat_map(|(spans, pick, (revision_offset, status_offset), copies)| {
+                .prop_flat_map(|(spans, pick, offsets, copies)| {
                     let conflict = spans[pick].clone();
                     let mut rows = resent_rows(&spans, &copies);
-                    rows.push(row(&conflicting(&conflict, revision_offset, status_offset), false));
+                    rows.push(row(&conflicting(&conflict, offsets), false));
                     (Just(conflict), Just(rows).prop_shuffle())
                 }),
         ) {
-            let error = parse_spans(&status_attribute(), &Value::Array(rows).to_string()).unwrap_err().to_string();
+            let error = parse_routed(&Value::Array(rows).to_string()).unwrap_err().to_string();
             let (trace_id, span_id) = ids(&conflict);
             prop_assert!(error.contains(&trace_id) && error.contains(&span_id), "{}", error);
         }
@@ -849,8 +925,9 @@ mod properties {
             let whole = start_ns.is_i64();
             let mut row = row;
             row["start_ns"] = start_ns;
+            row["route"] = Value::from(ROUTES[0]);
             let body = Value::Array(vec![row]).to_string();
-            let plain = parse_spans(&status_attribute(), &body);
+            let plain = parse_plain(&body);
             match parse_timed_spans(&status_attribute(), &body) {
                 Ok(timed) => {
                     prop_assert!(whole, "{}", body);
@@ -898,7 +975,7 @@ mod properties {
                 .prop_flat_map(|(spans, pick, (revision_offset, status_offset, start_offset), copies)| {
                     let (span, start) = spans[pick].clone();
                     let mut rows = resent_timed_rows(&spans, &copies);
-                    let other = (conflicting(&span, revision_offset, status_offset), start.wrapping_add(start_offset));
+                    let other = (conflicting(&span, (0, revision_offset, status_offset)), start.wrapping_add(start_offset));
                     rows.push(timed_row(&other, false));
                     (Just(span), Just(rows).prop_shuffle())
                 }),
@@ -1197,7 +1274,9 @@ mod doctor_properties {
     use proptest::test_runner::Config;
     use serde_json::{Value, json};
 
-    use super::properties::{any_row, attribute_names, near_row, route, split_literals, token};
+    use super::properties::{
+        any_row, attribute_names, near_row, parse_plain, route, split_literals, token,
+    };
     use super::*;
 
     use crate::domain::{HttpStatus, Revision, SpanId, TraceId};
@@ -1318,7 +1397,7 @@ mod doctor_properties {
             row["name"] = Value::from(name);
             row["has_run_id"] = Value::from(has_run_id);
             let body = Value::Array(vec![row]).to_string();
-            if let Ok(spans) = parse_spans(&status_attribute(), &body) {
+            if let Ok(spans) = parse_plain(&body) {
                 let observed = parse_observed_spans(&body).unwrap();
                 let kept: Vec<(TraceId, SpanId, Option<Revision>, Option<HttpStatus>)> = observed
                     .spans

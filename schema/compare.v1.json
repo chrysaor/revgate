@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/chrysaor/revgate/blob/main/schema/compare.v1.json",
   "title": "revgate compare output",
-  "description": "The single JSON object that `revgate compare` writes to stdout. Exit codes: 0 pass, 1 regression, 3 inconclusive, 4 query_failed. Exit code 5 means that revgate could not write this object. A warning never changes the status or the exit code.",
+  "description": "The single JSON object that `revgate compare` writes to stdout. Exit codes: 0 pass, 1 regression, 3 inconclusive, 4 query_failed. Exit code 5 means that revgate could not write this object. A warning never changes the status or the exit code. With one --route, the object is the verdict of that route. With several, it holds the verdict of each route in `routes`, and its status is the worst status of the routes.",
   "type": "object",
   "required": ["schema_version", "status"],
   "properties": {
@@ -33,33 +33,11 @@
         "expected_per_revision": { "$ref": "#/$defs/expected_per_revision" },
         "baseline": { "$ref": "#/$defs/tally" },
         "candidate": { "$ref": "#/$defs/tally" },
-        "delta_pp": {
-          "description": "Candidate 5xx rate minus baseline 5xx rate, in percentage points of observed spans.",
-          "type": "number"
-        },
+        "delta_pp": { "$ref": "#/$defs/delta_pp" },
         "max_delta_pp": { "$ref": "#/$defs/max_delta_pp" },
-        "resolution_pp": {
-          "description": "The change of delta_pp that one more failed candidate span makes: 100 divided by the observed candidate spans.",
-          "type": "number",
-          "exclusiveMinimum": 0
-        },
-        "interval_pp": {
-          "description": "The 95% Agresti-Caffo confidence interval of the candidate 5xx rate minus the baseline 5xx rate, in percentage points, cut to -100 and 100. It shows how far chance alone moves the difference at these counts.",
-          "type": "object",
-          "required": ["low", "high"],
-          "additionalProperties": false,
-          "properties": {
-            "low": { "type": "number", "minimum": -100, "maximum": 100 },
-            "high": { "type": "number", "minimum": -100, "maximum": 100 }
-          }
-        },
-        "warnings": {
-          "description": "Reasons to doubt the verdict at these counts, in this order. allowance_below_resolution: max_delta_pp is smaller than resolution_pp, so one failed request decides the verdict. allowance_within_chance: interval_pp holds a difference at most max_delta_pp and one above it, so chance alone can decide the verdict. A warning never changes the status or the exit code.",
-          "type": "array",
-          "maxItems": 2,
-          "uniqueItems": true,
-          "items": { "enum": ["allowance_below_resolution", "allowance_within_chance"] }
-        },
+        "resolution_pp": { "$ref": "#/$defs/resolution_pp" },
+        "interval_pp": { "$ref": "#/$defs/interval_pp" },
+        "warnings": { "$ref": "#/$defs/warnings" },
         "evidence": { "$ref": "#/$defs/evidence" }
       }
     },
@@ -98,9 +76,128 @@
         "status": { "const": "query_failed" },
         "error": { "type": "string" }
       }
+    },
+    {
+      "description": "Several --route values were given, and each route was judged on its own spans with the same expected_per_revision and max_delta_pp.",
+      "type": "object",
+      "required": ["schema_version", "status", "expected_per_revision", "max_delta_pp", "routes"],
+      "additionalProperties": false,
+      "properties": {
+        "schema_version": { "const": 1 },
+        "status": {
+          "description": "The worst status of the routes: regression when a route is a regression, otherwise inconclusive when a route is inconclusive, otherwise pass.",
+          "enum": ["pass", "regression", "inconclusive"]
+        },
+        "expected_per_revision": { "$ref": "#/$defs/expected_per_revision" },
+        "max_delta_pp": { "$ref": "#/$defs/max_delta_pp" },
+        "routes": {
+          "description": "The verdict of each route, in the order of the --route values.",
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 32,
+          "items": {
+            "oneOf": [
+              {
+                "description": "Both revisions of the route reached the expected span count and were compared.",
+                "type": "object",
+                "required": [
+                  "route",
+                  "status",
+                  "baseline",
+                  "candidate",
+                  "delta_pp",
+                  "resolution_pp",
+                  "interval_pp",
+                  "warnings",
+                  "evidence"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "route": { "$ref": "#/$defs/route" },
+                  "status": { "enum": ["pass", "regression"] },
+                  "baseline": { "$ref": "#/$defs/tally" },
+                  "candidate": { "$ref": "#/$defs/tally" },
+                  "delta_pp": { "$ref": "#/$defs/delta_pp" },
+                  "resolution_pp": { "$ref": "#/$defs/resolution_pp" },
+                  "interval_pp": { "$ref": "#/$defs/interval_pp" },
+                  "warnings": { "$ref": "#/$defs/warnings" },
+                  "evidence": { "$ref": "#/$defs/evidence" }
+                }
+              },
+              {
+                "description": "At least one revision of the route reported fewer spans than expected before the timeout.",
+                "type": "object",
+                "required": ["route", "status", "reason", "baseline", "candidate", "evidence"],
+                "additionalProperties": false,
+                "properties": {
+                  "route": { "$ref": "#/$defs/route" },
+                  "status": { "const": "inconclusive" },
+                  "reason": { "enum": ["insufficient_spans"] },
+                  "baseline": { "$ref": "#/$defs/tally" },
+                  "candidate": { "$ref": "#/$defs/tally" },
+                  "evidence": { "$ref": "#/$defs/evidence" }
+                }
+              }
+            ]
+          }
+        }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "routes": { "contains": { "properties": { "status": { "const": "regression" } } } } } },
+          "then": { "properties": { "status": { "const": "regression" } } }
+        },
+        {
+          "if": {
+            "properties": {
+              "routes": {
+                "not": { "contains": { "properties": { "status": { "const": "regression" } } } },
+                "contains": { "properties": { "status": { "const": "inconclusive" } } }
+              }
+            }
+          },
+          "then": { "properties": { "status": { "const": "inconclusive" } } }
+        },
+        {
+          "if": { "properties": { "routes": { "items": { "properties": { "status": { "const": "pass" } } } } } },
+          "then": { "properties": { "status": { "const": "pass" } } }
+        }
+      ]
     }
   ],
   "$defs": {
+    "route": {
+      "description": "The SERVER span name of the route, `{method} {http.route}`, as given to --route.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512
+    },
+    "delta_pp": {
+      "description": "Candidate 5xx rate minus baseline 5xx rate, in percentage points of observed spans.",
+      "type": "number"
+    },
+    "resolution_pp": {
+      "description": "The change of delta_pp that one more failed candidate span makes: 100 divided by the observed candidate spans.",
+      "type": "number",
+      "exclusiveMinimum": 0
+    },
+    "interval_pp": {
+      "description": "The 95% Agresti-Caffo confidence interval of the candidate 5xx rate minus the baseline 5xx rate, in percentage points, cut to -100 and 100. It shows how far chance alone moves the difference at these counts.",
+      "type": "object",
+      "required": ["low", "high"],
+      "additionalProperties": false,
+      "properties": {
+        "low": { "type": "number", "minimum": -100, "maximum": 100 },
+        "high": { "type": "number", "minimum": -100, "maximum": 100 }
+      }
+    },
+    "warnings": {
+      "description": "Reasons to doubt the verdict at these counts, in this order. allowance_below_resolution: max_delta_pp is smaller than resolution_pp, so one failed request decides the verdict. allowance_within_chance: interval_pp holds a difference at most max_delta_pp and one above it, so chance alone can decide the verdict. A warning never changes the status or the exit code.",
+      "type": "array",
+      "maxItems": 2,
+      "uniqueItems": true,
+      "items": { "enum": ["allowance_below_resolution", "allowance_within_chance"] }
+    },
     "expected_per_revision": {
       "description": "Spans each revision had to report for a conclusive comparison.",
       "type": "integer",

@@ -12,8 +12,8 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
 use crate::diagnosis::ObservedSpans;
-use crate::domain::{AttributeName, AttributeNames, Identifier, ServerSpan, TimedSpan};
-use crate::rows::{self, Event, ObservedRow, Row, TimedRow, TraceRow};
+use crate::domain::{AttributeName, AttributeNames, Identifier, RoutedSpan, Routes, TimedSpan};
+use crate::rows::{self, Event, ObservedRow, RouteRow, TimedRow, TraceRow};
 use crate::store::{
     self, CaCertificates, DoctorQuery, QueryError, RevisionQuery, SpanQuery, TraceQuery, TraceStore,
 };
@@ -39,7 +39,10 @@ pub struct Table {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Statement {
     pub sql: String,
+    /// The `String` parameters.
     pub params: Vec<(&'static str, String)>,
+    /// The `Array(String)` parameters.
+    pub arrays: Vec<(&'static str, Vec<String>)>,
 }
 
 impl Statement {
@@ -52,12 +55,33 @@ impl Statement {
                 ("database", table.database.as_str().to_owned()),
                 ("table", table.table.as_str().to_owned()),
             ],
+            arrays: Vec::new(),
         }
     }
 
     fn with(mut self, name: &'static str, value: &str) -> Self {
         self.params.push((name, value.to_owned()));
         self
+    }
+
+    fn with_array<'a>(mut self, name: &'static str, values: impl Iterator<Item = &'a str>) -> Self {
+        self.arrays
+            .push((name, values.map(str::to_owned).collect()));
+        self
+    }
+
+    /// Every parameter as its name and the value that ClickHouse reads back as the value
+    /// given.
+    fn encoded(&self) -> impl Iterator<Item = (&'static str, String)> + '_ {
+        let params = self
+            .params
+            .iter()
+            .map(|(name, value)| (*name, param_value(value)));
+        let arrays = self
+            .arrays
+            .iter()
+            .map(|(name, values)| (*name, array_param_value(values)));
+        params.chain(arrays)
     }
 }
 
@@ -68,12 +92,23 @@ pub fn param_value(value: &str) -> String {
     value.replace('\\', "\\\\")
 }
 
-const COMPARE_SQL: &str = "SELECT TraceId AS trace_id, SpanId AS span_id, \
+/// ClickHouse reads the value of an `Array(String)` query parameter as an array literal, in
+/// which each element is quoted and a backslash escapes the next character. Each element is
+/// quoted with its backslashes and quotes escaped, and the value is not escaped again.
+pub fn array_param_value(values: &[String]) -> String {
+    let elements: Vec<String> = values
+        .iter()
+        .map(|value| format!("'{}'", value.replace('\\', "\\\\").replace('\'', "\\'")))
+        .collect();
+    format!("[{}]", elements.join(","))
+}
+
+const COMPARE_SQL: &str = "SELECT TraceId AS trace_id, SpanId AS span_id, SpanName AS route, \
      ResourceAttributes[{revision_attribute:String}] AS revision, \
      SpanAttributes[{status_attribute:String}] AS http_status \
      FROM {database:Identifier}.{table:Identifier} \
      WHERE SpanKind = 'Server' \
-     AND SpanName = {route:String} \
+     AND SpanName IN {routes:Array(String)} \
      AND ResourceAttributes['k8s.namespace.name'] = {namespace:String} \
      AND ResourceAttributes['k8s.deployment.name'] = {deployment:String} \
      AND SpanAttributes[{run_id_attribute:String}] = {run_id:String} \
@@ -125,12 +160,12 @@ impl SpanQuery {
             .with("revision_attribute", attributes.revision.as_str())
             .with("run_id_attribute", attributes.run_id.as_str())
             .with("status_attribute", attributes.status.as_str())
-            .with("route", self.route.as_str())
             .with("namespace", self.namespace.as_str())
             .with("deployment", self.deployment.as_str())
             .with("run_id", self.run_id.as_str())
             .with("baseline", self.baseline.as_str())
             .with("candidate", self.candidate.as_str())
+            .with_array("routes", self.routes.as_slice().iter().map(|r| r.as_str()))
     }
 }
 
@@ -218,8 +253,12 @@ fn decode_rows<R: DeserializeOwned>(body: &str) -> Result<Vec<R>, QueryError> {
 }
 
 /// Parses a `FORMAT JSON` answer of `SpanQuery::clickhouse_sql` with `rows::spans`.
-pub fn parse_spans(status: &AttributeName, body: &str) -> Result<Vec<ServerSpan>, QueryError> {
-    rows::spans(STORE, status, decode_rows::<Row>(body)?)
+pub fn parse_spans(
+    status: &AttributeName,
+    routes: &Routes,
+    body: &str,
+) -> Result<Vec<RoutedSpan>, QueryError> {
+    rows::spans(STORE, status, routes, decode_rows::<RouteRow>(body)?)
 }
 
 /// Parses a `FORMAT JSON` answer of `RevisionQuery::clickhouse_sql` with `rows::timed_spans`.
@@ -382,8 +421,8 @@ impl Client {
             .agent
             .post(&self.url)
             .content_type("text/plain; charset=utf-8");
-        for (name, value) in &statement.params {
-            request = request.query(format!("param_{name}"), param_value(value));
+        for (name, value) in statement.encoded() {
+            request = request.query(format!("param_{name}"), value);
         }
         if let Some(user) = &self.login.user {
             request = request.header("X-ClickHouse-User", user);
@@ -400,9 +439,9 @@ impl TraceStore for Client {
         STORE
     }
 
-    fn spans(&self, query: &SpanQuery, timeout: Duration) -> Result<Vec<ServerSpan>, QueryError> {
+    fn spans(&self, query: &SpanQuery, timeout: Duration) -> Result<Vec<RoutedSpan>, QueryError> {
         let body = self.post(query.clickhouse_sql(&self.table, &self.attributes), timeout)?;
-        parse_spans(&self.attributes.status, &body)
+        parse_spans(&self.attributes.status, &query.routes, &body)
     }
 
     fn timed_spans(
@@ -447,7 +486,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::domain::{SpanId, TraceId};
+    use crate::domain::{Routes, SpanId, TraceId};
     use crate::store::DOCTOR_ROW_LIMIT;
     use crate::trace::{Exception, SpanKind, SpanStatus};
 
@@ -591,22 +630,65 @@ mod tests {
         );
     }
 
+    fn routes() -> Routes {
+        Routes::new(vec!["GET /".parse().unwrap(), "POST /".parse().unwrap()]).unwrap()
+    }
+
     #[test]
     fn the_rows_are_the_data_of_the_answer() {
         let body = answer(json!([{
-            "trace_id": "A".repeat(32), "span_id": "1".repeat(16),
+            "trace_id": "A".repeat(32), "span_id": "1".repeat(16), "route": "POST /",
             "revision": "rev", "http_status": "503"
         }]));
-        let spans = parse_spans(&AttributeNames::default().status, &body).unwrap();
+        let spans = parse_spans(&AttributeNames::default().status, &routes(), &body).unwrap();
         assert_eq!(spans.len(), 1);
-        assert_eq!(spans[0].trace_id.as_str(), "a".repeat(32));
-        assert_eq!(spans[0].http_status.code(), 503);
+        assert_eq!(spans[0].route.as_str(), "POST /");
+        assert_eq!(spans[0].span.trace_id.as_str(), "a".repeat(32));
+        assert_eq!(spans[0].span.http_status.code(), 503);
+    }
+
+    #[test]
+    fn an_array_parameter_quotes_each_value_and_escapes_its_quotes_and_backslashes() {
+        let values = ["GET /o'b\\N\\", "a,b]", ""].map(str::to_owned);
+        assert_eq!(
+            array_param_value(&values),
+            "['GET /o\\'b\\\\N\\\\','a,b]','']"
+        );
+        assert_eq!(array_param_value(&[]), "[]");
+    }
+
+    #[test]
+    fn the_compare_sql_names_every_route_in_one_array_parameter() {
+        let query = SpanQuery {
+            namespace: "demo".parse().unwrap(),
+            deployment: "checkout".parse().unwrap(),
+            run_id: "smoke-42".parse().unwrap(),
+            routes: routes(),
+            baseline: "aaaaaaaaaa".parse().unwrap(),
+            candidate: "bbbbbbbbbb".parse().unwrap(),
+        };
+        let statement = query.clickhouse_sql(&table(), &AttributeNames::default());
+        assert!(statement.sql.contains("SpanName AS route"));
+        assert!(
+            statement
+                .sql
+                .contains(" AND SpanName IN {routes:Array(String)} AND ")
+        );
+        assert_eq!(
+            statement.arrays,
+            [("routes", vec!["GET /".to_owned(), "POST /".to_owned()])]
+        );
+        let encoded: Vec<(&str, String)> = statement.encoded().collect();
+        assert_eq!(
+            encoded.last(),
+            Some(&("routes", "['GET /','POST /']".to_owned()))
+        );
     }
 
     #[test]
     fn an_answer_that_is_not_an_object_with_data_is_an_error_that_names_clickhouse() {
         for body in ["[]", "{}", "not json", "{\"data\": {}}"] {
-            let error = parse_spans(&AttributeNames::default().status, body)
+            let error = parse_spans(&AttributeNames::default().status, &routes(), body)
                 .unwrap_err()
                 .to_string();
             assert!(
@@ -703,7 +785,7 @@ mod properties {
     use proptest::test_runner::Config;
 
     use super::*;
-    use crate::domain::{Route, TraceId};
+    use crate::domain::{Route, Routes, TraceId};
 
     fn config() -> Config {
         Config {
@@ -721,8 +803,12 @@ mod properties {
     }
 
     fn route() -> impl Strategy<Value = Route> {
-        prop_oneof![any::<String>(), "[ -~]{1,40}", "('|\\\\|[a-z /{}]){1,20}"]
-            .prop_filter_map("not a route", |s| s.parse().ok())
+        prop_oneof![
+            any::<String>(),
+            "[ -~]{1,40}",
+            "('|\\\\|N|,|\\[|\\]|[a-z /{}]){1,20}"
+        ]
+        .prop_filter_map("not a route", |s| s.parse().ok())
     }
 
     fn table() -> impl Strategy<Value = Table> {
@@ -742,17 +828,51 @@ mod properties {
         (table(), attribute_names())
     }
 
+    fn routes() -> impl Strategy<Value = Routes> {
+        proptest::collection::vec(route(), 1..5)
+            .prop_filter_map("a route given twice", |routes| Routes::new(routes).ok())
+    }
+
     fn span_query() -> impl Strategy<Value = SpanQuery> {
-        (token(), token(), token(), route(), token(), token()).prop_map(
-            |(namespace, deployment, run_id, route, baseline, candidate)| SpanQuery {
+        (token(), token(), token(), routes(), token(), token()).prop_map(
+            |(namespace, deployment, run_id, routes, baseline, candidate)| SpanQuery {
                 namespace,
                 deployment,
                 run_id,
-                route,
+                routes,
                 baseline,
                 candidate,
             },
         )
+    }
+
+    /// Reads an array literal of quoted strings as ClickHouse reads an `Array(String)`
+    /// parameter: a backslash in a quoted string escapes the next character.
+    fn read_array(text: &str) -> Option<Vec<String>> {
+        let mut chars = text
+            .strip_prefix('[')?
+            .strip_suffix(']')?
+            .chars()
+            .peekable();
+        let mut values = Vec::new();
+        while chars.peek().is_some() {
+            if !values.is_empty() && chars.next()? != ',' {
+                return None;
+            }
+            if chars.next()? != '\'' {
+                return None;
+            }
+            let mut value = String::new();
+            loop {
+                match chars.next()? {
+                    '\\' => value.push(chars.next()?),
+                    '\'' => break,
+                    other => value.push(other),
+                }
+            }
+            values.push(value);
+        }
+        Some(values)
     }
 
     fn revision_query() -> impl Strategy<Value = RevisionQuery> {
@@ -836,10 +956,22 @@ mod properties {
         }
 
         #[test]
+        fn an_array_parameter_reads_back_as_the_values(
+            values in proptest::collection::vec(prop_oneof![any::<String>(), "('|\\\\|N|,|\\[|\\]|[a-z ]){0,12}"], 0..6),
+        ) {
+            prop_assert_eq!(read_array(&array_param_value(&values)), Some(values));
+        }
+
+        #[test]
         fn every_placeholder_has_one_parameter_and_no_value_is_in_the_sql(
             (statement, _) in statements(),
         ) {
-            let names: Vec<&str> = statement.params.iter().map(|(name, _)| *name).collect();
+            let names: Vec<&str> = statement
+                .params
+                .iter()
+                .map(|(name, _)| *name)
+                .chain(statement.arrays.iter().map(|(name, _)| *name))
+                .collect();
             let unique: BTreeSet<String> = names.iter().map(|n| (*n).to_owned()).collect();
             prop_assert_eq!(unique.len(), names.len());
             prop_assert_eq!(placeholders(&statement.sql), unique);
@@ -874,13 +1006,19 @@ mod properties {
                     ("revision_attribute", n.revision.as_str().to_owned()),
                     ("run_id_attribute", n.run_id.as_str().to_owned()),
                     ("status_attribute", n.status.as_str().to_owned()),
-                    ("route", a.route.as_str().to_owned()),
                     ("namespace", a.namespace.as_str().to_owned()),
                     ("deployment", a.deployment.as_str().to_owned()),
                     ("run_id", a.run_id.as_str().to_owned()),
                     ("baseline", a.baseline.as_str().to_owned()),
                     ("candidate", a.candidate.as_str().to_owned()),
                 ]
+            );
+            prop_assert_eq!(
+                one.arrays,
+                vec![(
+                    "routes",
+                    a.routes.as_slice().iter().map(|r| r.as_str().to_owned()).collect::<Vec<_>>(),
+                )]
             );
         }
 
@@ -964,7 +1102,8 @@ mod properties {
         #[test]
         fn parse_trace_spans_never_panics_on_any_text(body in any::<String>()) {
             let _ = parse_trace_spans(&AttributeNames::default().status, &body);
-            let _ = parse_spans(&AttributeNames::default().status, &body);
+            let routes = Routes::new(vec!["GET /".parse().unwrap()]).unwrap();
+            let _ = parse_spans(&AttributeNames::default().status, &routes, &body);
             let _ = parse_timed_spans(&AttributeNames::default().status, &body);
             let _ = parse_observed_spans(&body);
         }
