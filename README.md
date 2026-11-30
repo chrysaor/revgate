@@ -284,6 +284,31 @@ case $? in
 esac
 ```
 
+### Compare several routes
+
+Give `--route` up to 32 times to judge each route with one query. The status of the run is the worst of the routes: `regression` with exit code 1 when any route regressed, otherwise `inconclusive` with exit code 3 when any route has too few spans, otherwise `pass`. `routes` holds the report of each route in the order of the command line, so a script finds the route at fault by its `status`:
+
+```sh
+revgate compare ... --route 'GET /checkout' --route 'POST /cart'
+```
+
+```json
+{
+	"schema_version": 1,
+	"status": "regression",
+	"expected_per_revision": 100,
+	"max_delta_pp": 5,
+	"routes": [
+		{"route": "GET /checkout", "status": "pass", "baseline": {"revision": "64b8d95f77", "observed": 100, "http_5xx": 0}, "candidate": {"revision": "75bc9649b6", "observed": 100, "http_5xx": 0}, "delta_pp": 0, "resolution_pp": 1, "interval_pp": {"low": -2.7041544834568483, "high": 2.7041544834568483}, "warnings": [], "evidence": []},
+		{"route": "POST /cart", "status": "regression", "baseline": {"revision": "64b8d95f77", "observed": 100, "http_5xx": 0}, "candidate": {"revision": "75bc9649b6", "observed": 100, "http_5xx": 10}, "delta_pp": 10, "resolution_pp": 1, "interval_pp": {"low": 3.4878562749526707, "high": 16.119986862302234}, "warnings": ["allowance_within_chance"], "evidence": [{"trace_id": "4bf92f3577b34da6a3ce929d0e0e4736", "http_status": 500}]}
+	]
+}
+```
+
+- Each route needs `--expected-per-revision` spans of each revision. The command polls until every route has them or the timeout ends, and only the routes without them are `inconclusive`.
+- With one `--route`, the output keeps the shape of [Compare two revisions](#compare-two-revisions), without `routes`.
+- A route given twice, or more than 32 routes, is an argument error with exit code 2.
+
 Print the JSON Schema of the output with `revgate schema compare`. The same schema is in [`schema/compare.v1.json`](schema/compare.v1.json).
 
 ## Read the spans from ClickHouse
@@ -447,7 +472,7 @@ Print the JSON Schema of the output with `revgate schema doctor`. The same schem
 ## Limits
 
 - It compares HTTP 5xx responses only. Latency, 4xx responses, and gRPC status codes are not part of the verdict.
-- One command judges one route. Run it once per route.
+- One command judges at most 32 routes.
 - It reads traces from IMBH or from the table of the ClickHouse exporter, over `http://` or `https://`. It sends a user and a password to ClickHouse only, and no other credential, so a proxy that asks for a token or a client certificate rejects it.
 - It counts every span that it finds, so the app must keep every trace of a test run.
 - `send` sends test requests, not load, to one URL. Nothing in revgate changes the rollout. Your script does that.
