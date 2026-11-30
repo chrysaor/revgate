@@ -42,7 +42,7 @@ Hexagonal architecture and a functional core share one instinct, which is to kee
 
 | Module | Side | Owns |
 | --- | --- | --- |
-| `src/domain.rs` | Core | The types: `Revision`, `RunId`, `Route`, `Identifier`, `ServerSpan`, `RevisionTally`, `Observation`, `StartTime`, `TimedSpan`, `RevisionSummary`, `ReplicaSetState`, `ClusterRevision`, `ClusterView`. Their constructors reject bad values. `RevisionSummary::from_spans` tallies spans per revision and orders the revisions. `ClusterView::join` gives each summary its ReplicaSet and lists the ReplicaSets that no span names. |
+| `src/domain.rs` | Core | The types: `Revision`, `RunId`, `Route`, `Routes`, `Identifier`, `ServerSpan`, `RoutedSpan`, `RevisionTally`, `Observation`, `RouteObservation`, `StartTime`, `TimedSpan`, `RevisionSummary`, `ReplicaSetState`, `ClusterRevision`, `ClusterView`. Their constructors reject bad values. `RevisionSummary::from_spans` tallies spans per revision and orders the revisions. `ClusterView::join` gives each summary its ReplicaSet and lists the ReplicaSets that no span names. |
 | `src/verdict.rs` | Core | `judge`, which turns two tallies into a `Verdict` with the resolution, the interval, and the warnings of a compared run, and `evidence`. |
 | `src/diagnosis.rs` | Core | `ObservedSpan`, which keeps a missing or malformed value of a span as an observation, the four rules of `Check`, and `Diagnosis::of`, which counts the spans that break each rule and names their first trace IDs. |
 | `src/report.rs` | Core | The JSON object for each status of each command and the one mapping from status to exit code. |
@@ -61,11 +61,13 @@ Hexagonal architecture and a functional core share one instinct, which is to kee
 One run moves data in one direction. `compare`:
 
 ```text
-arguments ─▶ CompareArgs ─▶ SpanQuery ─▶ rows ─▶ Vec<ServerSpan> ─▶ Observation ─▶ Verdict ─▶ Report ─▶ stdout, exit code
-  cli.rs       cli.rs        store.rs   a store     rows.rs          domain.rs     verdict.rs  report.rs    main.rs
+arguments ─▶ CompareArgs ─▶ SpanQuery ─▶ rows ─▶ Vec<RoutedSpan> ─▶ RouteObservation ─▶ RouteVerdict ─▶ Report ─▶ stdout, exit code
+  cli.rs       cli.rs        store.rs   a store     rows.rs           domain.rs          verdict.rs      report.rs    main.rs
 ```
 
 The store is `imbh.rs` or `clickhouse.rs`. Each turns the query into its own SQL, sends it, and hands the rows of its answer to the parsers in `rows.rs`. The other commands follow the same path.
+
+`--route` becomes `Routes`, 1 to 32 distinct routes, in `cli.rs`. One query reads them all, and each row carries its route, so a `RoutedSpan` is a `ServerSpan` and the route it belongs to. `RouteObservation::of_routes` splits the spans into one `Observation` per route, `judge_routes` judges each with `judge`, and `report::compare` writes the report of the one route, or the `routes` report with the status of `verdict::worst`. The rule of each verdict does not know that other routes exist.
 
 `revisions`:
 
@@ -116,11 +118,11 @@ arguments ─▶ SendArgs ─▶ Plan ─▶ requests ─▶ Vec<Outcome> ─▶
 2. The core does no I/O. It uses no `clap`, no `ureq`, no `kube`, no `k8s_openapi`, no `tokio`, no clock, no thread, no file, no environment variable, and no print macro.
 3. `domain` imports no other module of the crate.
 4. `verdict`, `diagnosis`, and `trace` import only `domain`. `send` imports only `domain` and `verdict`, whose `Evidence` and bound it shares with `compare`. Outside its tests, `report::text` reads only `report`, `domain`, and `trace::clean`, so the text cannot reach a value that the JSON does not have.
-5. Raw data becomes a typed value at one place per boundary. Arguments become types in `cli.rs`. The parser of `--imbh-ca-file` and `--clickhouse-ca-file` is `store::CaCertificates::read`, because the certificates it returns are a `ureq` type, and `cli.rs` calls it as the parser of the flag. `--clickhouse-url` becomes `clickhouse::Url`, whose error never repeats the value, and the two credential variables become `clickhouse::Login` in `Cli::parse_args`, only when `--store clickhouse` is chosen. The URL and the headers of `send` become `target::Url` and `target::Header` in their parsers, which `cli.rs` calls, because they hold `ureq` types. A response becomes an `Outcome` in `target.rs`. Rows become `ServerSpan` in `rows::spans`, `TimedSpan` in `rows::timed_spans`, `ObservedSpan` in `rows::observed_spans`, and `TraceSpan` in `rows::trace_spans`. The `parse_*` functions of `imbh.rs` and `clickhouse.rs` only take the rows out of the answer of their store and call these. The Deployment and its ReplicaSets become `ClusterRevision` in `cluster::replica_set_revisions`, a pure function of the `k8s-openapi` types that unit tests and properties call without a server. Code past those places trusts its types.
+5. Raw data becomes a typed value at one place per boundary. Arguments become types in `cli.rs`. The parser of `--imbh-ca-file` and `--clickhouse-ca-file` is `store::CaCertificates::read`, because the certificates it returns are a `ureq` type, and `cli.rs` calls it as the parser of the flag. `--clickhouse-url` becomes `clickhouse::Url`, whose error never repeats the value, and the two credential variables become `clickhouse::Login` in `Cli::parse_args`, only when `--store clickhouse` is chosen. The URL and the headers of `send` become `target::Url` and `target::Header` in their parsers, which `cli.rs` calls, because they hold `ureq` types. A response becomes an `Outcome` in `target.rs`. Rows become `RoutedSpan` in `rows::spans`, `TimedSpan` in `rows::timed_spans`, `ObservedSpan` in `rows::observed_spans`, and `TraceSpan` in `rows::trace_spans`. The `parse_*` functions of `imbh.rs` and `clickhouse.rs` only take the rows out of the answer of their store and call these. The Deployment and its ReplicaSets become `ClusterRevision` in `cluster::replica_set_revisions`, a pure function of the `k8s-openapi` types that unit tests and properties call without a server. Code past those places trusts its types.
 6. A rule about the verdict is a pure function with a unit test. A fact about `imbhd` lives in `imbh.rs`, a fact about ClickHouse in `clickhouse.rs`, and `scripts/verify all` proves both.
 7. Every decision has one home. The mapping from status to exit code is in `report.rs` only. The text of a report is in `report/text.rs` only, and the choice between text and JSON is `OutputFormat::rendering` in `cli.rs`, from whether stdout is a terminal and whether `NO_COLOR` and `TERM` allow color, which `main.rs` reads. The SQL text for a store is in the module of that store only. What a column means is in `rows.rs` only.
 
-The polling loop is in the shell, but its question, "are there enough spans?", is `Observation::is_sufficient` in the core. The loop only asks the question, waits, and watches the clock.
+The polling loop is in the shell, but its question, "are there enough spans?", is `Observation::is_sufficient` in the core, asked of the observation of each route. The loop only asks the question, waits, and watches the clock.
 
 ## How to add things
 

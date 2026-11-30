@@ -21,7 +21,7 @@ Light for those who want it light, and full support for MCP clients and automate
 
 | Command | Purpose | State |
 | --- | --- | --- |
-| `compare` | Compare two revisions for one test run and one HTTP route. | Implemented. Checked against `imbhd` 0.9.0 and against ClickHouse 26.10 with the Collector contrib 0.165.0. |
+| `compare` | Compare two revisions for one test run and one or more HTTP routes. | Implemented. Checked against `imbhd` 0.9.0 and against ClickHouse 26.10 with the Collector contrib 0.165.0. |
 | `schema compare` | Print the JSON Schema of the `compare` output. | Implemented. |
 | `revisions` | List the revisions of a Deployment from its SERVER spans, oldest first, with the requests observed for each. | Implemented. Checked against `imbhd` 0.9.0, against ClickHouse 26.10 with the Collector contrib 0.165.0, and on kind. |
 | `revisions --cluster` | Add the ReplicaSet revision number, replicas, and ready replicas of each revision from the Kubernetes API. Needs the `kubernetes` feature. | Implemented. Checked with a fake API server and on kind. |
@@ -128,6 +128,7 @@ The text ends with `next` and the commands that follow, filled with the values o
 | --- | --- |
 | `compare` with evidence | `trace` of the first evidence trace |
 | `compare` that is `inconclusive` | `doctor` with the same filters, before `trace` |
+| `compare` of several routes | `doctor` with the first inconclusive route, then `trace` of the first evidence of the worst route |
 | `revisions` with two or more revisions | `compare` with the older of the last two as the baseline and the newer as the candidate |
 | `revisions` with no revision | `doctor` with the same filters |
 | `doctor` that passed | `revisions` with the same filters |
@@ -234,6 +235,55 @@ A property compares both warnings with arithmetic in `i128` on counts up to 300 
 ### The table of the README
 
 [How many requests](../README.md#how-many-requests) gives, for a baseline rate and an allowance, the fewest requests per revision `n` at which a candidate with the same rate gets no warning, and every count above `n` gets none either. A side of `n` requests at the rate `r` has `floor(n * r)` failures, so the interval does not narrow evenly and a count can warn after a smaller one did not. A test in `src/verdict.rs` searches with `resolution`, checks a window of counts above the answer, writes the table, and fails when the README holds another one.
+
+## Several routes
+
+`--route` can be given up to 32 times. One query reads the spans of every route, each route gets its own verdict, and the status of the run is the worst of them.
+
+```sh
+revgate compare --namespace demo --deployment checkout --run-id smoke-42 \
+	--route 'GET /checkout' --route 'POST /cart' \
+	--baseline 64b8d95f77 --candidate 75bc9649b6 --expected-per-revision 100
+```
+
+```json
+{
+	"schema_version": 1,
+	"status": "regression",
+	"expected_per_revision": 100,
+	"max_delta_pp": 5.0,
+	"routes": [
+		{"route": "GET /checkout", "status": "pass", "baseline": {"revision": "64b8d95f77", "observed": 100, "http_5xx": 0}, "candidate": {"revision": "75bc9649b6", "observed": 100, "http_5xx": 0}, "delta_pp": 0.0, "resolution_pp": 1.0, "interval_pp": {"low": -2.7041544834568483, "high": 2.7041544834568483}, "warnings": [], "evidence": []},
+		{"route": "POST /cart", "status": "regression", "baseline": {"revision": "64b8d95f77", "observed": 100, "http_5xx": 0}, "candidate": {"revision": "75bc9649b6", "observed": 100, "http_5xx": 10}, "delta_pp": 10.0, "resolution_pp": 1.0, "interval_pp": {"low": 3.4878562749526707, "high": 16.119986862302234}, "warnings": ["allowance_within_chance"], "evidence": [{"trace_id": "05311a9517ac507d1e95b22c9f5c31d7", "http_status": 500}]}
+	]
+}
+```
+
+- **The status of the run** is `regression` when any route is a regression, otherwise `inconclusive` when any route is inconclusive, otherwise `pass`. The exit code is the code of that status: 1, 3, or 0. `verdict::worst` is the rule, and `Kind` orders the three kinds. A regression outranks an inconclusive route because a regression that is already measured does not become a pass when more spans of another route arrive.
+- **Each route is judged alone.** An object of `routes` is the report that `compare` writes for that route alone, without `schema_version`, `expected_per_revision`, and `max_delta_pp`, which belong to the run, and with `route` first. It has its own counts, `delta_pp`, `resolution_pp`, `interval_pp`, `warnings`, `evidence`, and `reason`. The routes are in the order of the command line. A property checks that every object equals the report of its route alone.
+- **`--expected-per-revision` and `--max-delta-pp`** hold for every route. A route with fewer spans is `inconclusive` with `insufficient_spans`, whatever the other routes have.
+- **Polling** stops when every route has the expected spans of each revision, or at the timeout. The routes that reached the count are judged on the last answer, and only the others are inconclusive. Each query writes `revgate: query N: K of M routes have E spans of each revision` to stderr.
+- **A route given twice** is an argument error with exit code 2 that names the route. Two objects of one route would be one route counted twice.
+- **32 routes at most.** ClickHouse reads a query parameter of at most 128 KiB after URL encoding, the `http_max_field_value_size` of 131072 bytes, and all routes travel in one parameter. A route is at most 512 bytes. In the parameter it takes at most 1027 bytes, its bytes with a backslash before each quote and backslash, two quotes, and a comma, and URL encoding makes each byte at most 3 bytes. 32 routes take at most 98597 bytes with the brackets, and 43 can take more than 131072. ClickHouse 26.10 confirmed both ends: 32 routes of 509 quotes and three digits took 98115 bytes and passed, and 43 took 131841 bytes and failed with `Field value too long`. The SQL for `imbhd` grows by at most 1028 bytes per route, a literal with each quote doubled and a separator, and `imbhd` 0.9.0 ran a query of 64 routes and 64765 bytes.
+- **A row of a route that was not asked for** fails the query with exit code 4, as a row that breaks any other rule does. The error does not repeat the name, because the name is text that the app wrote.
+- **One route keeps its report.** With one `--route`, the JSON, the text, and the exit code are byte for byte those of the commit before several routes, and a golden test of each verdict in `tests/compare.rs` holds those bytes. The same tests pass against the binary of that commit. The SQL changes from `name = 'x'` to `name IN ('x')` for `imbhd` and from `{route:String}` to `{routes:Array(String)}` for ClickHouse, and the rows carry the route.
+
+### The text
+
+The headline counts the routes of the worst status, such as `REGRESSION  the 5xx rate of the candidate rose by more than the allowance on 1 of 3 routes`. A table of the status, the difference, and the name of each route follows, worst first and in the order of the command line within one status, so the route at fault is the first row. Then each route, worst first, is the text that `compare` writes for it alone, under `route  <name>` and indented by two spaces. `next` names `doctor` with the first inconclusive route, then `trace` of the first evidence of the worst route that has one.
+
+### The schema
+
+| Question | Choice | Rejected |
+| --- | --- | --- |
+| One route | The report of one route, unchanged. | Always `routes`, even for one route. A caller that reads `status`, `delta_pp`, or `evidence` from the top level today would find them gone. |
+| Several routes | A fourth form of `schema/compare.v1.json`: `routes` with 2 to 32 objects. `schema_version` stays 1, because no field of the one-route report changes meaning, and a caller of one route never sees the new form. | `schema_version` 2 for every report, which breaks every caller for a feature that only a new caller uses. A second schema file, which a caller of `schema compare` would have to choose before it knows the command line. |
+| The top level of several routes | `status`, `expected_per_revision`, and `max_delta_pp`. | Summed counts, `delta_pp`, and `evidence` at the top level. A sum of two routes is a rate of no route, and a pass of the sum can hide a regression of one route. |
+| The rule of the worst status | Three `if`/`then` rules in the schema, so a validator rejects a `pass` with a `regression` route. | A rule that only the code and its tests hold. |
+
+### What `revisions` and `doctor` take
+
+`revisions` and `doctor` keep one optional `--route`. `revisions` without `--route` already counts every route, and `doctor` without it checks every route. A list would add a filter and no new answer.
 
 ## The revisions command
 
@@ -579,11 +629,11 @@ The sample app also records the namespace, the Deployment name, and the test run
 
 ## The query
 
-The CLI sends SQL to `POST /api/query` and reads SERVER spans for one run and one route. It counts each `(trace_id, span_id)` pair once, because an exporter can send the same span again.
+The CLI sends SQL to `POST /api/query` and reads SERVER spans for one run and the routes of `--route`, with the name of each in the column `route`. It counts each `(trace_id, span_id)` pair once, because an exporter can send the same span again.
 
 | Filter | Where the value lives |
 | --- | --- |
-| `--route` | The span name. The HTTP span conventions name a SERVER span `{method} {http.route}`. |
+| `--route` | The span name, one of the routes: `name IN ('GET /checkout', 'POST /cart')`. The HTTP span conventions name a SERVER span `{method} {http.route}`. |
 | `--namespace` | Resource attribute `k8s.namespace.name`. |
 | `--deployment` | Resource attribute `k8s.deployment.name`. |
 | `--baseline`, `--candidate` | Resource attribute `k8s.pod.label.pod-template-hash`, or the attribute of `--revision-attribute`. |
@@ -633,6 +683,7 @@ The script starts `ghcr.io/moriyoshi/imbh:0.9.0`, sends spans over OTLP/HTTP, an
 - `imbhd` also stores a span that is sent again with another status as a second row. The CLI reports `query_failed` for it.
 - A query error answers with status 400 and `{"error": "..."}`.
 - A doubled single quote is the only escape in a string literal. A backslash is a plain character, so `'GET /o\'` is one literal.
+- On 2026-11-30, `name IN ('GET /checkout', 'GET /health')` with `GROUP BY name, revision` counted the spans of each route apart, and `name = 'GET /checkout' OR name = 'GET /health'` gave the same counts. `EXPLAIN` of `name IN ('x')` with one literal shows `name = Utf8("x")`. A route with a doubled quote inside the list matched its spans. A query with 64 routes in the list, 64765 bytes of SQL, answered. The `compare-routes-` journeys judge two and three routes, one of them with a quote and backslashes.
 - `arrow_cast(start_time, 'Int64')` gives the start in nanoseconds since the Unix epoch, and a row holds it as a JSON integer, such as `1795920847224467001`.
 - `GROUP BY`, `min`, and `max` work on the `Int64` cast, and `count(DISTINCT concat(hex(trace_id), hex(span_id)))` counts a resent span once. `count(DISTINCT CASE WHEN ... THEN ... END)` skips the rows where the `CASE` is null.
 - `revisions` lists two revisions in the order they were sent, counts a resent span once, and reports the counts and the start times that `imbhd` computes with `GROUP BY`, `count(DISTINCT ...)`, `min`, and `max`.
@@ -719,6 +770,7 @@ GRANT SELECT ON otel.otel_traces TO revgate_reader;
 - **One port at the level of rows.** `src/store.rs` holds the four queries and the `TraceStore` trait. Each store selects the same columns with the same meaning, so `src/rows.rs` turns the rows of both stores into spans with one set of rules, including the rule that counts each `(trace_id, span_id)` once and fails on rows of one span that differ. Only the SQL, the request, and the shape of the answer differ. [The architecture](architecture.md#when-a-port-arrives) has the reason for a trait over an enum.
 - **Constant SQL and query parameters.** The SQL for ClickHouse is built from constant text alone. Every value, the database and the table included, reaches ClickHouse as a `param_<name>` field of the URL that the SQL names as `{name:String}` or `{name:Identifier}`. A value cannot change the SQL, whatever its characters. The domain types still restrict the characters of every value, as for `imbhd`.
 - **A backslash is doubled.** ClickHouse reads the value of a query parameter in its escaped text format, where a backslash starts an escape sequence. A route that ends in a backslash fails with `CANNOT_PARSE_ESCAPE_SEQUENCE`, and `\N` reads as the empty string. `clickhouse::param_value` doubles each backslash, so the value arrives as it is. A route of `GET /o'brien\N\` selects its spans in `scripts/verify all`.
+- **The routes are one array parameter.** `compare` sends every route in one `{routes:Array(String)}` parameter, so the SQL stays one text for any number of routes. ClickHouse reads an array parameter as an array literal, `['GET /checkout','POST /cart']`, where a backslash escapes the next character inside the quotes. `clickhouse::array_param_value` puts a backslash before each backslash and each quote, once. Doubling them again, as for a `String` parameter, fails with `Cannot read array from text`. A property reads every encoded array back.
 - **The database and the table are identifiers.** `--clickhouse-database` and `--clickhouse-table` take 1 to 255 ASCII letters, digits, and underscores, the `Identifier` domain type. ClickHouse quotes an `Identifier` parameter itself.
 - **Credentials only from the environment and only in headers.** The user and the password come from `REVGATE_CLICKHOUSE_USER` and `REVGATE_CLICKHOUSE_PASSWORD`. No flag takes them, so they never show in the process list. They travel in the `X-ClickHouse-User` and `X-ClickHouse-Key` headers, never in the URL, which a proxy or an error could log. A `--clickhouse-url` with a user, a password, a query, or a fragment is an argument error, and the message does not repeat the URL. A value that is not UTF-8 or holds a control character is an argument error that names the variable and not the value. An unset or empty variable sends no header. The variables are read only with `--store clickhouse`. A contract test sends a password through every failure path, a refused connection, a 403, a 500, a body that is not JSON, and conflicting rows, and finds it in neither stdout nor stderr. `scripts/verify all` searches every file of its evidence for the password.
 - **`FORMAT JSON`, not `JSONEachRow`.** The answer is one object, so an answer that is cut off does not parse, and the command fails with `query_failed`. The rows are its `data` array.
@@ -732,7 +784,7 @@ The SQL for each store selects the same columns. For every command, a row is the
 | --- | --- | --- |
 | SERVER spans | `kind = 'SERVER'` | `SpanKind = 'Server'` |
 | `trace_id`, `span_id` | `hex(trace_id)`, `hex(span_id)` | `TraceId`, `SpanId` |
-| `--route`, `name` | `name` | `SpanName` |
+| `--route`, `name` | `name IN ('a', 'b')` | `SpanName IN {routes:Array(String)}` |
 | `--namespace` | `json_get_str(resource, 'k8s.namespace.name')` | `ResourceAttributes['k8s.namespace.name']` |
 | `--deployment` | `json_get_str(resource, 'k8s.deployment.name')` | `ResourceAttributes['k8s.deployment.name']` |
 | `revision`, `--baseline`, `--candidate` | `json_get_str(resource, 'k8s.pod.label.pod-template-hash')` | `ResourceAttributes[{revision_attribute:String}]` |
@@ -781,6 +833,7 @@ The script starts `clickhouse/clickhouse-server:26.10.12.13-alpine` and `otel/op
 - A wrong password answers 403 with `Code: 516`. The message names the user and not the password.
 - A user with `readonly = 1` and `SELECT` on the table runs every query, its parameters included.
 - `GET /o'brien\N\` as a route, with its backslashes doubled, selects the spans of that name.
+- On 2026-11-30, `SpanName IN {routes:Array(String)}` and `has({routes:Array(String)}, SpanName)` selected the spans of each route of the parameter. 14 routes with a quote, a backslash, `\N`, `,`, `[`, `]`, `"`, a tab written as `\t`, `''`, a trailing backslash, `%41+b&c=d`, spaces at both ends, and letters outside ASCII came back as they were sent, encoded by `array_param_value`. The same values with each backslash doubled again failed with `Cannot read array from text`. The server has `http_max_field_value_size` 131072, `http_max_uri_size` 1048576, and `http_max_fields` 1000. A parameter of 131072 bytes after URL encoding passed and one of 131073 failed with `Field value too long`. 32 routes of 509 quotes and three digits took 98115 bytes and passed, and 43 took 131841 bytes and failed. `compare-routes-` journeys judge two and three routes, one of them with a quote and backslashes, with the stdout of `imbhd`.
 - The `https://` journeys go through an nginx proxy in front of ClickHouse with a private CA. `--clickhouse-ca-file` passes, no CA file fails with `UnknownIssuer`, and `--imbh-ca-file` does not make ClickHouse trusted.
 
 ### Limits
@@ -788,6 +841,7 @@ The script starts `clickhouse/clickhouse-server:26.10.12.13-alpine` and `otel/op
 - The queries have no time range, as for `imbhd`. On a large table, `compare`, `revisions`, and `doctor` read every span that matches their filters. The TTL of the exporter bounds the table.
 - A server whose profile sets `output_format_json_quote_64bit_integers` to 1 sends `start_ns` and `duration_ns` as strings. A `readonly = 1` user cannot change that setting per query, so the command fails with `query_failed` and does not guess.
 - The schema with the `JSON` type, and tables that the exporter did not create, are not read.
+- The routes travel in the URL. A proxy in front of ClickHouse with a smaller limit on the request line, such as the 8 KiB of the nginx default `large_client_header_buffers`, can reject a long list of long routes, and the command fails with `query_failed`.
 
 ## TLS
 
