@@ -991,40 +991,34 @@ mod properties {
     }
 
     fn route_verdicts() -> impl Strategy<Value = Vec<RouteVerdict>> {
-        proptest::collection::vec(
-            (
-                prop_oneof!["[ -~]{1,40}", "[a-z]{1,3}", any::<String>()],
-                verdict(),
-                tally(),
-                tally(),
-                failures(),
-            ),
+        proptest::collection::btree_set(
+            prop_oneof!["[ -~]{1,40}", "[a-z]{1,3}", "\\PC{1,100}"],
             1..=Routes::MAX,
         )
-        .prop_filter_map("a route given twice", |judged| {
-            let routes = Routes::new(
-                judged
-                    .iter()
-                    .map(|(route, ..)| route.parse().ok())
-                    .collect::<Option<Vec<_>>>()?,
-            )
-            .ok()?;
-            Some(
-                routes
-                    .as_slice()
-                    .iter()
-                    .zip(judged)
-                    .map(
-                        |(route, (_, verdict, baseline, candidate, failures))| RouteVerdict {
-                            route: route.clone(),
-                            verdict,
-                            baseline,
-                            candidate,
-                            evidence: evidence(failures),
-                        },
-                    )
-                    .collect(),
-            )
+        .prop_map(|names| names.into_iter().collect::<Vec<String>>())
+        .prop_shuffle()
+        .prop_flat_map(|names| {
+            let judged =
+                proptest::collection::vec((verdict(), tally(), tally(), failures()), names.len());
+            (Just(names), judged)
+        })
+        .prop_map(|(names, judged)| {
+            let routes =
+                Routes::new(names.iter().map(|name| name.parse().unwrap()).collect()).unwrap();
+            routes
+                .as_slice()
+                .iter()
+                .zip(judged)
+                .map(
+                    |(route, (verdict, baseline, candidate, failures))| RouteVerdict {
+                        route: route.clone(),
+                        verdict,
+                        baseline,
+                        candidate,
+                        evidence: evidence(failures),
+                    },
+                )
+                .collect()
         })
     }
 
