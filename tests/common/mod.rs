@@ -263,9 +263,10 @@ pub fn run_with_env(args: &[String], vars: &[(&str, &str)]) -> Output {
 }
 
 const ON_TERMINAL: &str = "
-import os, pty, sys
+import os, pty, sys, tty
 pid, fd = pty.fork()
 if pid == 0:
+    tty.setraw(1)
     os.execv(sys.argv[1], sys.argv[1:])
 out = b''
 while True:
@@ -289,10 +290,10 @@ pub fn on_terminal(args: &[String], vars: &[(&str, &str)]) -> (Option<i32>, Stri
         .env_remove("NO_COLOR")
         .env("TERM", "xterm-256color");
     let output = with_env(&mut command, vars).output().unwrap();
-    let shown = String::from_utf8(output.stdout)
-        .unwrap()
-        .replace("\r\n", "\n");
-    (output.status.code(), shown)
+    (
+        output.status.code(),
+        String::from_utf8(output.stdout).unwrap(),
+    )
 }
 
 fn with_env<'a>(command: &'a mut Command, vars: &[(&str, &str)]) -> &'a mut Command {
