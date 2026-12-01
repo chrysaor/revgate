@@ -28,7 +28,8 @@ report "comments in scripts and configuration:" \
 		examples/spring-boot/Dockerfile examples/spring-boot/.dockerignore examples/spring-boot/.gitignore \
 		examples/spring-boot/collector.yaml examples/rollout/*.sh examples/rollout/argo-rollouts/*.yaml \
 		examples/rollout/argo-rollouts/Dockerfile .dockerignore \
-		.github/workflows/*.yml .github/dependabot.yml .github/ISSUE_TEMPLATE/*.yml || true)"
+		.github/workflows/*.yml .github/dependabot.yml .github/ISSUE_TEMPLATE/*.yml \
+		action.yml action/*.sh action/*.py || true)"
 
 [ "$fail" -eq 0 ] && echo "no comments: PASS"
 exit "$fail"
