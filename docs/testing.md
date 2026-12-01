@@ -11,11 +11,12 @@ This document explains how `revgate` is tested: what each layer proves, what it 
 | Unit tests | `mod tests` in `src/*.rs` | `cargo test --lib` | Rust |
 | Property tests | `mod properties` in `src/*.rs` | `cargo test --lib` | Rust |
 | Contract tests | `tests/compare.rs`, `tests/revisions.rs`, `tests/doctor.rs`, `tests/trace.rs`, `tests/send.rs`, `tests/clickhouse.rs`, `tests/cluster.rs`, `tests/completions.rs`, `tests/golden.rs`, `tests/mcp.rs`, `tests/common/mod.rs` | `cargo test --tests`, `cargo test --tests --features kubernetes` for `tests/cluster.rs`, and `cargo test --test mcp --features mcp` for the server | Rust, `bash` and `python3` for some |
+| GitHub Action | `scripts/check-action.py` | `python3 -I scripts/check-action.py target/debug/revgate`, in `scripts/check.sh` | Python 3 |
 | Mutation tests | `.cargo/mutants.toml` | `scripts/mutants.sh` | cargo-mutants 27.1.0 |
 | Real `imbhd` and ClickHouse | `scripts/verify` | `scripts/verify all` | Docker, Python 3, `openssl` |
 | Reproduction on kind | `scripts/verify-kind` | `scripts/verify-kind all` | Docker, Python 3, kind v0.33.0, kubectl, jq, and network access to the Argo Rollouts release |
 
-`scripts/check.sh` runs the static checks and the unit, property, and contract tests in the default build and in the build with the `kubernetes` feature, and checks the build without TLS. CI runs every layer.
+`scripts/check.sh` runs the static checks, the tests of the GitHub Action, and the unit, property, and contract tests in the default build and in the build with the `kubernetes` feature, and checks the build without TLS. CI runs every layer.
 
 ### Static checks
 
@@ -111,15 +112,19 @@ The same script starts `clickhouse/clickhouse-server:26.10.12.13-alpine` and `ot
 
 `scripts/verify-kind all` deploys the sample app and `imbhd` on a kind cluster and runs the CLI during real rollouts. It proves that the spans of a real Deployment carry the revision and that the tallies match what a client sent. It also deploys the Collector and the Spring Boot app of `deploy/kind/collector.yaml`, and the journey `kind-collector` proves that the `k8s_attributes` and `transform` processors give an app with no OpenTelemetry code every attribute that `compare` and `doctor` read. The `kind-example-` journeys run `examples/rollout/deployment.sh` as it is written, with the `kubectl` and `jq` of the host, and the `kind-argo-rollouts-` journeys run the analysis Job of `examples/rollout/argo-rollouts` on Argo Rollouts v1.10.2. [The design](design.md#reproduction-test) describes the journeys, and [Gate a rollout](rollouts.md) what the example journeys check.
 
+### GitHub Action
+
+`scripts/check-action.py` runs `action/install.sh` and `action/compare.py`, the two steps of `action.yml`, as the runner would: with the inputs in the environment, a `GITHUB_OUTPUT` file, a fake `imbhd`, and release archives on `file://` URLs with a fake `uname` for each platform. It reads the log as the runner does and fails when the text of a store or a route issues a workflow command. It cannot run the action on a runner, so the `action` job of CI uses it with `uses: ./` on the kind reproduction and checks the outcome and the outputs of each use. `scripts/verify-kind action-runs` makes the runs that the job judges. [The design](design.md#the-github-action) lists what both check.
+
 ## What CI runs
 
-`scripts/ci-changes.sh` reads the files that a pull request changes. A pull request that changes only documentation skips the real `imbhd`, kind, and mutation jobs. The mutation job also needs a change to the crate, its tests, or its configuration. A push to `main` runs every job.
+`scripts/ci-changes.sh` reads the files that a pull request changes. A pull request that changes only documentation skips the real `imbhd`, kind, action, and mutation jobs. The mutation job also needs a change to the crate, its tests, or its configuration. A push to `main` runs every job.
 
 The `ci` job waits for every other job and fails when one of them failed or was cancelled. It is the only required check of `main`, because GitHub reports a skipped matrix job under a name without its matrix value, and a required check with the full name would never arrive.
 
 While the repository is private, the macOS check runs only on a push to `main`, because a private repository pays ten times the Linux rate for a macOS minute. A public repository runs it on every pull request.
 
-`scripts/ci-install.sh` downloads actionlint, cargo-deny, cargo-mutants, and zizmor as release archives and checks the SHA-256 of each. To change a version, change its URL and its hash there.
+`scripts/ci-install.sh` downloads actionlint, cargo-deny, cargo-mutants, kind, and zizmor as release archives or binaries and checks the SHA-256 of each. To change a version, change its URL and its hash there.
 
 ## Where a new test goes
 
@@ -142,6 +147,7 @@ While the repository is private, the macOS check runs only on a push to `main`, 
 | The completion scripts | A contract test in `tests/completions.rs`. A new command, flag, or value needs no change there, because the test reads them from the clap definition. |
 | An attribute flag | A contract test in `tests/compare.rs` and in the test file of each command, a property of the SQL in `src/imbh.rs` and `src/clickhouse.rs`, and a journey of the `renamed` Deployment in `scripts/verify`. |
 | Rollouts, the sample app, the Collector, `deploy/kind/`, or `examples/rollout/` | A journey in `scripts/verify-kind`. |
+| `action.yml` or `action/` | A test in `scripts/check-action.py`, and a use of the action in the `action` job of `.github/workflows/ci.yml` when only a runner can show it. |
 
 ## Start with a failing test
 
