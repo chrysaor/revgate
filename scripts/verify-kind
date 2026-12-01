@@ -55,6 +55,11 @@ usage: scripts/verify-kind <command>
              that it holds, judge two revisions of checkout-java from the attributes that the
              Collector adds, and run the analysis step of checkout-canary for a canary that is
              promoted, one that is aborted on a regression, and one that is aborted without a verdict
+  action-runs
+             roll out a baseline of checkout and two candidates, one that fails no request and
+             one that fails 10 of 100, send 100 requests of a run to each side, and print the
+             revisions, the run IDs, and the URL of imbhd as key=value lines for the action job
+             of CI
   all        launch, journeys, cleanup
   cleanup    delete the kind cluster that launch created
 
@@ -828,6 +833,29 @@ journeys() {
 	[ "$failed" -eq 0 ]
 }
 
+action_runs() {
+	require_ours >&2
+	root="$(evidence_dir kind-action)"
+	rollouts="$root/rollouts.txt"
+	: >"$rollouts"
+	suffix="$(date -u +%Y%m%dT%H%M%S)"
+	node_kubectl --namespace demo patch deployment checkout --type merge \
+		--patch '{"spec":{"paused":false,"minReadySeconds":0,"progressDeadlineSeconds":600}}' >/dev/null
+	baseline="$(roll 0 8)"
+	send_requests "$root" "action-pass-$suffix" 100 pass-baseline
+	send_requests "$root" "action-regression-$suffix" 100 regression-baseline
+	pass_candidate="$(roll 0 9)"
+	send_requests "$root" "action-pass-$suffix" 100 pass-candidate
+	regression_candidate="$(roll 10 9)"
+	send_requests "$root" "action-regression-$suffix" 100 regression-candidate
+	echo "imbh-url=$imbh_url"
+	echo "baseline=$baseline"
+	echo "pass-candidate=$pass_candidate"
+	echo "pass-run=action-pass-$suffix"
+	echo "regression-candidate=$regression_candidate"
+	echo "regression-run=action-regression-$suffix"
+}
+
 cleanup() {
 	if ! cluster_exists; then
 		echo "cleanup: no kind cluster named $name"
@@ -853,6 +881,7 @@ case "$command" in
 launch) launch ;;
 doctor) doctor ;;
 journeys) journeys ;;
+action-runs) action_runs ;;
 all)
 	"$self" launch && all_status=0 || all_status=$?
 	if [ "$all_status" -eq 0 ]; then
