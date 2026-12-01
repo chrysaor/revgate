@@ -81,7 +81,7 @@ jobs:
       - run: scripts/ci-install.sh actionlint
       - run: actionlint
       - run: scripts/ci-install.sh zizmor
-      - run: zizmor --offline .github
+      - run: zizmor --offline .github action.yml
 
   mutants:
     needs: changes
@@ -125,19 +125,150 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install stable --profile minimal
-      - name: Install kind v0.33.0
-        run: |
-          curl --fail --silent --show-error --location --output kind \
-            https://github.com/kubernetes-sigs/kind/releases/download/v0.33.0/kind-linux-amd64
-          echo "aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d  kind" | sha256sum --check
-          sudo install kind /usr/local/bin/kind
+      - run: scripts/ci-install.sh kind
       - run: scripts/verify-kind all
         env:
           REVGATE_KIND_K8S: ${{ matrix.kubernetes }}
 
+  action:
+    needs: changes
+    if: ${{ needs.changes.outputs.code == 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal
+      - run: scripts/ci-install.sh kind
+      - run: scripts/verify-kind launch
+      - id: runs
+        run: scripts/verify-kind action-runs >>"$GITHUB_OUTPUT"
+      - id: pass
+        uses: ./
+        env:
+          REVGATE_IMBH_URL: ${{ steps.runs.outputs.imbh-url }}
+        with:
+          namespace: demo
+          deployment: checkout
+          run-id: ${{ steps.runs.outputs.pass-run }}
+          routes: GET /checkout
+          baseline: ${{ steps.runs.outputs.baseline }}
+          candidate: ${{ steps.runs.outputs.pass-candidate }}
+          expected-per-revision: 100
+          timeout: 60s
+      - id: regression
+        continue-on-error: true
+        uses: ./
+        env:
+          REVGATE_IMBH_URL: ${{ steps.runs.outputs.imbh-url }}
+        with:
+          namespace: demo
+          deployment: checkout
+          run-id: ${{ steps.runs.outputs.regression-run }}
+          routes: GET /checkout
+          baseline: ${{ steps.runs.outputs.baseline }}
+          candidate: ${{ steps.runs.outputs.regression-candidate }}
+          expected-per-revision: 100
+          timeout: 60s
+      - id: inconclusive
+        continue-on-error: true
+        uses: ./
+        env:
+          REVGATE_IMBH_URL: ${{ steps.runs.outputs.imbh-url }}
+        with:
+          namespace: demo
+          deployment: checkout
+          run-id: ${{ steps.runs.outputs.pass-run }}
+          routes: GET /checkout
+          baseline: ${{ steps.runs.outputs.baseline }}
+          candidate: ${{ steps.runs.outputs.pass-candidate }}
+          expected-per-revision: 101
+          timeout: 5s
+      - id: routes
+        continue-on-error: true
+        uses: ./
+        env:
+          REVGATE_IMBH_URL: ${{ steps.runs.outputs.imbh-url }}
+        with:
+          binary: target/debug/revgate
+          namespace: demo
+          deployment: checkout
+          run-id: ${{ steps.runs.outputs.regression-run }}
+          routes: |
+            GET /checkout
+            GET /healthz
+          baseline: ${{ steps.runs.outputs.baseline }}
+          candidate: ${{ steps.runs.outputs.regression-candidate }}
+          expected-per-revision: 100
+          timeout: 5s
+      - id: mismatch
+        continue-on-error: true
+        uses: ./
+        with:
+          version: 0.2.0
+          sha256: "0000000000000000000000000000000000000000000000000000000000000000"
+          namespace: demo
+          deployment: checkout
+          run-id: never-run
+          routes: GET /checkout
+          baseline: ${{ steps.runs.outputs.baseline }}
+          candidate: ${{ steps.runs.outputs.pass-candidate }}
+          expected-per-revision: 100
+      - run: |
+          python3 -I scripts/check-action.py hostile-store 18592 &
+          until curl --silent --output /dev/null http://127.0.0.1:18592/; do sleep 0.2; done
+      - id: control
+        run: curl --silent http://127.0.0.1:18592/
+      - id: hostile
+        continue-on-error: true
+        uses: ./
+        env:
+          REVGATE_IMBH_URL: http://127.0.0.1:18592
+        with:
+          namespace: demo
+          deployment: checkout
+          run-id: hostile
+          routes: GET /checkout
+          baseline: ${{ steps.runs.outputs.baseline }}
+          candidate: ${{ steps.runs.outputs.pass-candidate }}
+          expected-per-revision: 100
+          timeout: 10s
+      - name: Check the outputs of each use of the action
+        env:
+          PASS: ${{ steps.pass.outcome }} ${{ steps.pass.outputs.status }} ${{ steps.pass.outputs.exit-code }} ${{ steps.pass.outputs.delta-pp }}
+          REGRESSION: ${{ steps.regression.outcome }} ${{ steps.regression.outputs.status }} ${{ steps.regression.outputs.exit-code }} ${{ steps.regression.outputs.delta-pp }}
+          INCONCLUSIVE: ${{ steps.inconclusive.outcome }} ${{ steps.inconclusive.outputs.status }} ${{ steps.inconclusive.outputs.exit-code }} ${{ steps.inconclusive.outputs.delta-pp }}
+          ROUTES: ${{ steps.routes.outcome }} ${{ steps.routes.outputs.status }} ${{ steps.routes.outputs.exit-code }} ${{ steps.routes.outputs.delta-pp }}
+          MISMATCH: ${{ steps.mismatch.outcome }} ${{ steps.mismatch.outputs.status }} ${{ steps.mismatch.outputs.binary }}
+          CONTROL: ${{ steps.control.outputs.control }}
+          HOSTILE: ${{ steps.hostile.outcome }} ${{ steps.hostile.outputs.status }} ${{ steps.hostile.outputs.exit-code }} ${{ steps.hostile.outputs.delta-pp }}
+          PASS_REPORT: ${{ steps.pass.outputs.report }}
+          ROUTES_REPORT: ${{ steps.routes.outputs.report }}
+          HOSTILE_REPORT: ${{ steps.hostile.outputs.report }}
+          PASS_BINARY: ${{ steps.pass.outputs.binary }}
+        run: |
+          failed=0
+          expect() {
+            if [ "$2" = "$3" ]; then echo "ok    $1: $2"; else echo "FAIL  $1: got '$2', want '$3'"; failed=1; fi
+          }
+          expect pass "$PASS" "success pass 0 0.0"
+          expect regression "$REGRESSION" "failure regression 1 10.0"
+          expect inconclusive "$INCONCLUSIVE" "failure inconclusive 3 "
+          expect routes "$ROUTES" "failure regression 1 10.0"
+          expect mismatch "$MISMATCH" "failure  "
+          expect control "$CONTROL" "honored"
+          expect hostile "$HOSTILE" "failure query_failed 4 "
+          expect "pass report" "$(jq -r .status "$PASS_REPORT")" pass
+          expect "routes report" "$(jq -r '[.routes[].status] | join(",")' "$ROUTES_REPORT")" "regression,inconclusive"
+          expect "hostile report" "$(jq -r '.error | contains("HOSTILE")' "$HOSTILE_REPORT")" true
+          expect "pass binary" "$("$PASS_BINARY" --version)" "revgate 0.3.0"
+          exit "$failed"
+      - if: ${{ always() }}
+        run: scripts/verify-kind cleanup
+
   ci:
     if: ${{ always() }}
-    needs: [changes, check, msrv, package, deny, workflows, mutants, imbh, kind]
+    needs: [changes, check, msrv, package, deny, workflows, mutants, imbh, kind, action]
     runs-on: ubuntu-latest
     steps:
       - name: Fail when a job failed or was cancelled

@@ -17,13 +17,18 @@ actionlint)
 	sha256=8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
 	member=actionlint
 	;;
+kind)
+	url=https://github.com/kubernetes-sigs/kind/releases/download/v0.33.0/kind-linux-amd64
+	sha256=aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d
+	member=
+	;;
 zizmor)
 	url=https://github.com/zizmorcore/zizmor/releases/download/v1.33.1/zizmor-x86_64-unknown-linux-gnu.tar.gz
 	sha256=3e6a301c7a820a2501915f5a9de8c0486da82bdec7965f068477538a98743d43
 	member=zizmor
 	;;
 *)
-	echo "usage: scripts/ci-install.sh actionlint|cargo-deny|cargo-mutants|zizmor" >&2
+	echo "usage: scripts/ci-install.sh actionlint|cargo-deny|cargo-mutants|kind|zizmor" >&2
 	exit 2
 	;;
 esac
@@ -35,9 +40,13 @@ fi
 
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
-curl --fail --silent --show-error --location --output "$work/archive.tar.gz" "$url"
-echo "$sha256  $work/archive.tar.gz" | sha256sum --check --quiet
-tar -xzf "$work/archive.tar.gz" -C "$work" "$member"
+curl --fail --silent --show-error --location --output "$work/download" "$url"
+echo "$sha256  $work/download" | sha256sum --check --quiet
+if [ -n "$member" ]; then
+	tar -xzf "$work/download" -C "$work" "$member"
+else
+	member=download
+fi
 install -d "$HOME/.cargo/bin"
 install "$work/$member" "$HOME/.cargo/bin/$1"
 echo "ci-install: installed $1 from $url"
