@@ -81,7 +81,7 @@ The rule is zero missed mutants. A missed mutant is fixed by a test that fails o
 
 Mutation tests prove that the tests notice a change in behavior. They do not prove that the behavior is right.
 
-CI runs every mutant on every pull request and on `main`, in eight jobs that each run one shard, `scripts/mutants.sh --shard <n>/8`. On 2026-11-29, 422 mutants took 50 minutes on one machine and more than 70 minutes in one CI job, mostly in the contract tests that wait for a timeout. `--in-diff` would test only the mutants in changed lines, and would miss a mutant that survives because a test was changed or removed.
+CI runs every mutant on every pull request and on `main`, in 16 jobs that each run one shard, `scripts/mutants.sh --shard <n>/16`. On 2026-11-29, 422 mutants took 50 minutes on one machine and more than 70 minutes in one CI job, mostly in the contract tests that wait for a timeout. On 2026-11-30, 921 mutants in eight shards took 37 to 60 minutes a shard, so the count of shards doubled. `--in-diff` would test only the mutants in changed lines, and would miss a mutant that survives because a test was changed or removed.
 
 ### The build without TLS
 
