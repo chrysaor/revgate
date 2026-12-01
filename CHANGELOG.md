@@ -15,6 +15,10 @@ This file lists the notable changes in each release. The format follows [Keep a 
 - `compare` takes `--route` up to 32 times and judges each route with one query. With two or more routes the report has `status`, `expected_per_revision`, `max_delta_pp`, and `routes`, the report of each route alone in the order of the command line, and the status is the worst of the routes: `regression` with exit code 1 when any route regressed, otherwise `inconclusive` with exit code 3 when any route has fewer spans than expected, otherwise `pass`. Polling waits until every route has the expected spans of each revision. With one `--route`, the JSON, the text, and the exit code do not change. A route given twice, or more than 32 routes, is an argument error with exit code 2. The text puts the worst route first in a table and then shows each route as it would show alone. `schema/compare.v1.json` describes the new form, and `schema_version` stays 1. `revisions` and `doctor` keep one `--route`.
 - The SQL of `compare` names the routes with `name IN (...)` on `imbhd` and with one `{routes:Array(String)}` parameter on ClickHouse, and every row carries its route. `scripts/verify all` judges two and three routes of one run on both stores, one of them with a quote and backslashes.
 
+### Fixed
+
+- The error body of a store and the message of the Kubernetes API server reach stderr and the `error` field with their hidden characters replaced. A body with a line break could start a line of its own on stderr before, which a CI runner reads as a workflow command.
+
 ## 0.3.0 - 2026-11-30
 
 ### Added

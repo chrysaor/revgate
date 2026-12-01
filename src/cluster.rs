@@ -96,7 +96,9 @@ fn api_error(error: kube::Error) -> String {
     match error {
         kube::Error::Api(status) => format!(
             "the API server answered {} {}: {}",
-            status.code, status.reason, status.message
+            status.code,
+            crate::trace::clean(&status.reason),
+            crate::trace::clean(&status.message)
         ),
         other => other.to_string(),
     }

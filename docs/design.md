@@ -866,7 +866,7 @@ The status column of ClickHouse is text, so `src/rows.rs` reads a text with the 
 
 - **Every attribute is text in ClickHouse.** The exporter stores an integer attribute 42 as `"42"` and a double 42.5 as `"42.5"`. `json_get_str` of `imbhd` is null for a number. A run ID or a `pod-template-hash` recorded as a number is therefore missing in `imbhd` and present in ClickHouse. `doctor` on `imbhd` counts such a span as one without a run ID. On ClickHouse the span belongs to run `42`. An app that records the run ID as a string sees no difference.
 - **Errors name the store and its row.** A row that breaks a rule fails the command on both stores, and the message starts with `IMBH row` or `ClickHouse row`. The stores return rows in different orders, so the row number differs, and for rows of one span that differ, the two stores can name them in the other order.
-- **A ClickHouse error carries the start of the SQL.** ClickHouse puts the query in the text of some errors, and the command keeps the first 200 characters of the body, as for `imbhd`. The SQL is constant text, and it holds no value and no credential.
+- **A ClickHouse error carries the start of the SQL.** ClickHouse puts the query in the text of some errors, and the command keeps the first 200 characters of the body, as for `imbhd`. Every control character, line separator, and bidirectional mark of those characters is replaced with U+FFFD, as in the text of a span, so the body cannot start a line of its own on stderr. The message of the Kubernetes API server gets the same treatment. The SQL is constant text, and it holds no value and no credential.
 
 ### What `scripts/verify all` confirms against a real ClickHouse
 
