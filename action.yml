@@ -1,0 +1,89 @@
+name: revgate compare
+description: Install a pinned revgate release, compare the HTTP 5xx rate of two revisions of a Kubernetes Deployment, and set the verdict as outputs.
+branding:
+  icon: git-pull-request
+  color: green
+inputs:
+  namespace:
+    description: Kubernetes namespace of the Deployment.
+    required: true
+  deployment:
+    description: Name of the Deployment.
+    required: true
+  run-id:
+    description: Test run ID recorded in the revgate.run_id span attribute.
+    required: true
+  routes:
+    description: SERVER span names to compare, one per line, such as GET /checkout. revgate 0.3.0 takes one.
+    required: true
+  baseline:
+    description: pod-template-hash of the baseline revision.
+    required: true
+  candidate:
+    description: pod-template-hash of the candidate revision.
+    required: true
+  expected-per-revision:
+    description: Fewest spans each revision must report on each route.
+    required: true
+  max-delta-pp:
+    description: Largest allowed increase of the 5xx rate, in percentage points. Empty leaves the default of compare, 5.
+    required: false
+    default: ""
+  timeout:
+    description: Time limit of compare, such as 30s or 2m. Empty leaves the default of compare, 30s.
+    required: false
+    default: ""
+  version:
+    description: The revgate release to install. A version that this action does not pin needs the sha256 input.
+    required: false
+    default: "0.3.0"
+  sha256:
+    description: SHA-256 of the release archive for the runner, for a version that this action does not pin.
+    required: false
+    default: ""
+  binary:
+    description: Path of a revgate binary to run instead of a release. Nothing is downloaded.
+    required: false
+    default: ""
+outputs:
+  status:
+    description: pass, regression, inconclusive, or query_failed. Empty when compare wrote no report.
+    value: ${{ steps.compare.outputs.status }}
+  exit-code:
+    description: The exit code of compare.
+    value: ${{ steps.compare.outputs.exit-code }}
+  delta-pp:
+    description: The largest delta_pp of the judged routes, in percentage points. Empty when no route was judged.
+    value: ${{ steps.compare.outputs.delta-pp }}
+  report:
+    description: Path of the JSON report of compare.
+    value: ${{ steps.compare.outputs.report }}
+  binary:
+    description: Path of the revgate binary that ran.
+    value: ${{ steps.install.outputs.binary }}
+runs:
+  using: composite
+  steps:
+    - id: install
+      shell: bash
+      env:
+        REVGATE_ACTION_VERSION: ${{ inputs.version }}
+        REVGATE_ACTION_SHA256: ${{ inputs.sha256 }}
+        REVGATE_ACTION_BINARY: ${{ inputs.binary }}
+      run: >-
+        sh "$GITHUB_ACTION_PATH/action/install.sh" https://github.com/chrysaor/revgate/releases/download
+        "$REVGATE_ACTION_VERSION" "$REVGATE_ACTION_SHA256" "$REVGATE_ACTION_BINARY"
+    - id: compare
+      shell: bash
+      env:
+        REVGATE_ACTION_BINARY: ${{ steps.install.outputs.binary }}
+        REVGATE_ACTION_NAMESPACE: ${{ inputs.namespace }}
+        REVGATE_ACTION_DEPLOYMENT: ${{ inputs.deployment }}
+        REVGATE_ACTION_RUN_ID: ${{ inputs.run-id }}
+        REVGATE_ACTION_ROUTES: ${{ inputs.routes }}
+        REVGATE_ACTION_BASELINE: ${{ inputs.baseline }}
+        REVGATE_ACTION_CANDIDATE: ${{ inputs.candidate }}
+        REVGATE_ACTION_EXPECTED_PER_REVISION: ${{ inputs.expected-per-revision }}
+        REVGATE_ACTION_MAX_DELTA_PP: ${{ inputs.max-delta-pp }}
+        REVGATE_ACTION_TIMEOUT: ${{ inputs.timeout }}
+      run: python3 -I "$GITHUB_ACTION_PATH/action/compare.py"

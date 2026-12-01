@@ -1,0 +1,96 @@
+#!/bin/sh
+set -eu
+
+releases="$1"
+version="$2"
+sha256="$3"
+binary="$4"
+
+fail() {
+	echo "::error title=revgate::$1"
+	exit 1
+}
+
+if [ -n "$binary" ]; then
+	if [ -n "$sha256" ]; then
+		fail "the sha256 input checks a downloaded release and cannot check the binary input"
+	fi
+	case "$binary" in
+	*"$(printf '\r')"* | *'
+'*) fail "the binary input holds a line break" ;;
+	/*) ;;
+	*) binary="$PWD/$binary" ;;
+	esac
+	if [ ! -f "$binary" ] || [ ! -x "$binary" ]; then
+		fail "the binary input is not an executable file"
+	fi
+	echo "binary=$binary" >>"$GITHUB_OUTPUT"
+	exit 0
+fi
+
+case "$version" in
+'' | *[!0-9.]*) fail "the version input must be three numbers, such as 0.3.0" ;;
+esac
+if ! printf '%s\n' "$version" | grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+'; then
+	fail "the version input must be three numbers, such as 0.3.0"
+fi
+case "$sha256" in
+*[!0-9a-f]*) fail "the sha256 input must be 64 lowercase hexadecimal digits" ;;
+esac
+if [ -n "$sha256" ] && [ "${#sha256}" -ne 64 ]; then
+	fail "the sha256 input must be 64 lowercase hexadecimal digits"
+fi
+
+platform="$(uname -s) $(uname -m)"
+case "$platform" in
+"Linux x86_64") target=x86_64-unknown-linux-gnu ;;
+"Linux aarch64") target=aarch64-unknown-linux-gnu ;;
+"Darwin arm64") target=aarch64-apple-darwin ;;
+*) fail "revgate has no release archive for $platform. The action runs on Linux x86_64, Linux arm64, and macOS arm64." ;;
+esac
+
+case "$version $target" in
+"0.3.0 x86_64-unknown-linux-gnu") pinned=9749dc740cfa74481bb0b2f820ffde7869a91265c78fb3e7791acd09d004e38a ;;
+"0.3.0 aarch64-unknown-linux-gnu") pinned=3762db74b91c0e4909e06055d9af9feccf88b6fd4f98157a48b12b73938aeea8 ;;
+"0.3.0 aarch64-apple-darwin") pinned=ba40d78fa844923b61e2c007001d2526dad5984221f621b10e11610995d93a72 ;;
+*) pinned= ;;
+esac
+
+if [ -z "$sha256" ]; then
+	if [ -z "$pinned" ]; then
+		fail "this action pins no SHA-256 for revgate $version on $target. Give the sha256 input, or use a commit of the action that pins $version."
+	fi
+	sha256="$pinned"
+elif [ -n "$pinned" ] && [ "$sha256" != "$pinned" ]; then
+	fail "the sha256 input differs from the SHA-256 that this action pins for revgate $version on $target"
+fi
+
+name="revgate-$version-$target"
+url="$releases/v$version/$name.tar.gz"
+dir="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/revgate.XXXXXX")"
+archive="$dir/$name.tar.gz"
+if ! curl --fail --silent --show-error --location --proto-redir '=https' --retry 3 --output "$archive" "$url"; then
+	rm -rf "$dir"
+	fail "downloading $url failed"
+fi
+if command -v sha256sum >/dev/null 2>&1; then
+	actual="$(sha256sum "$archive")"
+else
+	actual="$(shasum -a 256 "$archive")"
+fi
+actual="${actual%% *}"
+if [ "$actual" != "$sha256" ]; then
+	rm -rf "$dir"
+	fail "$url has the SHA-256 $actual, not $sha256"
+fi
+tar -xzf "$archive" -C "$dir" "$name/revgate"
+rm -f "$archive"
+installed="$dir/$name/revgate"
+reported="$("$installed" --version 2>&1 || true)"
+if [ "$reported" != "revgate $version" ]; then
+	echo "$reported"
+	rm -rf "$dir"
+	fail "the binary in $url did not run and print revgate $version. On Linux it needs glibc 2.34 or later."
+fi
+echo "revgate $version for $target, SHA-256 $sha256"
+echo "binary=$installed" >>"$GITHUB_OUTPUT"
