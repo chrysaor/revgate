@@ -111,6 +111,36 @@ cargo install revgate --locked
 
 The build needs Rust 1.95 or later.
 
+### Tab completion
+
+`revgate completions <shell>` prints the completion script of bash, zsh, or fish. It completes the commands, the flags of each command, and the values of `--store`, `--output`, `--method`, and the other flags with a fixed list. A script in a file offers the flags of the version that wrote it, so write it again after an upgrade.
+
+bash, in `~/.bashrc`:
+
+```sh
+eval "$(revgate completions bash)"
+```
+
+zsh, into a directory of `fpath`, before `compinit` runs in `~/.zshrc`:
+
+```sh
+mkdir -p ~/.zfunc
+revgate completions zsh >~/.zfunc/_revgate
+```
+
+```sh
+fpath=(~/.zfunc $fpath)
+autoload -U compinit && compinit
+```
+
+fish:
+
+```sh
+revgate completions fish >~/.config/fish/completions/revgate.fish
+```
+
+Each script names the command `revgate`. In fish, the values of `revgate schema` and `revgate completions` are not completed, because the generator completes only the values of flags.
+
 ## Send the test requests
 
 `revgate send` sends the requests of a test run, so a script needs no other sender. Each request carries the run ID in `x-revgate-run-id` and a `traceparent` of its own, and each opens its own connection, so kube-proxy spreads the requests over the Pods of both revisions.

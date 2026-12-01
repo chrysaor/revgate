@@ -19,6 +19,7 @@ ureq = { version = "3", default-features = false }
 kube = { version = "5.2", default-features = false, features = ["client", "rustls-tls", "ring"], optional = true }
 k8s-openapi = { version = "0.29", default-features = false, features = ["earliest"], optional = true }
 tokio = { version = "1", default-features = false, features = ["rt", "time"], optional = true }
+clap_complete = "4.6"
 
 [features]
 default = ["tls"]

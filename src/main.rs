@@ -204,6 +204,7 @@ fn main() -> ExitCode {
             };
             (Ok(schema.trim_end().to_owned()), 0)
         }
+        Command::Completions { shell } => (Ok(shell.script().trim_end().to_owned()), 0),
         Command::Compare(args) => encode(compare(&args), rendering, &cli.rerun),
         Command::Revisions(args) => encode(revisions(&args), rendering, &cli.rerun),
         Command::Doctor(args) => encode(doctor(&args), rendering, &cli.rerun),

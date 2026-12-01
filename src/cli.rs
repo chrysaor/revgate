@@ -10,6 +10,7 @@ use clap::parser::ValueSource;
 use clap::{
     ArgAction, ArgMatches, Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum,
 };
+use clap_complete::shells;
 
 use crate::clickhouse::{self, Login, Table};
 use crate::domain::{
@@ -50,6 +51,11 @@ pub enum Command {
         #[arg(value_enum)]
         command: SchemaName,
     },
+    /// Print the tab completion script of a shell, made from these commands and flags.
+    Completions {
+        #[arg(value_enum)]
+        shell: CompletionShell,
+    },
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -59,6 +65,29 @@ pub enum SchemaName {
     Doctor,
     Trace,
     Send,
+}
+
+/// A shell that `completions` writes a script for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CompletionShell {
+    Bash,
+    Zsh,
+    Fish,
+}
+
+impl CompletionShell {
+    /// The completion script of this shell, generated from the clap definition of `revgate`.
+    pub fn script(self) -> String {
+        let mut command = Cli::command();
+        let name = command.get_name().to_owned();
+        let mut script = Vec::new();
+        match self {
+            Self::Bash => clap_complete::generate(shells::Bash, &mut command, name, &mut script),
+            Self::Zsh => clap_complete::generate(shells::Zsh, &mut command, name, &mut script),
+            Self::Fish => clap_complete::generate(shells::Fish, &mut command, name, &mut script),
+        }
+        String::from_utf8_lossy(&script).into_owned()
+    }
 }
 
 /// How a command writes its report to stdout.
@@ -550,11 +579,12 @@ impl Command {
             Self::Revisions(args) => Some(&mut args.store),
             Self::Doctor(args) => Some(&mut args.store),
             Self::Trace(args) => Some(&mut args.store),
-            Self::Send(_) | Self::Schema { .. } => None,
+            Self::Send(_) | Self::Schema { .. } | Self::Completions { .. } => None,
         }
     }
 
-    /// The `--output` of the command. `schema` has none: it always prints the JSON Schema.
+    /// The `--output` of the command. `schema` and `completions` have none: they always print
+    /// the JSON Schema or the script.
     pub fn output(&self) -> Option<OutputFormat> {
         match self {
             Self::Compare(args) => Some(args.output),
@@ -562,7 +592,7 @@ impl Command {
             Self::Doctor(args) => Some(args.output),
             Self::Trace(args) => Some(args.output),
             Self::Send(args) => Some(args.output),
-            Self::Schema { .. } => None,
+            Self::Schema { .. } | Self::Completions { .. } => None,
         }
     }
 
@@ -597,7 +627,7 @@ impl Command {
                 store: store(),
                 ..Rerun::default()
             },
-            Self::Send(_) | Self::Schema { .. } => Rerun::default(),
+            Self::Send(_) | Self::Schema { .. } | Self::Completions { .. } => Rerun::default(),
         }
     }
 }

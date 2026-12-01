@@ -49,7 +49,7 @@ Hexagonal architecture and a functional core share one instinct, which is to kee
 | `src/report/text.rs` | Core | `render`, which turns a `Report` into the text for a person: tables with a fixed layout, the trace tree, the color codes when asked, the next commands with shell quoting, and the cleaning of every value with the rule of `src/trace.rs`. It reads the same typed outputs that `serde` serializes, and imports only `report`, `domain`, and `trace::clean`. |
 | `src/trace.rs` | Core | `TraceSpan`, `TraceView`, and the bounds of `trace`. `TraceView::from_spans` orders the spans, keeps the failing spans first when there are too many, and cuts and cleans the text that the app wrote. |
 | `src/send.rs` | Core | `Outcome`, what one request of `send` got back, and `SendTally::of`, which counts the responses of each revision with the evidence rule of `compare`. |
-| `src/cli.rs` | Shell | The clap definitions. It parses every argument into a domain type. |
+| `src/cli.rs` | Shell | The clap definitions. It parses every argument into a domain type, and `CompletionShell::script` generates the completion script of a shell from the same definitions with `clap_complete`. |
 | `src/store.rs` | Shell | The port: the four queries, `SpanQuery`, `RevisionQuery`, `DoctorQuery`, and `TraceQuery`, and the `TraceStore` trait that answers them with typed spans. Also what both stores share: the HTTP agent and its TLS settings, the CA file of `--imbh-ca-file` and `--clickhouse-ca-file`, the call that reads a 2xx body up to 256 MiB, the polling loop, the single queries of `revisions`, `doctor`, and `trace`, and the clock. |
 | `src/rows.rs` | Shell | The rows that every store answers with and the parsers that turn them into `ServerSpan`, `TimedSpan`, `ObservedSpan`, and `TraceSpan`, keeping one row per `(trace_id, span_id)`. |
 | `src/imbh.rs` | Shell | The imbhd adapter: the SQL text of every query for `imbhd`, `POST /api/query`, and its JSON array of rows. |
@@ -107,6 +107,8 @@ arguments ─▶ TraceArgs ─▶ TraceQuery ─▶ rows ─▶ Vec<TraceSpan> �
 arguments ─▶ SendArgs ─▶ Plan ─▶ requests ─▶ Vec<Outcome> ─▶ SendTally ─▶ Report ─▶ stdout, exit code
   cli.rs      cli.rs   target.rs   the app     target.rs      send.rs    report.rs    main.rs
 ```
+
+`schema` and `completions` read nothing. `main.rs` writes the text of a schema from `report.rs`, or the script that `cli.rs` generates from `Cli::command()`, to stdout.
 
 `send` reads the app under test, not a trace store, so it has its own boundary module. A response becomes an `Outcome` in `target.rs`: an `Answer` with a status that `HttpStatus` accepts and a revision that `Revision` accepts, or the error that stopped it. The workers each keep their own list of outcomes, and `target::send` merges them in sending order, so the core never sees a thread.
 
