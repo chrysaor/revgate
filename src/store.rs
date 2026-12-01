@@ -218,6 +218,7 @@ pub(crate) fn send(
         .map_err(|e| QueryError::transport(format!("reading the {store} response failed"), &e))?;
     if !status.is_success() {
         let preview: String = text.chars().take(ERROR_BODY_PREVIEW).collect();
+        let preview = crate::trace::clean(&preview);
         return Err(QueryError::new(format!(
             "{store} answered {} at {url}: {preview}",
             status.as_u16()

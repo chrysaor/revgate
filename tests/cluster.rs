@@ -313,6 +313,34 @@ fn the_kube_context_selects_another_cluster_of_the_kubeconfig() {
 }
 
 #[test]
+fn the_message_of_the_api_server_reaches_stderr_and_the_report_without_a_hidden_character() {
+    let imbh = imbh();
+    let api = FakeImbh::routing(|_| {
+        api_status(
+            403,
+            "Forbidden\n::error::reason",
+            "denied\n::error::forged\u{1b}[31m\u{202e}",
+        )
+    });
+    let config = kubeconfig("cluster-hidden", &[("fake", &api.url)], "fake");
+
+    let output = run(&args(&imbh, &["--cluster"]), &config, &[]);
+
+    assert_eq!(output.status.code(), Some(7));
+    let stderr = String::from_utf8(output.stderr.clone()).unwrap();
+    assert!(stderr.contains("::error::forged"), "{stderr:?}");
+    assert!(!stderr.chars().any(common::is_hidden), "{stderr:?}");
+    assert!(
+        stderr.lines().all(|line| line.starts_with("revgate: ")),
+        "{stderr:?}"
+    );
+    assert_eq!(
+        json_stdout(&output)["error"],
+        "cannot read Deployment checkout in namespace demo: the API server answered 403 Forbidden\u{fffd}::error::reason: denied\u{fffd}::error::forged\u{fffd}[31m\u{fffd}"
+    );
+}
+
+#[test]
 fn a_deployment_that_does_not_exist_is_cluster_failed_with_exit_7() {
     let imbh = imbh();
     let api = api(None, rollout());

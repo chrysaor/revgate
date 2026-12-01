@@ -444,6 +444,33 @@ fn an_imbh_error_status_is_a_query_failure_with_exit_4() {
 }
 
 #[test]
+fn the_error_body_of_the_store_reaches_stderr_and_the_report_without_a_hidden_character() {
+    let imbh = FakeImbh::start(|_| {
+        (
+            500,
+            "boom\n::error::forged\r\u{1b}[31mred\u{2028}next\u{202e}".to_owned(),
+        )
+    });
+
+    let output = run(&base_args(Some(&imbh.url)));
+
+    assert_eq!(output.status.code(), Some(4));
+    let stderr = String::from_utf8(output.stderr.clone()).unwrap();
+    assert!(stderr.contains("::error::forged"), "{stderr:?}");
+    assert!(!stderr.chars().any(common::is_hidden), "{stderr:?}");
+    assert!(
+        stderr.lines().all(|line| line.starts_with("revgate: ")),
+        "{stderr:?}"
+    );
+    let report = json_stdout(&output);
+    let error = report["error"].as_str().unwrap();
+    assert!(
+        error.ends_with("boom\u{fffd}::error::forged\u{fffd}\u{fffd}[31mred\u{fffd}next\u{fffd}"),
+        "{error:?}"
+    );
+}
+
+#[test]
 fn an_unparseable_response_is_a_query_failure_with_exit_4() {
     let imbh = FakeImbh::start(|_| (200, r#"{"rows":[]}"#.to_owned()));
 
