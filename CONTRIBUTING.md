@@ -16,7 +16,7 @@ Run one command before you send a pull request:
 scripts/check.sh
 ```
 
-The script runs `cargo fmt --check`, the comment check, the architecture check, `cargo clippy`, and `cargo test`, for the crate and for the sample app in `examples/checkout`. It also lints the crate without its default `tls` feature and runs the test of that build. CI runs the same script on Linux and macOS, and checks that the crate builds with Rust 1.95.
+The script runs `cargo fmt --check`, the comment check, the architecture check, `cargo clippy`, and `cargo test`, for the crate and for the sample app in `examples/checkout`. It also lints the crate without its default `tls` feature and runs the test of that build. It runs `scripts/check-action.py`, the tests of the GitHub Action in `action.yml`, which need Python 3, `curl`, and `tar`. CI runs the same script on Linux and macOS, and checks that the crate builds with Rust 1.95.
 
 Start a change with a test that fails, and see it fail before you change the code. [docs/testing.md](docs/testing.md) says where the test goes.
 
@@ -86,5 +86,6 @@ Only a maintainer releases.
 3. Merge that change, then push the tag `v<version>` on `main`.
 4. The `release` workflow checks that the tag matches the crate version, creates the GitHub release, and attaches one archive and its SHA-256 for each of `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, and `aarch64-apple-darwin`.
 5. Run `cargo publish --locked`. crates.io never removes a published version, so do this last.
+6. Add the SHA-256 of each archive to the table in `action/install.sh`, set the default `version` of `action.yml` to the release, and check each hash against the `.sha256` file of the release and the hash that the build log of the `release` workflow printed. Until that change merges, the action installs the release before.
 
 Start the `release` workflow by hand to build the archives without a release.

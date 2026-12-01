@@ -9,6 +9,7 @@
 | [`examples/rollout/argo-rollouts/analysis-template.yaml`](../examples/rollout/argo-rollouts/analysis-template.yaml) | An Argo Rollouts `AnalysisTemplate` that runs `judge.sh` as a Job. |
 | [`examples/rollout/argo-rollouts/Dockerfile`](../examples/rollout/argo-rollouts/Dockerfile) | The image of that Job: `revgate`, `jq`, and `judge.sh`, built from this repository. |
 | [`deploy/kind/argo-rollouts.yaml`](../deploy/kind/argo-rollouts.yaml) | The sample app as an Argo Rollouts `Rollout` with a canary step and the analysis step. |
+| [`action.yml`](../action.yml) | A GitHub Action that installs a pinned release, runs `compare`, and sets the verdict as step outputs. |
 
 ## The sequence
 
@@ -78,6 +79,15 @@ The script reads both hashes with `kubectl` before it sends a request, because i
 - **One run ID per run.** `compare` judges every span of a run ID. The probes use the run ID with `-probe` appended, so they never count.
 - **A hash belongs to one cluster.** The hash of one template differs between Kubernetes versions. Read it from the cluster under test.
 - **A held rollout lowers the available replicas.** A Pod that has been ready for less than `minReadySeconds` does not count as available, and that includes the Pods of the baseline that started less than an hour before. On kind, with a baseline a few minutes old, the held Deployment reported 3 ready and 0 available replicas and the condition `Available=False` with the reason `MinimumReplicasUnavailable`. An alert on available replicas or on that condition can fire during a check.
+
+## GitHub Actions
+
+[The action](../README.md#compare-in-github-actions) does step 5 in a workflow and nothing else. It installs a pinned release, runs `compare`, and sets `status`, `exit-code`, `delta-pp`, and `report` as outputs. The workflow does the other steps, as `deployment.sh` does them around `judge.sh`: it holds the two revisions, sends the test requests, and resumes, undoes, or leaves the rollout paused by the `status` output.
+
+- Run the step with `continue-on-error: true`, because it fails on every status but `pass`, and branch on `steps.<id>.outputs.status`, not on the outcome alone. A step that the action never reached, such as one that a missing input stopped, has an empty `status`, which must lead to no resume and no undo, as exit code 3 of `deployment.sh` does.
+- Give `expected-per-revision` the smaller count of answered requests of the two revisions, as step 5 says, from the report of `send` or of the sender that the workflow runs.
+- The action does not run `send`, because the requests must reach the cluster before `compare` reads their spans. Run `send` or another sender in an earlier step.
+- `scripts/verify-kind action-runs` and the `action` job of CI use the action on the sample app of the kind reproduction for a pass, a regression, and an inconclusive run. They do not hold a rollout with `kubectl rollout pause`; each revision serves alone while it gets its requests.
 
 ## Argo Rollouts
 

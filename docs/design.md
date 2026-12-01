@@ -1,6 +1,6 @@
 # Design
 
-Design 0.1, 2026-11-28. Updated 2026-11-29 with the results of the kind test, the `revisions`, `doctor`, and `send` commands, the Kubernetes mode, ClickHouse as a second trace store, and the text output for a person.
+Design 0.1, 2026-11-28. Updated 2026-11-29 with the results of the kind test, the `revisions`, `doctor`, and `send` commands, the Kubernetes mode, ClickHouse as a second trace store, and the text output for a person, and the GitHub Action.
 
 This document covers what the CLI does. [The architecture](architecture.md) covers how the code is organized.
 
@@ -1058,6 +1058,43 @@ On the same cluster, Argo Rollouts v1.10.2 confirmed these:
 - A Job that exits 1 makes the metric `Failed`, and with `failureLimit: 0` the Rollout aborts: the canary ReplicaSet goes to 0, the stable one back to 2, the phase is `Degraded`, `status.abort` is true, and `status.currentPodHash` stays the hash of the canary template.
 - The phase is `Degraded` before the abort has finished. On Kubernetes 1.35.8, a Rollout that was `Degraded` with 2 ready replicas still had 1 Pod of the canary, while the stable ReplicaSet scaled from 1 to 2. The journeys wait until `status.updatedReplicas` is 0 as well.
 - A Job that exits 3, after `compare` reported `query_failed`, makes the metric `Failed` as well, and the Rollout aborts the same way. No run of these journeys gave a metric that was `Inconclusive`.
+
+## The GitHub Action
+
+`action.yml` at the root of the repository is a composite action. It installs revgate, runs `compare`, and sets the verdict as step outputs, so a workflow does not download a binary, check its hash, or read the exit code by hand. It judges and changes nothing: like `compare`, it does not pause, resume, or undo a rollout. [Gate a rollout](rollouts.md) shows where it fits.
+
+The action has two steps. `action/install.sh` installs a release, or takes the path of the `binary` input, and `action/compare.py` runs `compare --output json` and writes the outputs. Every input reaches the steps as an environment variable, never as text inside a `run:` script.
+
+| Output | Value |
+| --- | --- |
+| `status` | The `status` of the report: `pass`, `regression`, `inconclusive`, or `query_failed`. Empty when `compare` wrote no report, as for an argument error. |
+| `exit-code` | The exit code of `compare`. |
+| `delta-pp` | The largest `delta_pp` of the judged routes. Empty when no route was judged. |
+| `report` | The path of the JSON report in `RUNNER_TEMP`. |
+| `binary` | The path of the binary that ran. |
+
+### Decisions
+
+| Question | Choice | Rejected |
+| --- | --- | --- |
+| Where the SHA-256 comes from | A table in `action/install.sh` holds the SHA-256 of each archive of each version that the action knows. A caller who pins the action to a commit SHA also pins the hashes, and a changed archive fails the step. A version that the table does not hold needs the `sha256` input. For a version that the table holds, the input must equal the table, so it cannot replace a hash. The hashes of 0.3.0 equal the `.sha256` files of the release and the hashes that the build log of the `release` workflow printed. | The `.sha256` file of the release, which comes from the same place as the archive, so whoever can replace the archive can replace its hash. The `sha256` input alone, which makes every caller look up and copy three hashes. `cargo install` in the step, which takes minutes and trusts crates.io instead. A build attestation, which 0.3.0 does not have. |
+| When the step fails | On every result but `pass`: the step exits with the exit code of `compare`. The outputs are written first, so `continue-on-error: true` and the outputs let a caller act on a `regression` or an `inconclusive` result. | A `fail-on` input, which repeats in YAML what `continue-on-error` and `steps.<id>.outputs.status` already say. Failing only on `regression`, which turns a run with too few spans or a store that did not answer into a green check. |
+| `delta-pp` of several routes | The largest `delta_pp` of the routes that have one, which is the route nearest to `--max-delta-pp`, or past it. An `inconclusive` route has no `delta_pp` and does not count. The report keeps each route. | Leaving it empty for several routes, which takes the value away when it matters most. A JSON list, which a workflow expression cannot compare with a number. A sum of the routes, which is no rate. |
+| Runners | Linux on x86-64 and ARM64 and macOS on Apple silicon, the targets of the release archives. The Linux binaries need glibc 2.34 or later, so `ubuntu-22.04` and later work. Any other runner, such as Windows or macOS on Intel, fails before the download with a message that names the platform and the supported ones. A binary that does not run, such as a Linux binary on glibc 2.31, fails with its error and a message that names glibc 2.34. | Building from source on other runners, which a `binary` input already allows: a caller builds revgate and passes its path. |
+| Store settings and the ClickHouse password | The caller sets the `REVGATE_*` variables of `compare` in the `env:` of the step, such as `REVGATE_IMBH_URL` or `REVGATE_STORE`, `REVGATE_CLICKHOUSE_URL`, and `REVGATE_CLICKHOUSE_PASSWORD` from a secret. The action has no input for them. | A `password` input, which the action would have to move into the environment itself and which shows in the inputs of the step. An input for each store flag, which repeats the variables that `compare` already reads. |
+| Which version | `0.3.0` by default, the release that the table holds. revgate 0.3.0 takes one `--route`. Several lines in `routes` need a later release or the `binary` input, and 0.3.0 rejects them with exit code 2, which the action reports as `compare exited 2 without a report`. | The latest release, which changes the binary of a caller who pinned the action. |
+
+### Text from the app and the store
+
+The report holds text that the app under test or the store wrote: a route, a revision, the error of a store that quotes its answer. GitHub reads every line of the log of a step as a possible workflow command. A line that starts with `::`, after spaces, or that holds `##[` anywhere, can set an output, add a mask, or print an annotation, and the runner also splits lines at a carriage return.
+
+`action/compare.py` prints `::stop-commands::<token>` with a token from `secrets.token_hex(16)` before it prints the command line, the stderr of `compare`, and the report, and prints `::<token>::` after them, so the runner processes no command in between. The report is printed with `ensure_ascii`, so a line separator from a span prints as ` `. `compare` writes the error of a store to stderr as it is, so its stderr goes to the same stream and stays inside the stop. Only three outputs come from the report: `status` when it matches `[a-z_]{1,32}`, `delta-pp` as a finite number that Python prints, and `exit-code`. The action refuses to write an output with a line break. `action/install.sh` writes only a path that it built or that has no line break.
+
+### What the tests prove
+
+`scripts/check-action.py`, which `scripts/check.sh` runs, runs both steps against a fake `imbhd` and fake release archives on `file://` URLs, with a fake `uname` for each platform. It reads the log as the runner does: it splits lines at `\r\n`, `\r`, and `\n`, follows `::stop-commands::`, and fails when a line outside the stop is a command other than the ones the action prints. A store that answers 500 with a `::set-output` line, a carriage return, `##[set-output`, `::add-mask::`, and a line separator must leave `delta-pp` empty and add no command. The tests also cover a pass, a regression, an inconclusive run, several routes, a route with a command in its name, a hash mismatch that leaves no file, the table of each target, a version without a hash, a binary that reports another version, an unsupported runner, and the `binary` input.
+
+The `action` job of CI uses the action with `uses: ./` against the kind reproduction. `scripts/verify-kind action-runs` rolls the sample app to a baseline and two candidates and sends 100 requests of a run to each side. The job then uses the action with the pinned 0.3.0 release for a pass, a regression, and an inconclusive run, with the binary of the commit for two routes, with a wrong SHA-256 of the real 0.2.0 archive, and against `scripts/check-action.py hostile-store`, a store that answers with workflow commands. A last step checks the outcome and the outputs of each use. A control step prints a `::set-output` line without a stop and checks that the runner set it, so the hostile check fails if the runner stops reading the command. The job launches its own cluster and runs beside the `kind` jobs, so it adds about six minutes of runner time and no wall time to CI, which waits for the mutation shards.
 
 ## Production sampling
 

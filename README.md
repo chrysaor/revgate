@@ -107,6 +107,8 @@ APP_URL='http://127.0.0.1:8080/checkout?i=5' REVGATE_IMBH_URL=http://127.0.0.1:4
 
 The script holds the rollout while both revisions serve, sends 200 test requests with `revgate send`, judges them with `revgate compare`, and then resumes the rollout on a pass, undoes it on a regression, and leaves it paused for a person on anything else. [Gate a rollout](docs/rollouts.md) explains each step and its traps, and has an Argo Rollouts analysis step that does the same.
 
+In a workflow, [the GitHub Action](docs/usage.md#compare-in-github-actions) of this repository installs a pinned release, checks its SHA-256, and runs `compare`.
+
 By hand, the same check is three commands. `send` prints the responses of each revision, and the smaller count is the `--expected-per-revision` that `compare` can reach:
 
 ```sh
