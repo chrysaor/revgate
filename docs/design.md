@@ -13,8 +13,8 @@ A test sends the same requests to both revisions. The sample app records an Open
 Light for those who want it light, and full support for MCP clients and automated agents for those who want more.
 
 - The default build and the default behavior stay small. `compare` reads traces from IMBH, or from ClickHouse with `--store clickhouse`, and contacts nothing else. It needs no cluster credentials. `send` is the one command that contacts the app under test, and only at the URL that the caller names.
-- A capability that costs something is opt-in: a cargo feature when it adds dependencies, a flag or a separate command when it reaches another system. The Kubernetes mode, the MCP server, and any command that changes a rollout follow this rule.
-- An agent is a first-class user. Every command prints one JSON object with a published schema to a program, and the same report as text to a person at a terminal, never prompts, ends within its timeout, and reports its result in the exit code. A new command must hold to the same contract.
+- A capability that costs something is opt-in: a cargo feature when it adds dependencies, a flag or a separate command when it reaches another system. The Kubernetes mode, the MCP server, and any command that changes a rollout follow this rule. `completions` is the one capability with a dependency of its own that the default build holds without a feature, because it costs one crate and 3.8% of the binary, as [Default build or a feature](#default-build-or-a-feature) measures.
+- An agent is a first-class user. Every command that reports a result prints one JSON object with a published schema to a program, and the same report as text to a person at a terminal, never prompts, ends within its timeout, and reports its result in the exit code. A new command must hold to the same contract. `schema` and `completions` report no result: they print a document, a JSON Schema or a shell script, and keep the rest of the contract.
 - An opt-in capability adds context or convenience. It does not change what a verdict means.
 
 ## Commands
@@ -32,6 +32,7 @@ Light for those who want it light, and full support for MCP clients and automate
 | `schema trace` | Print the JSON Schema of the `trace` output. | Implemented. |
 | `send` | Send requests that carry a run ID to the app under test, and count the responses of each revision. | Implemented. Checked against `imbhd` 0.9.0 with a stand-in app and on kind. |
 | `schema send` | Print the JSON Schema of the `send` output. | Implemented. |
+| `completions` | Print the tab completion script of bash, zsh, or fish. | Implemented. Checked in bash 3.2.57, zsh 5.9, and fish 4.6.0. |
 
 ```sh
 revgate compare \
@@ -67,6 +68,7 @@ revgate compare \
 - The command never prompts. It ends within `--timeout`, which is at most 24 hours. A longer value is an argument error.
 - A duration is a whole number and one unit: `ms`, `s`, `m`, or `h`, such as `500ms` or `2m`. The CLI parses it itself. The `humantime` crate that did this before has an unmaintained advisory, RUSTSEC-2026-0542.
 - `evidence` holds at most three traces, all from failed candidate requests. It is filled for every status, so a `pass` with a few failures still names them.
+- `schema` and `completions` write a document, not a report, and have no status. They exit with 0 when the document is written, 2 for an argument error, and 5 when stdout cannot be written.
 
 | Exit code | Status | Meaning |
 | --- | --- | --- |
@@ -118,7 +120,7 @@ next
 - `trace` draws the spans as a tree by parent, each with its kind, service, duration, status, HTTP status, and revision, and its status message and exceptions under it. A span whose parent is not in the view starts a tree of its own, and a cycle of parents still draws every span once.
 - `send` writes the counts, a table of the statuses of each revision, and the evidence.
 - `query_failed`, `cluster_failed`, `not_found`, and `incomplete` are text too: the status, what failed, and the error.
-- `schema` prints the JSON Schema whatever `--output` and stdout are, and takes no `--output`. Its output is a document for a program, a JSON Schema is already readable as it is, and a text form would be a second schema to keep in step.
+- `schema` prints the JSON Schema whatever `--output` and stdout are, and takes no `--output`. Its output is a document for a program, a JSON Schema is already readable as it is, and a text form would be a second schema to keep in step. `completions` follows the same rule for its script, as [Shell completions](#shell-completions) describes.
 
 ### Next commands
 
@@ -154,6 +156,59 @@ A missing required value keeps the message, the usage line, the exit code 2, and
 | Hidden characters | Every piece of text goes through `trace::clean` before the renderer adds a color code. A control character, which includes the escape that starts CSI and OSC sequences and the line feed, a bidirectional formatting character, or a line or paragraph separator in any value becomes U+FFFD. The only escape bytes in the output are the color codes. | Cleaning only the fields that the app wrote, which would trust every other path that a value takes, such as the error of a store that quotes its answer. |
 | Progress | stderr is unchanged. revgate writes its progress lines before the report, so on a terminal they come first and in whole lines. | Hiding progress on a terminal, which would make the two renderings differ on stderr. |
 | A report file | None. Exit code 5 means that the report was not written to stdout. A future file output, such as `--report-file`, writes JSON whatever `--output` says, because a file is read by a program. | |
+
+## Shell completions
+
+`revgate completions bash|zsh|fish` prints the tab completion script of the shell. [clap_complete](https://docs.rs/clap_complete/4.6.12/clap_complete/) generates it from the clap definition in `src/cli.rs`, the same definition that parses the arguments and writes `--help`, so a flag cannot be in one and missing from the other. The script completes the commands, the flags of each command, and the values of a flag or an argument that has a fixed list, such as `--store`, `--output`, `--method`, and `schema`. The README shows how to install it in each shell.
+
+### The output
+
+- stdout holds the script and one line feed at its end, and stderr is empty.
+- `completions` takes no `--output` and ignores `REVGATE_OUTPUT` and the terminal, as `schema` does. The script is a document for a shell, not a report: it has no JSON form, no text form, and no schema, so `schema` names no `completions`.
+- It exits with 0 when the script is written. A shell other than the three, no shell, two shells, and any flag other than `--help`, `--output` included, are argument errors with exit code 2 and an empty stdout. A failed write to stdout is exit code 5.
+- It reads no file, no variable, and no server, so it takes no `--timeout`.
+- The script completes a command named `revgate`. A binary installed under another name needs a script for that name, which this command does not write.
+
+### What the scripts complete
+
+These are facts of clap_complete 4.6.12, checked in bash 3.2.57, zsh 5.9, and fish 4.6.0.
+
+- Every script also offers `--poll-interval` of `compare`, which `--help` hides. clap_complete writes every argument, hidden or not, and has no setting to leave one out. Leaving it out would need a second definition of the command line, which is the drift that generation prevents.
+- The fish script completes flags and their values, but not the values of an argument without a flag: in fish, `revgate schema <Tab>` and `revgate completions <Tab>` offer file names. The fish generator supports only named options. bash and zsh complete both.
+- The bash script works in bash 3.2, the bash of macOS, and in later versions.
+- A value that only a trace store or a cluster knows, such as a revision, a run ID, or a trace ID, is not completed. That needs the shell to run revgate on each Tab, which the dynamic completion of clap_complete does behind its `unstable-dynamic` feature.
+
+### Default build or a feature
+
+The measurements were taken on 2026-12-01 in two copies of the crate that differed only in this change, on macOS 26.6 on an Apple M3 Max with rustc 1.100.0, the same way as [the TLS candidates](#why-rustls-with-ring). The build time is a clean `cargo build --release --locked`, the median of 3 runs of each copy, taken in turn, with a 1-minute load average between 12 and 15.
+
+| Build | Crates, macOS / Linux | `Cargo.lock` entries | Binary, unstripped / stripped | Clean build, CPU / wall |
+| --- | --- | --- | --- | --- |
+| Before | 49 / 49 | 228 | 4,496,176 / 3,548,032 bytes | 54.9 s / 9.5 s |
+| With `completions` | 50 / 50 | 229 | 4,664,864 / 3,682,384 bytes | 57.5 s / 9.3 s |
+
+- The command adds one crate, `clap_complete` 4.6.12, whose only dependency is `clap`, which revgate already builds. Its license is `MIT OR Apache-2.0`, the license of `clap` and of revgate, so `deny.toml` does not change, and `cargo deny check` passes. It declares Rust 1.85, below the 1.95 of revgate.
+- The stripped binary grows by 134,352 bytes, 3.8%. `CompletionShell::script` calls the generator of each shell by its type. Calling it through the `clap_complete::Shell` enum also linked the generators of elvish and PowerShell, which no argument reaches, and made the stripped binary 16,816 bytes larger.
+- `clap_complete` compiles in 0.5 s of a clean build, in parallel with rustls and ureq and before revgate starts to compile, so the wall time does not change beyond the noise of the machine. The CPU time grows by 2.6 s, the crate and the generators that revgate compiles in.
+
+| Option | Verdict |
+| --- | --- |
+| In the default build, without a feature (chosen) | The people who need completion type the commands by hand and install with `cargo install revgate` or a release archive. Both have the command, and the README gives them one way to install the script. |
+| A default feature, as `tls` is | Rejected. `--no-default-features` could then leave out 134 KB, at the cost of a second build of the command line to test, a branch in `cli.rs`, and an error message for the build without the command. |
+| An opt-in feature, as `kubernetes` is | Rejected. The release archives and a plain `cargo install` would lack the command, so the users it is for would have to build revgate again to get it. |
+| A script per shell, written by hand | Rejected. It drifts from the flags with each change of `src/cli.rs`. |
+| Scripts generated by `build.rs` and embedded as text | Rejected. `build.rs` cannot build `Cli` without compiling the modules that `src/cli.rs` imports, and the binary would carry the same text. |
+
+[The direction](#direction) makes a capability that adds dependencies opt-in, so that the default stays small. That rule exists for costs such as the Kubernetes mode, which adds 84 crates, triples the binary, and reads credentials. `completions` adds one crate from the project of `clap`, 3.8% of the binary, and no I/O beyond stdout. A feature would cost more to maintain than it would save, so the command is in the default build.
+
+### Release archives
+
+The release archives carry no completion scripts. The binary in each archive prints the script of its own version, and `release.yml` does not change.
+
+| Option | Verdict |
+| --- | --- |
+| No scripts in the archives (chosen) | One way to install for every user: the binary writes the script, whether it came from an archive or from `cargo install`. A package recipe runs the binary as well, as Homebrew does with `generate_completions_from_executable`. Nothing in the release workflow runs only on a tag. |
+| Three scripts in each archive, written by the packed binary | Rejected. They repeat what the binary prints, a user of `cargo install` would not have them, and the step that writes them would be checked only by a run of the release workflow. |
 
 ## The verdict
 

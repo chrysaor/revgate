@@ -38,7 +38,7 @@ Light for those who want it light, and full support for MCP clients and automate
 
 ## The output contract
 
-- stdout carries one report: one JSON object, or the same report as text with `--output text` or on a terminal. Progress goes to stderr. `docs/design.md` has the rules of the text.
+- stdout carries one report: one JSON object, or the same report as text with `--output text` or on a terminal. Progress goes to stderr. `docs/design.md` has the rules of the text. `schema` and `completions` print a document instead, a JSON Schema or a shell script, whatever `--output` and the terminal are.
 - The command never prompts and ends within `--timeout`.
 - Exit codes: 0 `pass` or `ok`, 1 `regression` or `checks_failed`, 2 argument error, 3 `inconclusive`, 4 `query_failed`, 5 report not written, 6 `not_found`, 7 `cluster_failed`, 8 `incomplete`.
 - Compare rates from the integer counts. Two rounded percentages subtracted in `f64` misjudge an increase that equals the allowance.
@@ -75,6 +75,7 @@ cargo run -- schema revisions
 cargo run -- schema doctor
 cargo run -- schema trace
 cargo run -- schema send
+cargo run -- completions zsh
 cargo run -- compare --help
 cargo run -- revisions --help
 cargo run -- doctor --help
