@@ -1079,6 +1079,23 @@ mod properties {
         counts(SMALL_COUNT)
     }
 
+    fn counts_for_warnings() -> impl Strategy<Value = (u64, u64)> {
+        prop_oneof![
+            counts(30),
+            small_counts(),
+            (1..=SMALL_COUNT).prop_flat_map(|observed| (Just(observed), 0..=observed / 10)),
+        ]
+    }
+
+    fn allowances_up_to_120_points() -> impl Strategy<Value = (u64, u32)> {
+        (0u32..=2).prop_flat_map(|fraction_digits| {
+            (
+                0..=12 * 10u64.pow(fraction_digits + 1),
+                Just(fraction_digits),
+            )
+        })
+    }
+
     fn wide() -> impl Strategy<Value = Wide> {
         any::<u128>().prop_map(Wide::of)
     }
@@ -1225,9 +1242,9 @@ mod properties {
 
         #[test]
         fn the_warnings_agree_with_exact_rational_arithmetic(
-            baseline in small_counts(),
-            candidate in small_counts(),
-            allowance in (0u64..=12_000, 0u32..=2),
+            baseline in counts_for_warnings(),
+            candidate in counts_for_warnings(),
+            allowance in allowances_up_to_120_points(),
         ) {
             let resolution = resolution_of(baseline, candidate, allowance);
             prop_assert_eq!(
