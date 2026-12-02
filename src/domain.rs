@@ -684,6 +684,9 @@ pub struct Rollout {
     /// The `deployment.kubernetes.io/revision` annotation of the Deployment, the revision of
     /// its Pod template, or `None` when it is not a whole number above 0.
     pub revision: Option<NonZeroU64>,
+    /// The `metadata.generation` of the Deployment, which changes with each change of its
+    /// spec.
+    pub generation: Option<i64>,
     pub replica_sets: Vec<ClusterRevision>,
 }
 
@@ -713,6 +716,29 @@ impl NoRollout {
             ),
         }
     }
+}
+
+/// What `gate` does to the Deployment once `compare` has judged its rollout in progress.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GateAction {
+    /// Resume the rollout: the candidate passed.
+    Resume,
+    /// Put the Pod template of the baseline back and resume: the candidate is a regression.
+    Undo,
+    /// Leave the Deployment as it is: there is no verdict.
+    Nothing,
+}
+
+/// What one run of `gate` did: the action after the verdict, whether it was written to the
+/// Deployment, and the requests it sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GateRun {
+    pub action: GateAction,
+    pub dry_run: bool,
+    pub applied: bool,
+    pub requested: u64,
+    pub sent: u64,
+    pub answered: u64,
 }
 
 /// The ReplicaSets of the two revisions that `compare` judges, and whether the cluster chose
@@ -1160,6 +1186,7 @@ mod tests {
 
     fn rollout(revision: Option<u64>, replica_sets: &[ClusterRevision]) -> Rollout {
         Rollout {
+            generation: Some(1),
             revision: revision.and_then(NonZeroU64::new),
             replica_sets: replica_sets.to_vec(),
         }

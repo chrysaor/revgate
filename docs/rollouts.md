@@ -1,6 +1,6 @@
 # Gate a rollout
 
-`revgate` judges two revisions. It does not pause, resume, or undo a rollout. This page shows the whole check, from the pause of a rollout to the verdict and the action on it, and the traps on the way. The scripts in [`examples/rollout`](../examples/rollout) do each step, and `scripts/verify-kind all` runs them as they are written on a kind cluster.
+`revgate compare` judges two revisions and changes nothing. `revgate gate`, in a build with the `kubernetes` feature, also resumes or undoes a paused rollout, as [Gate the rollout in progress](usage.md#gate-the-rollout-in-progress) shows, but never pauses one. This page shows the whole check, from the pause of a rollout to the verdict and the action on it, and the traps on the way. The scripts in [`examples/rollout`](../examples/rollout) do each step, and `scripts/verify-kind all` runs them as they are written on a kind cluster.
 
 | File | What it does |
 | --- | --- |

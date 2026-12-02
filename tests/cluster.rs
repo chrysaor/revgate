@@ -941,3 +941,417 @@ mod compare {
         );
     }
 }
+
+mod gate {
+    use super::*;
+    use revgate::report::COMPARE_SCHEMA;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const ROUTE: &str = "GET /checkout";
+    const DEPLOYMENT_PUT: &str = "PUT /apis/apps/v1/namespaces/demo/deployments/checkout";
+
+    fn template(hash: Option<&str>, image: &str) -> Value {
+        let mut labels = json!({"app": "checkout"});
+        if let Some(hash) = hash {
+            labels["pod-template-hash"] = json!(hash);
+        }
+        json!({
+            "metadata": {"labels": labels},
+            "spec": {"containers": [{"name": "checkout", "image": image}]},
+        })
+    }
+
+    fn paused_deployment(generation: i64) -> Value {
+        let mut found = deployment();
+        found["metadata"]["annotations"] = json!({"deployment.kubernetes.io/revision": "3"});
+        found["metadata"]["generation"] = json!(generation);
+        found["metadata"]["resourceVersion"] = json!("777");
+        found["spec"]["paused"] = json!(true);
+        found["spec"]["template"] = template(None, "checkout:2.0");
+        found
+    }
+
+    fn with_template(mut replica_set: Value, image: &str) -> Value {
+        let hash = replica_set["metadata"]["labels"]["pod-template-hash"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        replica_set["spec"]["template"] = template(Some(&hash), image);
+        replica_set
+    }
+
+    fn rollout() -> Value {
+        replica_set_list(vec![
+            with_template(replica_set(IDLE, "3", 1, Some(1), UID), "checkout:2.0"),
+            with_template(replica_set(NEWER, "2", 2, Some(2), UID), "checkout:1.0"),
+            with_template(replica_set(OLDER, "1", 0, None, UID), "checkout:0.9"),
+        ])
+    }
+
+    fn cluster(generations: &[i64], put: (u16, &'static str)) -> FakeImbh {
+        let generations = generations.to_vec();
+        let reads = AtomicUsize::new(0);
+        let replica_sets = rollout();
+        FakeImbh::routing(move |request_line| {
+            if request_line.starts_with(DEPLOYMENT_PATH) {
+                let read = reads.fetch_add(1, Ordering::SeqCst);
+                let generation = generations[read.min(generations.len() - 1)];
+                (200, paused_deployment(generation).to_string())
+            } else if request_line.starts_with(REPLICA_SETS_PATH) {
+                (200, replica_sets.to_string())
+            } else if request_line.starts_with(DEPLOYMENT_PUT) {
+                match put {
+                    (200, _) => (200, paused_deployment(4).to_string()),
+                    (code, reason) => api_status(code, reason, "the object has been modified"),
+                }
+            } else {
+                api_status(
+                    404,
+                    "NotFound",
+                    "the server could not find the requested resource",
+                )
+            }
+        })
+    }
+
+    fn rows(revision: &str, failing: usize) -> Vec<Value> {
+        let prefix = revision.as_bytes()[0];
+        (0..10)
+            .map(|i| {
+                json!({
+                    "trace_id": format!("{prefix:02x}{i:030x}"),
+                    "span_id": format!("{i:016x}"),
+                    "route": ROUTE,
+                    "revision": revision,
+                    "http_status": if i < failing { 500.0 } else { 200.0 },
+                })
+            })
+            .collect()
+    }
+
+    fn store(candidate_failures: usize, candidate_spans: bool) -> FakeImbh {
+        let mut spans = rows(NEWER, 0);
+        if candidate_spans {
+            spans.extend(rows(IDLE, candidate_failures));
+        }
+        FakeImbh::serving(spans)
+    }
+
+    fn app() -> FakeImbh {
+        FakeImbh::start(|_| (200, "{}".to_owned()))
+    }
+
+    fn gate(imbh: &FakeImbh, app: &FakeImbh, extra: &[&str]) -> Vec<String> {
+        let mut args: Vec<String> = [
+            "gate",
+            "--imbh-url",
+            &imbh.url,
+            "--namespace",
+            "demo",
+            "--deployment",
+            "checkout",
+            "--route",
+            ROUTE,
+            "--url",
+            &format!("{}/checkout", app.url),
+            "--count",
+            "5",
+            "--run-id",
+            "smoke-42",
+            "--expected-per-revision",
+            "10",
+        ]
+        .map(String::from)
+        .to_vec();
+        args.extend(extra.iter().map(|a| (*a).to_owned()));
+        for (flag, value) in [("--timeout", "10s"), ("--output", "json")] {
+            if !extra.contains(&flag) {
+                args.extend([flag.to_owned(), value.to_owned()]);
+            }
+        }
+        args
+    }
+
+    fn report(output: &Output) -> Value {
+        common::json_stdout(output, &serde_json::from_str(COMPARE_SCHEMA).unwrap())
+    }
+
+    fn puts(api: &FakeImbh) -> Vec<Value> {
+        api.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.request_line.starts_with(DEPLOYMENT_PUT))
+            .map(|r| serde_json::from_str(&r.body).unwrap())
+            .collect()
+    }
+
+    fn sent(answered: u64) -> Value {
+        json!({"requested": 5, "sent": 5, "answered": answered})
+    }
+
+    #[test]
+    fn a_pass_resumes_the_rollout() {
+        let imbh = store(0, true);
+        let app = app();
+        let api = cluster(&[4], (200, ""));
+        let config = kubeconfig("gate-pass", &[("fake", &api.url)], "fake");
+
+        let output = run(&gate(&imbh, &app, &[]), &config, &[]);
+
+        assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+        let found = report(&output);
+        assert_eq!(found["status"], "pass");
+        assert_eq!(found["baseline"]["revision"], NEWER);
+        assert_eq!(found["candidate"]["revision"], IDLE);
+        assert_eq!(
+            found["gate"],
+            json!({"action": "resume", "dry_run": false, "applied": true, "requests": sent(5)})
+        );
+        let put = puts(&api);
+        assert_eq!(put.len(), 1);
+        assert_eq!(put[0]["spec"]["paused"], false);
+        assert_eq!(put[0]["spec"]["template"], template(None, "checkout:2.0"));
+        assert_eq!(put[0]["metadata"]["resourceVersion"], "777");
+        assert_eq!(app.request_count(), 5);
+        assert!(
+            app.requests.lock().unwrap().iter().all(|r| r
+                .headers
+                .iter()
+                .any(|(name, value)| name == "x-revgate-run-id" && value == "smoke-42")),
+            "every request carries the run ID"
+        );
+        assert!(
+            stderr(&output).contains(&format!(
+                "revgate: resumed the rollout of Deployment checkout at revision 3 ({IDLE})"
+            )),
+            "{}",
+            stderr(&output)
+        );
+    }
+
+    #[test]
+    fn a_regression_undoes_the_rollout_to_the_template_of_the_baseline() {
+        let imbh = store(5, true);
+        let app = app();
+        let api = cluster(&[4], (200, ""));
+        let config = kubeconfig("gate-regression", &[("fake", &api.url)], "fake");
+
+        let output = run(&gate(&imbh, &app, &[]), &config, &[]);
+
+        assert_eq!(output.status.code(), Some(1), "stderr: {}", stderr(&output));
+        let found = report(&output);
+        assert_eq!(found["status"], "regression");
+        assert_eq!(
+            found["gate"],
+            json!({"action": "undo", "dry_run": false, "applied": true, "requests": sent(5)})
+        );
+        let put = puts(&api);
+        assert_eq!(put.len(), 1);
+        assert_eq!(put[0]["spec"]["paused"], false);
+        assert_eq!(put[0]["spec"]["template"], template(None, "checkout:1.0"));
+        assert!(
+            stderr(&output).contains(&format!(
+                "revgate: undid the rollout of Deployment checkout to revision 2 ({NEWER})"
+            )),
+            "{}",
+            stderr(&output)
+        );
+    }
+
+    #[test]
+    fn an_inconclusive_result_leaves_the_rollout_as_it_is() {
+        let imbh = store(0, false);
+        let app = app();
+        let api = cluster(&[4], (200, ""));
+        let config = kubeconfig("gate-inconclusive", &[("fake", &api.url)], "fake");
+
+        let output = run(&gate(&imbh, &app, &["--timeout", "2s"]), &config, &[]);
+
+        assert_eq!(output.status.code(), Some(3), "stderr: {}", stderr(&output));
+        let found = report(&output);
+        assert_eq!(found["status"], "inconclusive");
+        assert_eq!(
+            found["gate"],
+            json!({"action": "none", "dry_run": false, "applied": false, "requests": sent(5)})
+        );
+        assert!(puts(&api).is_empty());
+        assert!(
+            stderr(&output).contains("revgate: left the rollout of Deployment checkout as it is"),
+            "{}",
+            stderr(&output)
+        );
+    }
+
+    #[test]
+    fn a_dry_run_names_the_action_and_changes_nothing() {
+        let imbh = store(5, true);
+        let app = app();
+        let api = cluster(&[4], (200, ""));
+        let config = kubeconfig("gate-dry-run", &[("fake", &api.url)], "fake");
+
+        let output = run(&gate(&imbh, &app, &["--dry-run"]), &config, &[]);
+
+        assert_eq!(output.status.code(), Some(1), "stderr: {}", stderr(&output));
+        assert_eq!(
+            report(&output)["gate"],
+            json!({"action": "undo", "dry_run": true, "applied": false, "requests": sent(5)})
+        );
+        assert!(puts(&api).is_empty());
+        assert_eq!(api.request_count(), 2);
+        assert!(
+            stderr(&output).contains(&format!(
+                "revgate: dry run: would undo the rollout of Deployment checkout to revision 2 ({NEWER})"
+            )),
+            "{}",
+            stderr(&output)
+        );
+    }
+
+    #[test]
+    fn a_deployment_changed_while_it_was_judged_is_left_alone() {
+        let imbh = store(0, true);
+        let app = app();
+        let api = cluster(&[4, 5], (200, ""));
+        let config = kubeconfig("gate-changed", &[("fake", &api.url)], "fake");
+
+        let output = run(&gate(&imbh, &app, &[]), &config, &[]);
+
+        assert_eq!(output.status.code(), Some(7), "stderr: {}", stderr(&output));
+        let found = report(&output);
+        assert_eq!(found["status"], "cluster_failed");
+        let error = found["error"].as_str().unwrap();
+        assert_eq!(
+            error,
+            "the verdict is pass, but revgate did not resume the rollout: Deployment checkout changed while revgate judged it, from generation 4 to 5"
+        );
+        assert!(stderr(&output).contains(error), "{}", stderr(&output));
+        assert!(puts(&api).is_empty());
+    }
+
+    #[test]
+    fn a_refused_update_is_cluster_failed() {
+        let imbh = store(5, true);
+        let app = app();
+        let api = cluster(&[4], (409, "Conflict"));
+        let config = kubeconfig("gate-conflict", &[("fake", &api.url)], "fake");
+
+        let output = run(&gate(&imbh, &app, &[]), &config, &[]);
+
+        assert_eq!(output.status.code(), Some(7), "stderr: {}", stderr(&output));
+        let error = report(&output)["error"].as_str().unwrap().to_owned();
+        assert!(
+            error.starts_with("the verdict is regression, but revgate did not undo the rollout: cannot update Deployment checkout in namespace demo: the API server answered 409 Conflict"),
+            "{error}"
+        );
+        assert_eq!(puts(&api).len(), 1);
+    }
+
+    #[test]
+    fn a_finished_rollout_fails_before_any_request_is_sent() {
+        let imbh = store(0, true);
+        let app = app();
+        let mut finished = paused_deployment(4);
+        finished["metadata"]["annotations"]["deployment.kubernetes.io/revision"] = json!("2");
+        let api = api(
+            Some(finished),
+            replica_set_list(vec![
+                replica_set(NEWER, "2", 2, Some(2), UID),
+                replica_set(OLDER, "1", 0, None, UID),
+            ]),
+        );
+        let config = kubeconfig("gate-finished", &[("fake", &api.url)], "fake");
+
+        let output = run(&gate(&imbh, &app, &[]), &config, &[]);
+
+        assert_eq!(output.status.code(), Some(7), "stderr: {}", stderr(&output));
+        assert_eq!(report(&output)["status"], "cluster_failed");
+        assert_eq!(app.request_count(), 0);
+        assert_eq!(imbh.request_count(), 0);
+    }
+
+    #[test]
+    fn an_api_server_that_never_answers_ends_gate_within_the_timeout() {
+        let imbh = store(0, true);
+        let app = app();
+        let url = silent_server();
+        let config = kubeconfig("gate-silent", &[("fake", &url)], "fake");
+
+        common::warm_up();
+        let started = Instant::now();
+        let output = run(&gate(&imbh, &app, &["--timeout", "2s"]), &config, &[]);
+        let elapsed = started.elapsed();
+
+        assert_eq!(output.status.code(), Some(7), "stderr: {}", stderr(&output));
+        let found = report(&output);
+        assert_eq!(found["status"], "cluster_failed");
+        let error = found["error"].as_str().unwrap();
+        assert!(
+            error.contains("did not answer within the timeout"),
+            "{error}"
+        );
+        assert!(elapsed < Duration::from_secs(2), "took {elapsed:?}");
+        assert_eq!(app.request_count(), 0);
+        assert_eq!(imbh.request_count(), 0);
+    }
+
+    #[test]
+    fn a_gate_of_several_routes_reports_the_action_once() {
+        let mut spans = Vec::new();
+        for (tag, route) in [("0", ROUTE), ("1", "GET /health")] {
+            for revision in [NEWER, IDLE] {
+                spans.extend(rows(revision, 0).into_iter().map(|mut row| {
+                    row["route"] = json!(route);
+                    let id = row["trace_id"].as_str().unwrap().to_owned();
+                    row["trace_id"] = json!(format!("{tag}{}", &id[1..]));
+                    row
+                }));
+            }
+        }
+        let imbh = FakeImbh::serving(spans);
+        let app = app();
+        let api = cluster(&[4], (200, ""));
+        let config = kubeconfig("gate-routes", &[("fake", &api.url)], "fake");
+
+        let output = run(
+            &gate(&imbh, &app, &["--route", "GET /health"]),
+            &config,
+            &[],
+        );
+
+        assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+        let found = report(&output);
+        assert_eq!(found["routes"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            found["gate"],
+            json!({"action": "resume", "dry_run": false, "applied": true, "requests": sent(5)})
+        );
+        assert_eq!(puts(&api).len(), 1);
+    }
+
+    #[test]
+    fn the_text_report_names_the_action() {
+        let imbh = store(0, true);
+        let app = app();
+        let api = cluster(&[4], (200, ""));
+        let config = kubeconfig("gate-text", &[("fake", &api.url)], "fake");
+
+        let output = run(
+            &gate(&imbh, &app, &["--output", "text", "--dry-run"]),
+            &config,
+            &[],
+        );
+
+        assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+        let text = String::from_utf8(output.stdout).unwrap();
+        let line = text
+            .lines()
+            .find(|line| line.trim_start().starts_with("gate "))
+            .unwrap_or_else(|| panic!("{text}"));
+        assert_eq!(
+            line.trim_start().strip_prefix("gate").map(str::trim_start),
+            Some("would resume the rollout (dry run); sent 5 of 5 requests, 5 answered"),
+            "{text}"
+        );
+    }
+}

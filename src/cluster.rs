@@ -1,38 +1,107 @@
-//! The boundary to the Kubernetes API: the kubeconfig, two read requests, and the parser that
-//! turns the ReplicaSets of a Deployment into domain values. Only the `kubernetes` feature
-//! builds it.
+//! The boundary to the Kubernetes API: the kubeconfig, the read requests, the one write of
+//! `gate`, and the parsers that turn the ReplicaSets of a Deployment into domain values. Only
+//! the `kubernetes` feature builds it.
 
+use std::future::Future;
 use std::num::NonZeroU64;
 use std::time::Duration;
 
 use k8s_openapi::api::apps::v1::{Deployment, ReplicaSet};
-use kube::api::{Api, ListParams};
+use kube::api::{Api, ListParams, PostParams};
 use kube::config::KubeConfigOptions;
 use kube::core::Selector;
 use kube::{Client, Config};
 
-use crate::domain::{ClusterRevision, DeploymentName, Namespace, ReplicaSetState, Rollout};
+use crate::domain::{
+    ClusterRevision, DeploymentName, Namespace, ReplicaSetState, Revision, Rollout,
+};
 
 /// The label that the Deployment controller puts on each of its ReplicaSets and their Pods.
 const HASH_LABEL: &str = "pod-template-hash";
 /// The annotation that numbers the revisions of a Deployment.
 const REVISION_ANNOTATION: &str = "deployment.kubernetes.io/revision";
 
-/// Reads the Deployment and the ReplicaSets it controls, with the kubeconfig context
-/// `context`, or else the current context of the kubeconfig, or else the service account of
-/// the Pod that runs revgate. Sends two GET requests and ends within `timeout`.
-pub fn read_rollout(
-    context: Option<&str>,
-    namespace: &Namespace,
-    deployment: &DeploymentName,
+/// What `gate` writes to the Deployment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Change<'a> {
+    /// Set `spec.paused` to false.
+    Resume,
+    /// Set `spec.template` to the Pod template of the ReplicaSet of this revision, without its
+    /// `pod-template-hash` label, and `spec.paused` to false, as `kubectl rollout undo` does.
+    Undo(&'a Revision),
+}
+
+/// Where the Kubernetes API is: the kubeconfig context, or else the current context of the
+/// kubeconfig, or else the service account of the Pod that runs revgate.
+#[derive(Debug, Clone, Copy)]
+pub struct Target<'a> {
+    pub context: Option<&'a str>,
+    pub namespace: &'a Namespace,
+    pub deployment: &'a DeploymentName,
+}
+
+/// Reads the Deployment and the ReplicaSets it controls with two GET requests, and ends
+/// within `timeout`.
+pub fn read_rollout(target: Target<'_>, timeout: Duration) -> Result<Rollout, String> {
+    block_on(timeout, async {
+        let client = client(target.context).await?;
+        let (found, listed) = read(&client, target).await?;
+        rollout(&found, &listed)
+    })
+}
+
+/// Writes `change` to the Deployment, unless its `metadata.generation` is no longer
+/// `generation`: then someone changed its spec after revgate read it, and nothing is written.
+/// Reads the Deployment and its ReplicaSets again and sends one PUT that carries the
+/// `resourceVersion` it read, so the API server refuses it when the Deployment changed in
+/// between. Ends within `timeout`.
+pub fn write_change(
+    target: Target<'_>,
+    generation: Option<i64>,
+    change: Change<'_>,
     timeout: Duration,
-) -> Result<Rollout, String> {
+) -> Result<(), String> {
+    block_on(timeout, async {
+        let client = client(target.context).await?;
+        let (found, listed) = read(&client, target).await?;
+        if found.metadata.generation != generation {
+            return Err(format!(
+                "Deployment {} changed while revgate judged it, from generation {} to {}",
+                target.deployment,
+                shown(generation),
+                shown(found.metadata.generation)
+            ));
+        }
+        let updated = changed(found, &listed, change)?;
+        Api::<Deployment>::namespaced(client, target.namespace.as_str())
+            .replace(target.deployment.as_str(), &PostParams::default(), &updated)
+            .await
+            .map_err(|error| {
+                format!(
+                    "cannot update Deployment {} in namespace {}: {}",
+                    target.deployment,
+                    target.namespace,
+                    api_error(error)
+                )
+            })?;
+        Ok(())
+    })
+}
+
+fn shown(generation: Option<i64>) -> String {
+    generation.map_or_else(|| "none".to_owned(), |g| g.to_string())
+}
+
+fn block_on<T>(
+    timeout: Duration,
+    work: impl Future<Output = Result<T, String>>,
+) -> Result<T, String> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|error| format!("cannot start the Kubernetes client: {error}"))?;
     let result = runtime.block_on(async {
-        tokio::time::timeout(timeout, read(context, namespace, deployment))
+        tokio::time::timeout(timeout, work)
             .await
             .unwrap_or_else(|_| {
                 Err("the Kubernetes API did not answer within the timeout".to_owned())
@@ -42,11 +111,7 @@ pub fn read_rollout(
     result
 }
 
-async fn read(
-    context: Option<&str>,
-    namespace: &Namespace,
-    deployment: &DeploymentName,
-) -> Result<Rollout, String> {
+async fn client(context: Option<&str>) -> Result<Client, String> {
     let config = match context {
         Some(context) => Config::from_kubeconfig(&KubeConfigOptions {
             context: Some(context.to_owned()),
@@ -58,10 +123,21 @@ async fn read(
             .await
             .map_err(|error| format!("cannot find a Kubernetes configuration: {error}"))?,
     };
-    let client = tokio::task::spawn_blocking(move || Client::try_from(config))
+    tokio::task::spawn_blocking(move || Client::try_from(config))
         .await
         .map_err(|error| format!("cannot create the Kubernetes client: {error}"))?
-        .map_err(|error| format!("cannot create the Kubernetes client: {error}"))?;
+        .map_err(|error| format!("cannot create the Kubernetes client: {error}"))
+}
+
+async fn read(
+    client: &Client,
+    target: Target<'_>,
+) -> Result<(Deployment, Vec<ReplicaSet>), String> {
+    let Target {
+        namespace,
+        deployment,
+        ..
+    } = target;
     let found = Api::<Deployment>::namespaced(client.clone(), namespace.as_str())
         .get(deployment.as_str())
         .await
@@ -78,7 +154,7 @@ async fn read(
         .unwrap_or_default();
     let selector = Selector::try_from(selector)
         .map_err(|error| format!("cannot read the selector of Deployment {deployment}: {error}"))?;
-    let listed = Api::<ReplicaSet>::namespaced(client, namespace.as_str())
+    let listed = Api::<ReplicaSet>::namespaced(client.clone(), namespace.as_str())
         .list(&ListParams::default().labels_from(&selector))
         .await
         .map_err(|error| {
@@ -87,13 +163,52 @@ async fn read(
                 api_error(error)
             )
         })?;
-    rollout(&found, &listed.items)
+    Ok((found, listed.items))
+}
+
+/// `deployment` with `change` written to its spec. The template of an undo comes from the
+/// ReplicaSet of the revision among those that `deployment` controls.
+pub fn changed(
+    mut deployment: Deployment,
+    replica_sets: &[ReplicaSet],
+    change: Change<'_>,
+) -> Result<Deployment, String> {
+    let name = deployment.metadata.name.clone().unwrap_or_default();
+    let uid = deployment.metadata.uid.clone().unwrap_or_default();
+    let spec = deployment
+        .spec
+        .as_mut()
+        .ok_or("the Kubernetes API sent the Deployment without a spec")?;
+    if let Change::Undo(revision) = change {
+        let mut template = replica_sets
+            .iter()
+            .filter(|r| is_controlled_by(r, &uid))
+            .find(|r| {
+                r.metadata
+                    .labels
+                    .as_ref()
+                    .and_then(|labels| labels.get(HASH_LABEL))
+                    .is_some_and(|hash| hash == revision.as_str())
+            })
+            .and_then(|r| r.spec.as_ref())
+            .and_then(|spec| spec.template.clone())
+            .ok_or(format!(
+                "Deployment {name} has no ReplicaSet with a Pod template of revision {revision}"
+            ))?;
+        if let Some(labels) = template.metadata.as_mut().and_then(|m| m.labels.as_mut()) {
+            labels.remove(HASH_LABEL);
+        }
+        spec.template = template;
+    }
+    spec.paused = Some(false);
+    Ok(deployment)
 }
 
 /// The revision number of `deployment` and the ReplicaSets that it controls, as
 /// `replica_set_revisions` reads them.
 pub fn rollout(deployment: &Deployment, replica_sets: &[ReplicaSet]) -> Result<Rollout, String> {
     Ok(Rollout {
+        generation: deployment.metadata.generation,
         revision: deployment
             .metadata
             .annotations

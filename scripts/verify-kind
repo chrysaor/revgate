@@ -14,6 +14,7 @@ app_url="http://127.0.0.1:$app_port"
 java_url="http://127.0.0.1:$java_port"
 node="$name-control-plane"
 kubeconfig="${TMPDIR:-/tmp}/revgate-kind-$name.kubeconfig"
+gate_kubeconfig="${TMPDIR:-/tmp}/revgate-kind-$name-gate.kubeconfig"
 manifest=deploy/kind/demo.yaml
 app_image="$(sed -n 's/^ *image: \(revgate-checkout:.*\)$/\1/p' "$manifest")"
 collector_manifest=deploy/kind/collector.yaml
@@ -54,7 +55,9 @@ usage: scripts/verify-kind <command>
              and no revision, check that compare --cluster finds no rollout once it finished,
              run examples/rollout/deployment.sh with the
              kubectl and jq of the host for a rollout that continues, one that it undoes, and one
-             that it holds, judge two revisions of checkout-java from the attributes that the
+             that it holds, run revgate gate with the narrow Role of examples/rollout/gate-rbac.yaml
+             on a paused rollout as a dry run, then for a regression that it undoes and a pass that
+             it resumes, judge two revisions of checkout-java from the attributes that the
              Collector adds, and run the analysis step of checkout-canary for a canary that is
              promoted, one that is aborted on a regression, and one that is aborted without a verdict
   action-runs
@@ -672,6 +675,169 @@ PY
 	record "$(basename "$dir")" "$verdict_status" "$dir"
 }
 
+gate_access() {
+	node_kubectl apply --filename - <examples/rollout/gate-rbac.yaml >/dev/null
+	kind export kubeconfig --name "$name" --kubeconfig "$kubeconfig" 2>/dev/null
+	server="$(sed -n 's/^ *server: *//p' "$kubeconfig" | head -n 1)"
+	authority="$(sed -n 's/^ *certificate-authority-data: *//p' "$kubeconfig" | head -n 1)"
+	token="$(node_kubectl --namespace demo create token revgate-gate --duration 1h)"
+	umask 077
+	cat >"$gate_kubeconfig" <<EOF
+apiVersion: v1
+kind: Config
+clusters:
+  - name: kind
+    cluster:
+      server: $server
+      certificate-authority-data: $authority
+users:
+  - name: revgate-gate
+    user:
+      token: $token
+contexts:
+  - name: revgate-gate
+    context:
+      cluster: kind
+      user: revgate-gate
+      namespace: demo
+current-context: revgate-gate
+EOF
+	umask 022
+	dir="$root/kind-gate-rbac"
+	mkdir -p "$dir"
+	cp examples/rollout/gate-rbac.yaml "$dir/gate-rbac.yaml"
+	: >"$dir/can-i.txt"
+	for check in "get deployments yes" "update deployments yes" "list replicasets yes" \
+		"patch deployments no" "delete deployments no" "create deployments no" "get replicasets no" \
+		"update replicasets no" "get pods no" "list secrets no"; do
+		set -- $check
+		answer="$(node_kubectl --namespace demo auth can-i "$1" "$2" --as system:serviceaccount:demo:revgate-gate 2>/dev/null || true)"
+		echo "$1 $2 $3 $answer" >>"$dir/can-i.txt"
+	done
+	awk '{ ok = ($3 == $4); print (ok ? "PASS  " : "FAIL  ") "revgate-gate can " ($3 == "yes" ? "" : "not ") $1 " " $2 ": " $4; if (!ok) failed = 1 } END { exit failed }' \
+		"$dir/can-i.txt" >"$dir/check.txt" && rbac_status=0 || rbac_status=$?
+	record kind-gate-rbac "$rbac_status" "$dir"
+}
+
+hold_rollout() {
+	held_baseline="$(current_revision)"
+	node_kubectl --namespace demo patch deployment checkout --type merge \
+		--patch '{"spec":{"minReadySeconds":3600,"progressDeadlineSeconds":3700}}' >/dev/null
+	node_kubectl --namespace demo set env deployment/checkout "$@" >/dev/null
+	tries=0
+	held_candidate="$held_baseline"
+	until [ -n "$held_candidate" ] && [ "$held_candidate" != "$held_baseline" ]; do
+		tries=$((tries + 1))
+		if [ "$tries" -gt 120 ]; then
+			echo "the Deployment created no ReplicaSet for $*"
+			exit 1
+		fi
+		sleep 0.5
+		held_candidate="$(current_revision)"
+	done
+	node_kubectl --namespace demo wait pod --selector "pod-template-hash=$held_candidate" --for=condition=Ready --timeout=120s >/dev/null
+	node_kubectl --namespace demo rollout pause deployment/checkout >/dev/null
+	node_kubectl --namespace demo patch deployment checkout --type merge \
+		--patch '{"spec":{"minReadySeconds":0,"progressDeadlineSeconds":600}}' >/dev/null
+	tries=0
+	seen=""
+	until echo "$seen" | grep -qx "$held_baseline" && echo "$seen" | grep -qx "$held_candidate"; do
+		tries=$((tries + 1))
+		if [ "$tries" -gt 240 ]; then
+			echo "kube-proxy did not route /healthz to both $held_baseline and $held_candidate"
+			exit 1
+		fi
+		seen="$(printf '%s\n%s' "$seen" "$(app_answers || true)")"
+		sleep 0.25
+	done
+	describe_state "held for gate: $* paused with baseline $held_baseline and candidate $held_candidate"
+}
+
+gate_journey() {
+	id="$1"
+	want="$2"
+	query="$3"
+	shift 3
+	dir="$root/$id"
+	mkdir -p "$dir"
+	node_kubectl --namespace demo get deployment checkout --output json >"$dir/deployment-before.json"
+	printf "KUBECONFIG=<token of revgate-gate> revgate gate --kube-context revgate-gate --imbh-url %s --namespace demo --deployment checkout --route 'GET /checkout' --url '%s' --run-id '%s' --count 200 --concurrency 4 --expected-per-revision 20 --max-delta-pp 5 --timeout 120s" \
+		"$imbh_url" "$app_url/checkout?$query" "$id-$suffix" >"$dir/command.txt"
+	for arg in "$@"; do
+		printf " '%s'" "$arg" >>"$dir/command.txt"
+	done
+	echo >>"$dir/command.txt"
+	KUBECONFIG="$gate_kubeconfig" "$cluster_bin" gate --kube-context revgate-gate --imbh-url "$imbh_url" \
+		--namespace demo --deployment checkout --route 'GET /checkout' --url "$app_url/checkout?$query" \
+		--run-id "$id-$suffix" --count 200 --concurrency 4 --expected-per-revision 20 --max-delta-pp 5 \
+		--timeout 120s --output json "$@" >"$dir/stdout.json" 2>"$dir/stderr.txt" && gate_status=0 || gate_status=$?
+	echo "$gate_status" >"$dir/exit-code.txt"
+	if [ "$want" != dry-run ]; then
+		node_kubectl --namespace demo rollout status deployment/checkout --timeout=180s >>"$rollouts" || true
+		retire_others "$(current_revision)" || true
+	fi
+	node_kubectl --namespace demo get deployment checkout --output json >"$dir/deployment-after.json"
+	node_kubectl --namespace demo get replicasets --selector app=checkout --output json >"$dir/replicasets-after.json"
+	describe_state "after $id: revgate gate exited $gate_status"
+	python3 -I - "$dir" "$want" "$held_baseline" "$held_candidate" >"$dir/check.txt" <<'PY' && gate_check=0 || gate_check=$?
+import json, sys
+dir, want, baseline, candidate = sys.argv[1:5]
+failed = False
+def expect(ok, text):
+    global failed
+    print(("PASS  " if ok else "FAIL  ") + text)
+    failed = failed or not ok
+def load(name):
+    try:
+        return json.load(open(f"{dir}/{name}"))
+    except (OSError, ValueError):
+        return {}
+code = int(open(f"{dir}/exit-code.txt").read())
+report = load("stdout.json")
+stderr = open(f"{dir}/stderr.txt").read()
+before = load("deployment-before.json")
+after = load("deployment-after.json")
+sets = {rs["metadata"]["labels"]["pod-template-hash"]: rs for rs in load("replicasets-after.json").get("items", [])}
+want_exit, want_status, want_gate = {
+    "dry-run": (1, "regression", {"action": "undo", "dry_run": True, "applied": False}),
+    "undo": (1, "regression", {"action": "undo", "dry_run": False, "applied": True}),
+    "resume": (0, "pass", {"action": "resume", "dry_run": False, "applied": True}),
+}[want]
+expect(code == want_exit, f"gate exits {want_exit}: {code}")
+expect(report.get("status") == want_status, f"the verdict is {want_status}: {report.get('status')}")
+gate = report.get("gate", {})
+expect({k: gate.get(k) for k in want_gate} == want_gate, f"the gate is {want_gate}: {gate}")
+expect(gate.get("requests") == {"requested": 200, "sent": 200, "answered": 200}, f"gate sent 200 requests and all were answered: {gate.get('requests')}")
+expect(report.get("baseline", {}).get("revision") == baseline, f"the baseline is the revision that served before the change, {baseline}: {report.get('baseline')}")
+expect(report.get("candidate", {}).get("revision") == candidate, f"the candidate is the held revision {candidate}: {report.get('candidate')}")
+expect(report.get("cluster", {}).get("chose_revisions") is True, "the cluster chose both revisions")
+def env(template):
+    return {e["name"]: e.get("value") for e in template.get("spec", {}).get("containers", [{}])[0].get("env", [])}
+def replicas(revision):
+    rs = sets.get(revision, {})
+    return rs.get("spec", {}).get("replicas"), rs.get("status", {}).get("readyReplicas", 0)
+spec = after.get("spec", {})
+if want == "dry-run":
+    expect(after["metadata"]["generation"] == before["metadata"]["generation"], f"the generation of the Deployment did not change: {before['metadata']['generation']} and {after['metadata']['generation']}")
+    expect(spec == before.get("spec"), "the spec of the Deployment did not change")
+    expect(spec.get("paused") is True, f"the rollout is still paused: {spec.get('paused')}")
+    expect("revgate: dry run: would undo the rollout of Deployment checkout to revision" in stderr, "stderr names the undo that a run without --dry-run does")
+else:
+    serving = baseline if want == "undo" else candidate
+    other = candidate if want == "undo" else baseline
+    number = after["metadata"]["annotations"]["deployment.kubernetes.io/revision"]
+    owner = next((h for h, rs in sets.items() if rs["metadata"]["annotations"]["deployment.kubernetes.io/revision"] == number), None)
+    expect(owner == serving, f"the revision of the Deployment, {number}, is the ReplicaSet {serving}: {owner}")
+    expect(not spec.get("paused", False), f"the Deployment is not paused: {spec.get('paused')}")
+    expect(env(spec.get("template", {})) == env(sets.get(serving, {}).get("spec", {}).get("template", {})), f"the template of the Deployment is the template of {serving}")
+    expect(replicas(serving) == (2, 2) and replicas(other)[0] == 0, f"{serving} runs 2 of 2 Pods and {other} 0: {replicas(serving)}, {replicas(other)}")
+    verb = "undid the rollout of Deployment checkout to revision" if want == "undo" else "resumed the rollout of Deployment checkout at revision"
+    expect(f"revgate: {verb}" in stderr, f"stderr says that gate {want_gate['action']} the rollout")
+sys.exit(1 if failed else 0)
+PY
+	record "$id" "$gate_check" "$dir"
+}
+
 journeys() {
 	require_ours
 	trap restore_rollout EXIT
@@ -896,6 +1062,13 @@ journeys() {
 	node_kubectl --namespace demo rollout status deployment/checkout --timeout=180s >>"$rollouts"
 	describe_state "resumed after kind-example-held"
 
+	gate_access
+	hold_rollout FAIL_PERCENT=10 ROLLOUT=8
+	gate_journey kind-gate-dry-run dry-run i=5 --dry-run
+	gate_journey kind-gate-undo undo i=5
+	hold_rollout FAIL_PERCENT=10 ROLLOUT=9
+	gate_journey kind-gate-resume resume i=50
+
 	collector_journey
 	canary_journeys
 
@@ -941,7 +1114,7 @@ cleanup() {
 		return 1
 	fi
 	kind delete cluster --name "$name" --kubeconfig "$kubeconfig"
-	rm -f "$kubeconfig"
+	rm -f "$kubeconfig" "$gate_kubeconfig"
 	echo "cleanup: deleted kind cluster $name"
 }
 

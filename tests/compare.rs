@@ -2445,3 +2445,40 @@ fn without_kubernetes_support_compare_in_the_cluster_mode_is_an_argument_error()
     }
     assert_eq!(imbh.request_count(), 0);
 }
+
+#[cfg(not(feature = "kubernetes"))]
+#[test]
+fn without_kubernetes_support_gate_is_an_argument_error_before_any_request() {
+    let imbh = FakeImbh::serving(Vec::new());
+    let app = FakeImbh::start(|_| (200, "{}".to_owned()));
+    let args: Vec<String> = [
+        "gate",
+        "--imbh-url",
+        &imbh.url,
+        "--namespace",
+        "demo",
+        "--deployment",
+        "checkout",
+        "--route",
+        "GET /checkout",
+        "--url",
+        &app.url,
+        "--count",
+        "5",
+        "--run-id",
+        "smoke-42",
+        "--expected-per-revision",
+        "5",
+    ]
+    .map(String::from)
+    .to_vec();
+    let output = run_with_env(&args, &[]);
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("revgate gate needs the Kubernetes mode: this build of revgate has no Kubernetes support"),
+        "{stderr}"
+    );
+    assert_eq!(imbh.request_count(), 0);
+    assert_eq!(app.request_count(), 0);
+}

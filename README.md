@@ -129,7 +129,7 @@ revgate compare --namespace demo --deployment checkout --run-id smoke-42 --route
 | 4 | `query_failed` | The trace store did not answer, or its answer could not be read. |
 | 5 | none | revgate could not write its report. |
 | 6 | `not_found` | `trace` found no span of the trace. |
-| 7 | `cluster_failed` | `--cluster` could not read the Kubernetes API, or `compare --cluster` found no rollout in progress. |
+| 7 | `cluster_failed` | `--cluster` could not read the Kubernetes API, `compare --cluster` or `gate` found no rollout in progress, or `gate` could not write the Deployment. |
 | 8 | `incomplete` | `send` did not get a response to every request. |
 
 Continue a rollout on 0, roll it back on 1, and treat every other code as no answer.
@@ -140,6 +140,7 @@ Continue a rollout on 0, roll it back on 1, and treat every other code as no ans
 | --- | --- |
 | [`send`](docs/usage.md#send-the-test-requests) | Sends test requests with a run ID and counts the responses of each revision. |
 | [`revisions`](docs/usage.md#list-the-revisions) | Lists the revisions that served a run, oldest first. |
+| [`gate`](docs/usage.md#gate-the-rollout-in-progress) | Sends the test requests to a paused rollout, judges it, and resumes it on a pass or undoes it on a regression. Needs the `kubernetes` feature. |
 | [`compare`](docs/usage.md#compare-two-revisions) | Judges the candidate against the baseline, on up to 32 routes, by the 5xx rate and optionally by [the p95 latency](docs/usage.md#judge-the-p95-latency). |
 | [`trace`](docs/usage.md#read-a-failed-trace) | Prints the spans and exceptions of one trace, such as a trace ID from `evidence`. |
 | [`doctor`](docs/usage.md#check-what-your-app-records) | Checks that the spans of a Deployment record what `compare` needs. |
@@ -155,7 +156,7 @@ Every command that reads traces takes `--store clickhouse` to [read them from Cl
 - One command judges at most 32 routes.
 - It reads traces from IMBH, from the table of the ClickHouse exporter, or from Tempo, over `http://` or `https://`. It sends a user and a password to ClickHouse only, and no other credential, so a proxy that asks for a token or a client certificate rejects it.
 - It counts every span that it finds, so the app must keep every trace of a test run.
-- `send` sends test requests, not load, to one URL. Nothing in revgate changes the rollout. Your script does that.
+- `send` sends test requests, not load, to one URL. Only `gate`, in a build with the `kubernetes` feature, changes a rollout: it resumes or undoes a Deployment, and never pauses one.
 - It is not a statistical test. The verdict compares the counts, and `warnings` only reports when chance can decide it. With 100 requests per revision, one failed request moves the rate by one percentage point. Choose `--expected-per-revision` from [How many requests](docs/usage.md#how-many-requests).
 
 ## Documentation

@@ -5,6 +5,8 @@ use std::io::{BufRead, Read};
 use std::process::ExitCode;
 use std::time::Instant;
 
+#[cfg(feature = "kubernetes")]
+use revgate::cli::GateArgs;
 use revgate::cli::{
     Cli, Command, CompareArgs, DoctorArgs, Rendering, RevisionsArgs, SchemaName, SendArgs,
     TraceArgs,
@@ -14,9 +16,9 @@ use revgate::clickhouse;
 #[cfg(feature = "kubernetes")]
 use revgate::cluster;
 use revgate::diagnosis::{Check, Diagnosis};
-#[cfg(feature = "kubernetes")]
-use revgate::domain::ClusterView;
 use revgate::domain::{ClusterSides, Revision, RevisionSummary};
+#[cfg(feature = "kubernetes")]
+use revgate::domain::{ClusterView, GateAction, GateRun};
 use revgate::imbh;
 #[cfg(feature = "mcp")]
 use revgate::mcp;
@@ -107,9 +109,11 @@ fn cluster_sides(
     given: Option<(Revision, Revision)>,
 ) -> Result<(Revision, Revision, Option<ClusterSides>), String> {
     let rollout = cluster::read_rollout(
-        args.kubernetes.kube_context.as_deref(),
-        &args.namespace,
-        &args.deployment,
+        cluster::Target {
+            context: args.kubernetes.kube_context.as_deref(),
+            namespace: &args.namespace,
+            deployment: &args.deployment,
+        },
         args.timeout - store::closing_reserve(args.timeout),
     )?;
     let ((baseline, candidate), chose) = match given {
@@ -140,6 +144,128 @@ fn cluster_sides(
 #[cfg(not(feature = "kubernetes"))]
 fn cluster_sides(_: &CompareArgs, _: Option<(Revision, Revision)>) -> ! {
     Cli::reject_cluster()
+}
+
+/// Judges the rollout in progress with test requests and `compare`, then resumes it on
+/// `pass`, undoes it on `regression`, and leaves it as it is on any other result. The requests
+/// stop at half of `--timeout`, polling at nine tenths, and the write uses the rest.
+#[cfg(feature = "kubernetes")]
+fn gate(args: &GateArgs) -> Report {
+    let started = Instant::now();
+    let left = |share: u32| (args.timeout * share / 10).saturating_sub(started.elapsed());
+    let target = cluster::Target {
+        context: args.kube_context.as_deref(),
+        namespace: &args.namespace,
+        deployment: &args.deployment,
+    };
+    let chosen = cluster::read_rollout(target, left(5)).and_then(|rollout| {
+        let (baseline, candidate) = rollout
+            .in_progress()
+            .map_err(|reason| reason.message(&args.deployment))?;
+        Ok((
+            baseline.clone(),
+            candidate.clone(),
+            rollout.generation,
+            rollout.sides(&baseline.revision, &candidate.revision, true),
+        ))
+    });
+    let (baseline, candidate, generation, sides) = match chosen {
+        Ok(chosen) => chosen,
+        Err(error) => {
+            eprintln!("revgate: {error}");
+            return report::cluster_failed(&error);
+        }
+    };
+    eprintln!(
+        "revgate: the rollout of Deployment {} is at revision {}: baseline {}, candidate {}",
+        args.deployment, candidate.replica_set.revision, baseline.revision, candidate.revision
+    );
+    let tally = SendTally::of(args.count, &target::send(&args.plan(), left(5)));
+    eprintln!(
+        "revgate: sent {} of {} requests, {} answered",
+        tally.sent, tally.requested, tally.answered
+    );
+    let client = open(&args.store);
+    let query = args.span_query(baseline.revision.clone(), candidate.revision.clone());
+    let judged = match store::poll(
+        client.as_ref(),
+        &query,
+        args.expected_per_revision,
+        left(9),
+        args.poll_interval,
+    ) {
+        Ok(observations) => report::compare(
+            &judge_routes(
+                observations,
+                args.expected_per_revision,
+                args.max_delta_pp,
+                args.max_p95_increase_pct,
+            ),
+            args.expected_per_revision,
+            args.max_delta_pp,
+            args.max_p95_increase_pct,
+        )
+        .with_cluster(Some(sides)),
+        Err(error) => {
+            eprintln!("revgate: {error}");
+            return report::query_failed(&error.to_string());
+        }
+    };
+    let action = judged.gate_action();
+    let mut run = GateRun {
+        action,
+        dry_run: args.dry_run,
+        applied: false,
+        requested: tally.requested,
+        sent: tally.sent,
+        answered: tally.answered,
+    };
+    let deployment = &args.deployment;
+    let (change, verdict, verb, done, rollout) = match action {
+        GateAction::Nothing => {
+            eprintln!("revgate: left the rollout of Deployment {deployment} as it is");
+            return judged.with_gate(run);
+        }
+        GateAction::Resume => (
+            cluster::Change::Resume,
+            "pass",
+            "resume",
+            "resumed",
+            format!(
+                "the rollout of Deployment {deployment} at revision {} ({})",
+                candidate.replica_set.revision, candidate.revision
+            ),
+        ),
+        GateAction::Undo => (
+            cluster::Change::Undo(&baseline.revision),
+            "regression",
+            "undo",
+            "undid",
+            format!(
+                "the rollout of Deployment {deployment} to revision {} ({})",
+                baseline.replica_set.revision, baseline.revision
+            ),
+        ),
+    };
+    if args.dry_run {
+        eprintln!("revgate: dry run: would {verb} {rollout}");
+        return judged.with_gate(run);
+    }
+    let write_time = left(10).saturating_sub(store::closing_reserve(args.timeout));
+    match cluster::write_change(target, generation, change, write_time) {
+        Ok(()) => {
+            run.applied = true;
+            eprintln!("revgate: {done} {rollout}");
+            judged.with_gate(run)
+        }
+        Err(error) => {
+            let error = format!(
+                "the verdict is {verdict}, but revgate did not {verb} the rollout: {error}"
+            );
+            eprintln!("revgate: {error}");
+            report::cluster_failed(&error)
+        }
+    }
 }
 
 fn revisions(args: &RevisionsArgs) -> Report {
@@ -174,9 +300,11 @@ fn cluster_revisions(
     deadline: Instant,
 ) -> Report {
     match cluster::read_rollout(
-        args.kubernetes.kube_context.as_deref(),
-        &args.namespace,
-        &args.deployment,
+        cluster::Target {
+            context: args.kubernetes.kube_context.as_deref(),
+            namespace: &args.namespace,
+            deployment: &args.deployment,
+        },
         deadline.saturating_duration_since(Instant::now()),
     ) {
         Ok(rollout) => {
@@ -286,6 +414,10 @@ fn main() -> ExitCode {
         Command::Doctor(args) => encode(doctor(&args), rendering, &cli.rerun),
         Command::Trace(args) => encode(trace(&args), rendering, &cli.rerun),
         Command::Send(args) => encode(send(&args), rendering, &cli.rerun),
+        #[cfg(feature = "kubernetes")]
+        Command::Gate(args) => encode(gate(&args), rendering, &cli.rerun),
+        #[cfg(not(feature = "kubernetes"))]
+        Command::Gate(_) => Cli::reject_gate(),
         #[cfg(feature = "mcp")]
         Command::Mcp(args) => return serve(&args.store),
         #[cfg(not(feature = "mcp"))]
@@ -361,6 +493,7 @@ fn run_tool(argv: &[String], store: &StoreArgs) -> Result<Report, String> {
         Command::Doctor(args) => Ok(doctor(&args)),
         Command::Trace(args) => Ok(trace(&args)),
         Command::Send(_)
+        | Command::Gate(_)
         | Command::Schema { .. }
         | Command::Completions { .. }
         | Command::Mcp(_) => Err("this command is not a tool".to_owned()),

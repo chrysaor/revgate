@@ -53,6 +53,13 @@ pub enum Command {
     /// Send requests that carry a run ID to the app under test, and count the responses of
     /// each revision.
     Send(SendArgs),
+    /// Judge the rollout in progress of a Deployment and act on it: send test requests to its
+    /// Service, compare the revision of the Deployment against the highest lower revision that
+    /// still has replicas, then resume the rollout on `pass`, put the Pod template of the
+    /// baseline back on `regression`, and change nothing on any other result. Needs a build
+    /// with the `kubernetes` feature, and RBAC to get and update the Deployment and to list
+    /// its ReplicaSets.
+    Gate(Box<GateArgs>),
     /// Print the JSON Schema of a command's output.
     Schema {
         #[arg(value_enum)]
@@ -469,6 +476,95 @@ impl CompareArgs {
     }
 }
 
+/// The flags of `gate`.
+#[derive(Debug, Args)]
+pub struct GateArgs {
+    #[command(flatten)]
+    pub store: StoreArgs,
+    /// Kubernetes namespace of the Deployment.
+    #[arg(long)]
+    pub namespace: Namespace,
+    /// Name of the Deployment whose rollout is in progress.
+    #[arg(long)]
+    pub deployment: DeploymentName,
+    #[command(flatten)]
+    pub routes: Routes,
+    /// URL of the Service that both revisions serve, starting with `http://` or `https://`.
+    /// Every test request goes to it, and a redirect is counted, not followed.
+    #[arg(long, value_parser = Url::parse)]
+    pub url: Url,
+    /// How many test requests to send, from 1 to 100000.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..=100_000))]
+    pub count: u64,
+    /// How many test requests are in flight at once, from 1 to 64.
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u64).range(1..=64))]
+    pub concurrency: u64,
+    /// The run ID that every test request carries in the `x-revgate-run-id` header, and that
+    /// compare reads from the `revgate.run_id` span attribute.
+    #[arg(long)]
+    pub run_id: RunId,
+    /// Fewest spans each revision must report on each route before the comparison of the route
+    /// is conclusive.
+    #[arg(long)]
+    pub expected_per_revision: NonZeroU64,
+    /// Largest allowed increase of the 5xx rate, in percentage points, such as `5` or `0.25`,
+    /// with at most 9 digits after the point.
+    #[arg(long, default_value = "5")]
+    pub max_delta_pp: MaxDeltaPp,
+    /// Largest allowed increase of the p95 latency of the spans without a 5xx on each route,
+    /// in percent of the baseline p95, such as `20` or `12.5`, with at most 9 digits after the
+    /// point. Without it, latency is not judged.
+    #[arg(long)]
+    pub max_p95_increase_pct: Option<MaxP95IncreasePct>,
+    /// Judge the rollout and name the action, but write nothing to the Deployment.
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Time limit for the whole command, such as `2m`, at most `24h`. The test requests stop at
+    /// half of it, compare stops at nine tenths, and the change of the Deployment uses the
+    /// rest.
+    #[arg(long, default_value = "2m", value_parser = parse_timeout)]
+    pub timeout: Duration,
+    #[arg(long, default_value = "500ms", value_parser = parse_timeout, hide = true)]
+    pub poll_interval: Duration,
+    /// The kubeconfig context to use in place of the current context.
+    #[arg(long, value_name = "NAME", value_parser = NonEmptyStringValueParser::new())]
+    pub kube_context: Option<String>,
+    /// Output format: `text` for a person, `json` for a program, or `auto`, which is `text`
+    /// when stdout is a terminal and `json` otherwise.
+    #[arg(long, env = "REVGATE_OUTPUT", value_enum, default_value_t = OutputFormat::Auto)]
+    pub output: OutputFormat,
+}
+
+impl GateArgs {
+    /// The requests that `gate` sends to the Service.
+    pub fn plan(&self) -> Plan {
+        Plan {
+            url: self.url.clone(),
+            method: HttpMethod::Get.method(),
+            headers: Vec::new(),
+            run_id: self.run_id.clone(),
+            count: self.count,
+            concurrency: self.concurrency,
+        }
+    }
+
+    /// The query of the spans of `baseline` and `candidate`.
+    pub fn span_query(&self, baseline: Revision, candidate: Revision) -> SpanQuery {
+        SpanQuery {
+            namespace: self.namespace.clone(),
+            deployment: self.deployment.clone(),
+            run_id: self.run_id.clone(),
+            routes: self.routes.clone(),
+            baseline,
+            candidate,
+            durations: match self.max_p95_increase_pct {
+                Some(_) => DurationColumn::Read,
+                None => DurationColumn::Skip,
+            },
+        }
+    }
+}
+
 #[derive(Debug, Args)]
 pub struct RevisionsArgs {
     #[command(flatten)]
@@ -656,6 +752,7 @@ impl Command {
     fn store_mut(&mut self) -> Option<&mut StoreArgs> {
         match self {
             Self::Compare(args) => Some(&mut args.store),
+            Self::Gate(args) => Some(&mut args.store),
             Self::Revisions(args) => Some(&mut args.store),
             Self::Doctor(args) => Some(&mut args.store),
             Self::Trace(args) => Some(&mut args.store),
@@ -673,6 +770,7 @@ impl Command {
             Self::Doctor(args) => Some(args.output),
             Self::Trace(args) => Some(args.output),
             Self::Send(args) => Some(args.output),
+            Self::Gate(args) => Some(args.output),
             Self::Schema { .. } | Self::Completions { .. } | Self::Mcp(_) => None,
         }
     }
@@ -681,6 +779,16 @@ impl Command {
         let store = || store_flags(matches);
         match self {
             Self::Compare(args) => Rerun {
+                store: store(),
+                namespace: Some(args.namespace.clone()),
+                deployment: Some(args.deployment.clone()),
+                run_id: Some(args.run_id.clone()),
+                route: match args.routes.as_slice() {
+                    [route] => Some(route.clone()),
+                    _ => None,
+                },
+            },
+            Self::Gate(args) => Rerun {
                 store: store(),
                 namespace: Some(args.namespace.clone()),
                 deployment: Some(args.deployment.clone()),
@@ -849,6 +957,12 @@ impl Cli {
                 ));
             }
         }
+        if matches!(cli.command, Command::Gate(_)) && !KUBERNETES {
+            return Err(Self::command().error(
+                ErrorKind::InvalidValue,
+                "revgate gate needs the Kubernetes mode: this build of revgate has no Kubernetes support",
+            ));
+        }
         if let Command::Compare(args) = &cli.command {
             match (&args.baseline, &args.candidate) {
                 (Some(baseline), Some(candidate)) if baseline == candidate => {
@@ -880,6 +994,17 @@ impl Cli {
     pub fn reject_cluster() -> ! {
         Self::command()
             .error(ErrorKind::InvalidValue, NO_KUBERNETES)
+            .exit()
+    }
+
+    /// Exits with code 2: this build has no Kubernetes support. `Cli` rejects `gate` first.
+    #[cfg(not(feature = "kubernetes"))]
+    pub fn reject_gate() -> ! {
+        Self::command()
+            .error(
+                ErrorKind::InvalidValue,
+                "revgate gate needs the Kubernetes mode: this build of revgate has no Kubernetes support",
+            )
             .exit()
     }
 
@@ -1232,6 +1357,25 @@ mod tests {
             .collect();
         assert_eq!(
             rerun_of(&several),
+            Rerun {
+                route: None,
+                ..want.clone()
+            }
+        );
+        let gate: Vec<&str> = ["revgate", "gate"]
+            .into_iter()
+            .chain(filters)
+            .chain(["--url", "http://app/", "--count", "1"])
+            .chain(["--expected-per-revision", "100"])
+            .collect();
+        assert_eq!(rerun_of(&gate), want);
+        let several_gate: Vec<&str> = gate
+            .iter()
+            .copied()
+            .chain(["--route", "POST /cart"])
+            .collect();
+        assert_eq!(
+            rerun_of(&several_gate),
             Rerun {
                 route: None,
                 ..want.clone()
