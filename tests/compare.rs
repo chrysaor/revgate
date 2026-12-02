@@ -172,15 +172,16 @@ fn a_short_candidate_is_inconclusive_with_exit_3_within_the_timeout() {
     let mut spans = rows(BASELINE, 100, |_| false);
     spans.extend(rows(CANDIDATE, 80, |_| false));
     let imbh = FakeImbh::serving(spans);
-    let args = with(base_args(Some(&imbh.url)), "--timeout", "1s");
+    let args = with(base_args(Some(&imbh.url)), "--timeout", "3s");
 
-    common::warm_up();
-    let started = Instant::now();
     let output = run(&args);
-    let elapsed = started.elapsed();
+    let since_first_query = imbh.first_request_at().elapsed();
 
     assert_eq!(output.status.code(), Some(3));
-    assert!(elapsed < Duration::from_millis(1800), "took {elapsed:?}");
+    assert!(
+        since_first_query < Duration::from_secs(3),
+        "the command ended {since_first_query:?} after its first query with --timeout 3s"
+    );
     assert!(imbh.request_count() > 1, "the command did not poll");
     let report = json_stdout(&output);
     assert_eq!(report["status"], "inconclusive");
@@ -272,23 +273,24 @@ fn a_query_cut_off_by_the_timeout_judges_the_last_result() {
         0 => (200, first.clone()),
         1 => (200, second.clone()),
         _ => {
-            thread::sleep(Duration::from_secs(3));
+            thread::sleep(Duration::from_secs(6));
             (200, "[]".to_owned())
         }
     });
     let args = with(
-        with(base_args(Some(&imbh.url)), "--timeout", "1s"),
+        with(base_args(Some(&imbh.url)), "--timeout", "3s"),
         "--poll-interval",
         "200ms",
     );
 
-    common::warm_up();
-    let started = Instant::now();
     let output = run(&args);
-    let elapsed = started.elapsed();
+    let since_first_query = imbh.first_request_at().elapsed();
 
     assert_eq!(output.status.code(), Some(3));
-    assert!(elapsed < Duration::from_millis(1800), "took {elapsed:?}");
+    assert!(
+        since_first_query < Duration::from_secs(3),
+        "the command ended {since_first_query:?} after its first query with --timeout 3s"
+    );
     assert_eq!(imbh.request_count(), 3);
     assert_eq!(json_stdout(&output)["candidate"], tally(CANDIDATE, 80, 0));
     let stderr = String::from_utf8(output.stderr).unwrap();
