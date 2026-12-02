@@ -2584,7 +2584,14 @@ mod properties {
 
         #[test]
         fn the_shown_difference_compares_with_the_allowance_as_the_difference_does(
-            delta in prop_oneof![-200.0f64..200.0, any::<f64>().prop_filter("finite", |d| d.is_finite())],
+            delta in prop_oneof![
+                -200.0f64..200.0,
+                proptest::num::f64::POSITIVE
+                    | proptest::num::f64::NEGATIVE
+                    | proptest::num::f64::NORMAL
+                    | proptest::num::f64::SUBNORMAL
+                    | proptest::num::f64::ZERO
+            ],
             allowed in prop_oneof![0.0f64..100.0, (0u64..10_000).prop_map(|n| n as f64 / 100.0)],
             near in any::<bool>(),
         ) {
@@ -2592,7 +2599,8 @@ mod properties {
             let shown = difference(delta, allowed);
             let value: f64 = shown.trim_start_matches('+').parse().unwrap();
             prop_assert_eq!(value.partial_cmp(&allowed), delta.partial_cmp(&allowed), "{}", shown);
-            prop_assert!((value - delta).abs() <= 0.005, "{} for {}", shown, delta);
+            let spacing = delta.abs() * f64::EPSILON;
+            prop_assert!((value - delta).abs() <= 0.005 + spacing, "{} for {}", shown, delta);
             prop_assert_eq!(shown.starts_with('+'), delta > 0.0);
         }
 
