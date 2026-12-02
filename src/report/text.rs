@@ -2327,9 +2327,9 @@ mod properties {
 
         #[test]
         fn a_compare_report_shows_each_warning_on_a_line_and_color_adds_only_its_codes(
-            baseline in (1u64..=20_000).prop_flat_map(|n| (Just(n), 0..=n)),
-            candidate in (1u64..=20_000).prop_flat_map(|n| (Just(n), 0..=n)),
-            allowance in (0u64..=1_000, 0u32..=2),
+            baseline in prop_oneof![1u64..=30, 1u64..=20_000].prop_flat_map(|n| (Just(n), 0..=n)),
+            candidate in prop_oneof![1u64..=30, 1u64..=20_000].prop_flat_map(|n| (Just(n), 0..=n)),
+            allowance in (0u32..=2).prop_flat_map(|digits| (0..=12 * 10u64.pow(digits + 1), Just(digits))),
         ) {
             let tally = |revision: &str, (observed, http_5xx): (u64, u64)| crate::domain::RevisionTally {
                 revision: revision.parse().unwrap(),
