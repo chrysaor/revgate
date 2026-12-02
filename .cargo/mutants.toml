@@ -1,4 +1,4 @@
-features = ["kubernetes"]
+features = ["kubernetes", "mcp"]
 exclude_re = [
     "^src/store\\.rs:[0-9]+:[0-9]+: replace < with <= in poll$",
     "^src/store\\.rs:[0-9]+:[0-9]+: replace CaCertificates::read -> Result<Self, String> with Ok\\(Default::default\\(\\)\\)$",

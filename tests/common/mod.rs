@@ -296,7 +296,7 @@ pub fn on_terminal(args: &[String], vars: &[(&str, &str)]) -> (Option<i32>, Stri
     )
 }
 
-fn with_env<'a>(command: &'a mut Command, vars: &[(&str, &str)]) -> &'a mut Command {
+pub fn with_env<'a>(command: &'a mut Command, vars: &[(&str, &str)]) -> &'a mut Command {
     warm_up();
     command
         .env_remove("REVGATE_IMBH_URL")

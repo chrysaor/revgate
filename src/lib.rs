@@ -8,6 +8,8 @@ pub mod cluster;
 pub mod diagnosis;
 pub mod domain;
 pub mod imbh;
+#[cfg(feature = "mcp")]
+pub mod mcp;
 pub mod report;
 pub mod rows;
 pub mod send;

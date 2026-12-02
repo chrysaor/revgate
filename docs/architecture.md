@@ -49,6 +49,7 @@ Hexagonal architecture and a functional core share one instinct, which is to kee
 | `src/report/text.rs` | Core | `render`, which turns a `Report` into the text for a person: tables with a fixed layout, the trace tree, the color codes when asked, the next commands with shell quoting, and the cleaning of every value with the rule of `src/trace.rs`. It reads the same typed outputs that `serde` serializes, and imports only `report`, `domain`, and `trace::clean`. |
 | `src/trace.rs` | Core | `TraceSpan`, `TraceView`, and the bounds of `trace`. `TraceView::from_spans` orders the spans, keeps the failing spans first when there are too many, and cuts and cleans the text that the app wrote. |
 | `src/send.rs` | Core | `Outcome`, what one request of `send` got back, and `SendTally::of`, which counts the responses of each revision with the evidence rule of `compare`. |
+| `src/mcp.rs` | Core | Built only with the `mcp` feature. `Server::receive`, which reads one JSON-RPC message and decides the reply, or the command line of a tool call, and `answer`, which turns the `Report` of a call into its result. It reads no stdin and runs no command. |
 | `src/cli.rs` | Shell | The clap definitions. It parses every argument into a domain type, and `CompletionShell::script` generates the completion script of a shell from the same definitions with `clap_complete`. |
 | `src/store.rs` | Shell | The port: the four queries, `SpanQuery`, `RevisionQuery`, `DoctorQuery`, and `TraceQuery`, and the `TraceStore` trait that answers them with typed spans. Also what both stores share: the HTTP agent and its TLS settings, the CA file of `--imbh-ca-file` and `--clickhouse-ca-file`, the call that reads a 2xx body up to 256 MiB, the polling loop, the single queries of `revisions`, `doctor`, and `trace`, and the clock. |
 | `src/rows.rs` | Shell | The rows that every store answers with and the parsers that turn them into `ServerSpan`, `TimedSpan`, `ObservedSpan`, and `TraceSpan`, keeping one row per `(trace_id, span_id)`. |
@@ -63,6 +64,13 @@ One run moves data in one direction. `compare`:
 ```text
 arguments ─▶ CompareArgs ─▶ SpanQuery ─▶ rows ─▶ Vec<RoutedSpan> ─▶ RouteObservation ─▶ RouteVerdict ─▶ Report ─▶ stdout, exit code
   cli.rs       cli.rs        store.rs   a store     rows.rs           domain.rs          verdict.rs      report.rs    main.rs
+```
+
+`mcp` loops over the lines of stdin in `main.rs`. Each line goes to `Server::receive` in `mcp.rs`, and a tool call comes back as a command line that `cli.rs` parses with the same clap definition as the process arguments, with the store of the server in place of any store flag. `main.rs` runs the command as the process would and hands its `Report` to `mcp::answer`:
+
+```text
+stdin line ─▶ Server::receive ─▶ Call { argv } ─▶ Command ─▶ compare, revisions, doctor, trace ─▶ Report ─▶ mcp::answer ─▶ stdout line
+  main.rs         mcp.rs            mcp.rs        cli.rs           main.rs                        report.rs     mcp.rs        main.rs
 ```
 
 The store is `imbh.rs` or `clickhouse.rs`. Each turns the query into its own SQL, sends it, and hands the rows of its answer to the parsers in `rows.rs`. The other commands follow the same path.

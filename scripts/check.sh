@@ -10,6 +10,8 @@ cargo clippy --all-targets --locked -- --deny warnings
 cargo test --locked
 cargo clippy --all-targets --locked --features kubernetes -- --deny warnings
 cargo test --locked --features kubernetes
+cargo clippy --all-targets --locked --features mcp -- --deny warnings
+cargo test --locked --features mcp --lib --bins --test mcp
 cargo clippy --all-targets --locked --no-default-features -- --deny warnings
 cargo test --locked --no-default-features --test compare --test send without_tls
 cargo fmt --check --manifest-path examples/checkout/Cargo.toml

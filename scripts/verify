@@ -33,6 +33,7 @@ clickhouse_target="$clickhouse_url"
 password_file="$clickhouse_dir/reader-password"
 twins=1
 bin=target/debug/revgate
+mcp_bin=target/mcp/debug/revgate
 unset REVGATE_IMBH_CA_FILE REVGATE_STORE REVGATE_CLICKHOUSE_URL REVGATE_CLICKHOUSE_CA_FILE \
 	REVGATE_CLICKHOUSE_DATABASE REVGATE_CLICKHOUSE_TABLE REVGATE_CLICKHOUSE_USER REVGATE_CLICKHOUSE_PASSWORD
 
@@ -302,6 +303,7 @@ evidence_dir() {
 
 launch() {
 	cargo build --quiet --locked
+	cargo build --quiet --locked --features mcp --target-dir target/mcp
 	if ! docker network inspect "$network" >/dev/null 2>&1; then
 		docker network create --label revgate.verify=1 "$network" >/dev/null
 	elif ! our_network; then
@@ -686,6 +688,52 @@ journeys() {
 		--run-id journey-revisions
 	checked_revisions revisions-every-route --order bbbbbbbbbb,aaaaaaaaaa \
 		--expect bbbbbbbbbb=101:1 --expect aaaaaaaaaa=101:8
+	mcp_reply() {
+		python3 -I -c 'import json, sys; print(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientCapabilities": {}}, "name": sys.argv[1], "arguments": json.loads(sys.argv[2])}}))' \
+			"$2" "$3" >"$1/request.json"
+		if [ "$4" = clickhouse ]; then
+			REVGATE_CLICKHOUSE_USER="$reader" REVGATE_CLICKHOUSE_PASSWORD="$(cat "$password_file")" \
+				"$mcp_bin" mcp --store clickhouse --clickhouse-url "$clickhouse_target" \
+				<"$1/request.json" >"$1/reply.json" 2>"$1/stderr.txt" || true
+		else
+			"$mcp_bin" mcp --imbh-url "$target" <"$1/request.json" >"$1/reply.json" 2>"$1/stderr.txt" || true
+		fi
+	}
+
+	mcp_same() {
+		python3 -I -c 'import json, sys; result = json.load(open(sys.argv[1]))["result"]; cli = open(sys.argv[2]).read().rstrip("\n"); sys.exit(0 if result["content"][0]["text"] == cli and result["structuredContent"] == json.loads(cli) else 1)' \
+			"$1/reply.json" "$2/stdout.json" 2>"$1/check.txt"
+	}
+
+	mcp_journey() {
+		count=$((count + 1))
+		dir="$root/$1"
+		mkdir -p "$dir"
+		mcp_reply "$dir" "$2" "$4" imbh
+		if mcp_same "$dir" "$root/$3"; then
+			echo "PASS  $1" | tee -a "$summary"
+		else
+			echo "FAIL  $1 (see $dir and $root/$3)" | tee -a "$summary"
+			failed=$((failed + 1))
+		fi
+		if [ "$twins" -eq 1 ]; then
+			count=$((count + 1))
+			mkdir -p "$dir/clickhouse"
+			mcp_reply "$dir/clickhouse" "$2" "$4" clickhouse
+			if mcp_same "$dir/clickhouse" "$root/$3/clickhouse"; then
+				echo "PASS  clickhouse-$1" | tee -a "$summary"
+			else
+				echo "FAIL  clickhouse-$1 (see $dir/clickhouse and $root/$3/clickhouse)" | tee -a "$summary"
+				failed=$((failed + 1))
+			fi
+		fi
+	}
+
+	mcp_journey mcp-compare-same-as-cli compare compare-regression \
+		'{"namespace": "demo", "deployment": "checkout", "baseline": "aaaaaaaaaa", "candidate": "bbbbbbbbbb", "expected_per_revision": 100, "max_delta_pp": "5", "timeout": "3s", "run_id": "journey-regression", "route": ["GET /checkout"]}'
+	mcp_journey mcp-revisions-same-as-cli revisions revisions-oldest-first \
+		'{"namespace": "demo", "deployment": "checkout", "timeout": "3s", "run_id": "journey-revisions", "route": "GET /checkout"}'
+
 	revisions_journey revisions-every-run 0 '"revision":"aaaaaaaaaa","observed":9,"http_5xx":9,' --deployment checkout --route 'GET /health'
 	revisions_journey revisions-none 0 '{"schema_version":1,"status":"ok","revisions":[]}' --deployment checkout --run-id journey-none
 	revisions_journey revisions-failure-any-bad-row 4 '"status":"query_failed","error":"IMBH row ' --deployment checkout

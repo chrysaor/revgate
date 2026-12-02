@@ -1,5 +1,7 @@
 use std::env;
 use std::io::{self, IsTerminal, Write};
+#[cfg(feature = "mcp")]
+use std::io::{BufRead, Read};
 use std::process::ExitCode;
 #[cfg(feature = "kubernetes")]
 use std::time::Instant;
@@ -17,6 +19,8 @@ use revgate::diagnosis::{Check, Diagnosis};
 use revgate::domain::ClusterView;
 use revgate::domain::RevisionSummary;
 use revgate::imbh;
+#[cfg(feature = "mcp")]
+use revgate::mcp;
 use revgate::report::text::Rerun;
 use revgate::report::{
     self, COMPARE_SCHEMA, DOCTOR_SCHEMA, EXIT_INTERNAL, REVISIONS_SCHEMA, Report, SEND_SCHEMA,
@@ -216,6 +220,10 @@ fn main() -> ExitCode {
         Command::Doctor(args) => encode(doctor(&args), rendering, &cli.rerun),
         Command::Trace(args) => encode(trace(&args), rendering, &cli.rerun),
         Command::Send(args) => encode(send(&args), rendering, &cli.rerun),
+        #[cfg(feature = "mcp")]
+        Command::Mcp(args) => return serve(&args.store),
+        #[cfg(not(feature = "mcp"))]
+        Command::Mcp(_) => Cli::reject_mcp(),
     };
     let (text, code) = match report {
         (Ok(text), code) => (text, code),
@@ -238,7 +246,139 @@ fn encode(
 ) -> (serde_json::Result<String>, u8) {
     let text = match rendering {
         Some(Rendering::Text { color }) => Ok(report::text::render(&report, rerun, color)),
-        Some(Rendering::Json) | None => serde_json::to_string(&report.output),
+        Some(Rendering::Json) | None => report.json(),
     };
     (text, report.status.exit_code())
+}
+
+/// One line of stdin.
+#[cfg(feature = "mcp")]
+#[derive(Debug, PartialEq, Eq)]
+enum Line {
+    /// A line, without its newline.
+    Message(Vec<u8>),
+    /// A line longer than the limit, read to its newline and dropped.
+    Oversized,
+    /// The end of stdin.
+    End,
+}
+
+/// Reads one line of at most `limit` bytes before its newline, without holding more than
+/// `limit` + 1 bytes of a longer line.
+#[cfg(feature = "mcp")]
+fn read_line(input: &mut impl BufRead, limit: usize) -> io::Result<Line> {
+    let mut line = Vec::new();
+    let bound = u64::try_from(limit).unwrap_or(u64::MAX).saturating_add(1);
+    Read::take(&mut *input, bound).read_until(b'\n', &mut line)?;
+    if line.last() == Some(&b'\n') {
+        line.pop();
+        return Ok(Line::Message(line));
+    }
+    if line.len() <= limit {
+        return Ok(if line.is_empty() {
+            Line::End
+        } else {
+            Line::Message(line)
+        });
+    }
+    input.skip_until(b'\n')?;
+    Ok(Line::Oversized)
+}
+
+/// Runs the command line of a tool call against the store of the server.
+#[cfg(feature = "mcp")]
+fn run_tool(argv: &[String], store: &StoreArgs) -> Result<Report, String> {
+    match Cli::parse_tool_call(argv, store)? {
+        Command::Compare(args) => Ok(compare(&args)),
+        Command::Revisions(args) => Ok(revisions(&args)),
+        Command::Doctor(args) => Ok(doctor(&args)),
+        Command::Trace(args) => Ok(trace(&args)),
+        Command::Send(_)
+        | Command::Schema { .. }
+        | Command::Completions { .. }
+        | Command::Mcp(_) => Err("this command is not a tool".to_owned()),
+    }
+}
+
+/// Serves MCP over stdio until stdin ends: one JSON-RPC message per line in, one per line out.
+/// Progress goes to stderr, as it does for the commands.
+#[cfg(feature = "mcp")]
+fn serve(store: &StoreArgs) -> ExitCode {
+    let mut server = mcp::Server::new(revgate::cli::tools());
+    let mut input = io::stdin().lock();
+    loop {
+        let reply = match read_line(&mut input, mcp::MAX_MESSAGE_BYTES) {
+            Ok(Line::End) => return ExitCode::SUCCESS,
+            Ok(Line::Oversized) => mcp::oversized(),
+            Ok(Line::Message(line)) => match server.receive(&line) {
+                mcp::Step::Quiet => continue,
+                mcp::Step::Reply(reply) => reply,
+                mcp::Step::Call(call) => {
+                    let outcome = run_tool(&call.argv, store);
+                    mcp::answer(&call, outcome.as_ref().map_err(String::as_str))
+                }
+            },
+            Err(error) => {
+                eprintln!("revgate: cannot read stdin: {error}");
+                return ExitCode::from(EXIT_INTERNAL);
+            }
+        };
+        if let Err(error) = write_stdout(&reply) {
+            eprintln!("revgate: cannot write to stdout: {error}");
+            return ExitCode::from(EXIT_INTERNAL);
+        }
+    }
+}
+
+#[cfg(all(test, feature = "mcp"))]
+#[allow(clippy::unwrap_used)]
+mod read_line_tests {
+    use std::io::Cursor;
+
+    use super::{Line, read_line};
+
+    fn lines(input: &str, limit: usize, count: usize) -> Vec<Line> {
+        let mut input = Cursor::new(input.as_bytes().to_vec());
+        (0..count)
+            .map(|_| read_line(&mut input, limit).unwrap())
+            .collect()
+    }
+
+    fn message(text: &str) -> Line {
+        Line::Message(text.as_bytes().to_vec())
+    }
+
+    #[test]
+    fn lines_up_to_the_limit_are_messages_without_their_newline() {
+        assert_eq!(
+            lines("abc\n\nde\nfgh", 3, 6),
+            [
+                message("abc"),
+                message(""),
+                message("de"),
+                message("fgh"),
+                Line::End,
+                Line::End
+            ]
+        );
+    }
+
+    #[test]
+    fn empty_input_is_the_end() {
+        assert_eq!(lines("", 3, 2), [Line::End, Line::End]);
+    }
+
+    #[test]
+    fn a_longer_line_is_skipped_to_its_newline() {
+        assert_eq!(
+            lines("abcd\nxy\nabcdefgh", 3, 5),
+            [
+                Line::Oversized,
+                message("xy"),
+                Line::Oversized,
+                Line::End,
+                Line::End
+            ]
+        );
+    }
 }

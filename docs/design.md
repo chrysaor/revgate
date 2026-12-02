@@ -33,6 +33,7 @@ Light for those who want it light, and full support for MCP clients and automate
 | `send` | Send requests that carry a run ID to the app under test, and count the responses of each revision. | Implemented. Checked against `imbhd` 0.9.0 with a stand-in app and on kind. |
 | `schema send` | Print the JSON Schema of the `send` output. | Implemented. |
 | `completions` | Print the tab completion script of bash, zsh, or fish. | Implemented. Checked in bash 3.2.57, zsh 5.9, and fish 4.6.0. |
+| `mcp` | Serve `compare`, `revisions`, `doctor`, and `trace` as MCP tools over stdio, with the store that its flags name. Needs the `mcp` feature. | Implemented. Checked against `imbhd` 0.9.0 and ClickHouse 26.10, with results equal to the stdout of the CLI. |
 
 ```sh
 revgate compare \
@@ -696,6 +697,31 @@ The output of the second `send` of the kind journey `kind-send` on 2026-11-29, w
 - Text from the app reaches the output only as a status code and as a revision that follows the rule of `--baseline`, so a hostile app cannot write into the report.
 - Header values stay out of stdout, stderr, and debug output, but an argument is visible to other users of the host in the process list.
 - Like the IMBH client, it follows `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, and `NO_PROXY`, which ureq reads by default.
+
+## The MCP server
+
+`revgate mcp` serves `compare`, `revisions`, `doctor`, and `trace` as MCP tools over stdio, one JSON-RPC message per line. It is in a build with the cargo feature `mcp`, which adds no crate. A build without it rejects `revgate mcp` with exit code 2.
+
+```sh
+cargo install revgate --locked --features mcp
+revgate mcp --imbh-url http://imbh:4318
+```
+
+- **The store is the server's.** The store flags of `mcp`, and their environment variables, name the one store that every tool call reads. A tool has no store argument, and the ClickHouse password comes only from `REVGATE_CLICKHOUSE_PASSWORD` of the server process. A client cannot point a call at another host.
+- **A tool is its command.** The arguments of a tool are the flags of its command that `--help` shows, minus the store flags, `--output`, `--cluster`, and `--kube-context`, so the input schema follows the clap definition and cannot drift from it. A test compares each input schema with `--help`. The server turns the arguments into a command line with each value after `=`, as in `--route=-x`, so a value that starts with a dash stays a value, and parses it with the same clap definition as the process arguments.
+- **The answer is the report.** The result holds the JSON that `revgate <tool> --output json` prints, byte for byte, as text, and the same object as `structuredContent`. The output schema of each tool is the schema of its command. A test runs every call and the command line of the CLI on the same input and compares the bytes.
+- **What a tool error is.** `query_failed` sets `isError`, because the store did not answer and a retry may help. A `regression`, an `inconclusive` verdict, `checks_failed`, and `not_found` are answers, as their exit codes are answers to a script. An argument that clap rejects is a tool error with the message that the CLI prints.
+- **Read only.** Every tool has `readOnlyHint` and `idempotentHint`, and no `send`: a tool that sends requests to an app is a choice for a later design, not a default.
+- **Text that the app wrote** stays inside JSON strings, as in the CLI, and the description of `trace` tells the model that the span text is data. stderr gets the progress lines of the command, as for the CLI, and never the text of a span.
+- **Two protocol revisions.** A request whose `params._meta` names `io.modelcontextprotocol/protocolVersion` is served statelessly by revision 2026-07-28: `server/discover` and every other request carry the version and `io.modelcontextprotocol/clientCapabilities`, a result carries `resultType` and the server info, and another version is error -32022 with the supported versions. Any other request follows revision 2025-11-25, which needs `initialize` first and gets `protocolVersion` 2025-11-25 whatever the client asked for, as that revision allows. Both revisions name the same tools, and both output schemas have `type: "object"` at the root, which 2025-11-25 requires.
+- **Bounds.** A line longer than 1 MiB is rejected with -32600 without being held whole, and the server keeps serving. A batch, a non-object, and an ID that is neither a string nor an integer are errors. A notification gets no reply. The server ends with exit code 0 when stdin ends.
+
+| Question | Choice | Rejected |
+| --- | --- | --- |
+| A feature | `mcp`, off by default, as the direction asks of the MCP server. | In the default build, where a person who never runs an agent would still carry the server. |
+| A crate for MCP | None: the protocol over stdio is a loop of JSON lines, and `serde_json` is already here. | An SDK crate, which adds an async runtime and a dependency tree for four tools. |
+| The tools | A table built from the clap definition at start. | Tool schemas written by hand next to the clap definition, two copies of one contract. |
+| The store | Fixed by the flags of the server. | A store argument on each tool, which would let any prompt that reaches the model send a query, and a password, to any host. |
 
 ## Kubernetes
 
