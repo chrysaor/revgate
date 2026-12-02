@@ -678,6 +678,94 @@ impl ClusterView {
     }
 }
 
+/// A Deployment and the ReplicaSets that it controls, as the Kubernetes API reports them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rollout {
+    /// The `deployment.kubernetes.io/revision` annotation of the Deployment, the revision of
+    /// its Pod template, or `None` when it is not a whole number above 0.
+    pub revision: Option<NonZeroU64>,
+    pub replica_sets: Vec<ClusterRevision>,
+}
+
+/// Why a Deployment has no rollout in progress for `compare` to judge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoRollout {
+    /// The Deployment carries no revision number.
+    NoRevision,
+    /// No ReplicaSet carries the revision number of the Deployment.
+    NoCandidate(NonZeroU64),
+    /// No ReplicaSet below the revision number of the Deployment wants a Pod.
+    NoBaseline(NonZeroU64),
+}
+
+impl NoRollout {
+    /// The text of `cluster_failed` for the Deployment `deployment`.
+    pub fn message(self, deployment: &DeploymentName) -> String {
+        match self {
+            Self::NoRevision => format!(
+                "Deployment {deployment} has no annotation deployment.kubernetes.io/revision that is a whole number above 0"
+            ),
+            Self::NoCandidate(revision) => {
+                format!("Deployment {deployment} has no ReplicaSet of its revision {revision}")
+            }
+            Self::NoBaseline(revision) => format!(
+                "no rollout is in progress: no ReplicaSet of Deployment {deployment} below revision {revision} has replicas"
+            ),
+        }
+    }
+}
+
+/// The ReplicaSets of the two revisions that `compare` judges, and whether the cluster chose
+/// the revisions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClusterSides {
+    pub chose_revisions: bool,
+    pub baseline: Option<ReplicaSetState>,
+    pub candidate: Option<ReplicaSetState>,
+}
+
+impl Rollout {
+    /// The baseline and the candidate of the rollout in progress. The candidate is the
+    /// ReplicaSet of the revision of the Deployment. The baseline is the ReplicaSet of the
+    /// highest lower revision whose `spec.replicas` is above 0. A ReplicaSet scaled to 0 is
+    /// never a baseline.
+    pub fn in_progress(&self) -> Result<(&ClusterRevision, &ClusterRevision), NoRollout> {
+        let number = self.revision.ok_or(NoRollout::NoRevision)?;
+        let candidate = self
+            .replica_sets
+            .iter()
+            .find(|r| r.replica_set.revision == number)
+            .ok_or(NoRollout::NoCandidate(number))?;
+        let baseline = self
+            .replica_sets
+            .iter()
+            .filter(|r| r.replica_set.revision < number && r.replica_set.replicas > 0)
+            .max_by_key(|r| r.replica_set.revision)
+            .ok_or(NoRollout::NoBaseline(number))?;
+        Ok((baseline, candidate))
+    }
+
+    /// The ReplicaSet of `baseline` and of `candidate`, `None` for a revision without one.
+    pub fn sides(
+        &self,
+        baseline: &Revision,
+        candidate: &Revision,
+        chose_revisions: bool,
+    ) -> ClusterSides {
+        let of = |revision: &Revision| {
+            self.replica_sets
+                .iter()
+                .find(|r| &r.revision == revision)
+                .map(|r| r.replica_set)
+        };
+        ClusterSides {
+            chose_revisions,
+            baseline: of(baseline),
+            candidate: of(candidate),
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod allowances {
     use proptest::prelude::*;
@@ -1067,6 +1155,107 @@ mod tests {
         assert_eq!(
             ClusterView::join(Vec::new(), &replica_sets).without_spans,
             vec![replica_sets[1].clone(), replica_sets[0].clone()]
+        );
+    }
+
+    fn rollout(revision: Option<u64>, replica_sets: &[ClusterRevision]) -> Rollout {
+        Rollout {
+            revision: revision.and_then(NonZeroU64::new),
+            replica_sets: replica_sets.to_vec(),
+        }
+    }
+
+    fn hashes(pair: (&ClusterRevision, &ClusterRevision)) -> (String, String) {
+        (pair.0.revision.to_string(), pair.1.revision.to_string())
+    }
+
+    #[test]
+    fn the_rollout_in_progress_is_the_revision_of_the_deployment_and_the_highest_lower_one_with_replicas()
+     {
+        let replica_sets = [
+            replica_set("e", 6, 0, 0),
+            replica_set("d", 5, 1, 0),
+            replica_set("c", 4, 0, 0),
+            replica_set("b", 3, 2, 2),
+            replica_set("a", 2, 3, 3),
+        ];
+        assert_eq!(
+            rollout(Some(5), &replica_sets).in_progress().map(hashes),
+            Ok(("b".to_owned(), "d".to_owned()))
+        );
+        assert_eq!(
+            rollout(Some(3), &replica_sets).in_progress().map(hashes),
+            Ok(("a".to_owned(), "b".to_owned()))
+        );
+        assert_eq!(
+            rollout(Some(6), &replica_sets).in_progress().map(hashes),
+            Ok(("d".to_owned(), "e".to_owned()))
+        );
+    }
+
+    #[test]
+    fn no_rollout_is_in_progress_without_a_candidate_or_a_baseline() {
+        let replica_sets = [replica_set("b", 2, 2, 2), replica_set("a", 1, 0, 0)];
+        let two = NonZeroU64::new(2).unwrap();
+        let three = NonZeroU64::new(3).unwrap();
+        assert_eq!(
+            rollout(None, &replica_sets).in_progress(),
+            Err(NoRollout::NoRevision)
+        );
+        assert_eq!(
+            rollout(Some(3), &replica_sets).in_progress(),
+            Err(NoRollout::NoCandidate(three))
+        );
+        assert_eq!(
+            rollout(Some(2), &replica_sets).in_progress(),
+            Err(NoRollout::NoBaseline(two))
+        );
+        assert_eq!(
+            rollout(Some(1), &replica_sets).in_progress(),
+            Err(NoRollout::NoBaseline(NonZeroU64::MIN))
+        );
+    }
+
+    #[test]
+    fn each_reason_names_the_deployment() {
+        let deployment: DeploymentName = "checkout".parse().unwrap();
+        let four = NonZeroU64::new(4).unwrap();
+        assert_eq!(
+            NoRollout::NoRevision.message(&deployment),
+            "Deployment checkout has no annotation deployment.kubernetes.io/revision that is a whole number above 0"
+        );
+        assert_eq!(
+            NoRollout::NoCandidate(four).message(&deployment),
+            "Deployment checkout has no ReplicaSet of its revision 4"
+        );
+        assert_eq!(
+            NoRollout::NoBaseline(four).message(&deployment),
+            "no rollout is in progress: no ReplicaSet of Deployment checkout below revision 4 has replicas"
+        );
+    }
+
+    #[test]
+    fn the_sides_carry_the_replica_set_of_each_revision_that_has_one() {
+        let replica_sets = [replica_set("b", 2, 2, 1), replica_set("a", 1, 0, 0)];
+        let found = rollout(Some(2), &replica_sets);
+        let a: Revision = "a".parse().unwrap();
+        let b: Revision = "b".parse().unwrap();
+        let z: Revision = "z".parse().unwrap();
+        assert_eq!(
+            found.sides(&a, &b, true),
+            ClusterSides {
+                chose_revisions: true,
+                baseline: Some(replica_sets[1].replica_set),
+                candidate: Some(replica_sets[0].replica_set),
+            }
+        );
+        assert_eq!(
+            found.sides(&z, &a, false),
+            ClusterSides {
+                chose_revisions: false,
+                baseline: None,
+                candidate: Some(replica_sets[1].replica_set),
+            }
         );
     }
 }

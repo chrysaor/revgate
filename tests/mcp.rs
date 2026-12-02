@@ -548,7 +548,10 @@ mod server {
                 .iter()
                 .map(|r| r.as_str().unwrap().to_owned())
                 .collect();
-            let (flags, required_flags) = help_flags(name);
+            let (flags, mut required_flags) = help_flags(name);
+            if name == "compare" {
+                required_flags.extend(["baseline".to_owned(), "candidate".to_owned()]);
+            }
             assert_eq!(properties, flags, "{name}");
             assert_eq!(required, required_flags, "{name}");
             for (key, property) in schema["properties"].as_object().unwrap() {

@@ -10,10 +10,11 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{
-    CheckOutcome, CheckOutput, ClusterRevisionsOutput, CompareOutput, DoctorOutput, EvidenceOutput,
-    FailureOutput, LatencyChecks, NotFoundOutput, Output, RegressionOutput, Report,
-    ResolutionOutput, RevisionOutput, RevisionsOutput, RouteOutput, RoutesOutput, SendOutput,
-    SpanOutput, Status, TallyOutput, TraceOutput, WarningOutput,
+    CheckOutcome, CheckOutput, ClusterRevisionsOutput, ClusterSidesOutput, CompareOutput,
+    DoctorOutput, EvidenceOutput, FailureOutput, LatencyChecks, NotFoundOutput, Output,
+    RegressionOutput, ReplicaSetOutput, Report, ResolutionOutput, RevisionOutput, RevisionsOutput,
+    RouteOutput, RoutesOutput, SendOutput, SpanOutput, Status, TallyOutput, TraceOutput,
+    WarningOutput,
 };
 use crate::domain::{DeploymentName, Namespace, Route, RunId};
 use crate::trace::clean;
@@ -378,6 +379,7 @@ struct Judged<'a> {
     max_p95_increase_pct: Option<f64>,
     latency: Option<&'a LatencyChecks>,
     evidence: &'a [EvidenceOutput],
+    cluster: Option<&'a ClusterSidesOutput>,
 }
 
 fn compare(page: &mut Page, output: &CompareOutput) {
@@ -394,8 +396,38 @@ fn compare(page: &mut Page, output: &CompareOutput) {
             max_p95_increase_pct: output.max_p95_increase_pct,
             latency: output.latency.as_ref(),
             evidence: &output.evidence,
+            cluster: output.cluster.as_deref(),
         },
     );
+}
+
+/// The facts of the Kubernetes mode: who chose the revisions, and the ReplicaSet of each side.
+fn cluster_facts(cluster: &ClusterSidesOutput) -> Vec<Vec<Cell>> {
+    let side = |role: &str, replica_set: Option<&ReplicaSetOutput>| match replica_set {
+        Some(r) => format!(
+            "{role} revision {}, {} of {} ready",
+            r.revision, r.ready_replicas, r.replicas
+        ),
+        None => format!("{role} has no ReplicaSet"),
+    };
+    vec![
+        vec![
+            left("cluster"),
+            left(if cluster.chose_revisions {
+                "revisions of the rollout in progress"
+            } else {
+                "revisions given on the command line"
+            }),
+        ],
+        vec![
+            left("replica sets"),
+            left(format!(
+                "{}; {}",
+                side("baseline", cluster.baseline.as_ref()),
+                side("candidate", cluster.candidate.as_ref())
+            )),
+        ],
+    ]
 }
 
 /// A p95, or `none` when the revision has no span without a 5xx.
@@ -528,6 +560,9 @@ fn judged(page: &mut Page, output: &Judged<'_>) {
             output.expected_per_revision
         )),
     ]);
+    if let Some(cluster) = output.cluster {
+        facts.extend(cluster_facts(cluster));
+    }
     page.table("  ", facts);
     let warnings = output.resolution.iter().flat_map(|r| &r.warnings);
     for (index, warning) in warnings.enumerate() {
@@ -615,6 +650,10 @@ fn routes(page: &mut Page, output: &RoutesOutput) {
         row
     }));
     page.table("  ", rows);
+    if let Some(cluster) = &output.cluster {
+        page.blank();
+        page.table("  ", cluster_facts(cluster));
+    }
     for route in order {
         page.blank();
         page.text(format!("route  {}", route.route));
@@ -632,6 +671,7 @@ fn routes(page: &mut Page, output: &RoutesOutput) {
                 max_p95_increase_pct: output.max_p95_increase_pct,
                 latency: route.latency.as_ref(),
                 evidence: &route.evidence,
+                cluster: None,
             },
         );
         page.lines.extend(block.lines.into_iter().map(|line| {

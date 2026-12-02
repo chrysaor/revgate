@@ -378,6 +378,24 @@ impl FromArgMatches for Routes {
     }
 }
 
+/// The flags of the Kubernetes mode, which `compare` and `revisions` share.
+#[derive(Debug, Clone, Args)]
+pub struct ClusterArgs {
+    /// Also read the Deployment and its ReplicaSets from the Kubernetes API. `revisions` adds
+    /// the ReplicaSet revision, replicas, and ready replicas to each revision. `compare` adds
+    /// the ReplicaSet of each side, and without `--baseline` and `--candidate` judges the
+    /// rollout in progress: the ReplicaSet of the revision of the Deployment against the one
+    /// of the highest lower revision that still has replicas. Uses the current kubeconfig
+    /// context, or the service account when revgate runs in a Pod. Needs a build with the
+    /// `kubernetes` feature. `REVGATE_CLUSTER` set to `0`, `false`, `no`, `off`, or nothing
+    /// leaves the mode off.
+    #[arg(long, env = "REVGATE_CLUSTER", action = ArgAction::SetTrue, value_parser = FalseyValueParser::new())]
+    pub cluster: bool,
+    /// The kubeconfig context that `--cluster` uses in place of the current context.
+    #[arg(long, value_name = "NAME", value_parser = NonEmptyStringValueParser::new())]
+    pub kube_context: Option<String>,
+}
+
 #[derive(Debug, Args)]
 pub struct CompareArgs {
     #[command(flatten)]
@@ -393,12 +411,14 @@ pub struct CompareArgs {
     pub run_id: RunId,
     #[command(flatten)]
     pub routes: Routes,
-    /// `pod-template-hash` of the baseline revision.
+    /// `pod-template-hash` of the baseline revision. Required with `--candidate`, unless
+    /// `--cluster` takes both from the rollout in progress.
     #[arg(long)]
-    pub baseline: Revision,
-    /// `pod-template-hash` of the candidate revision.
+    pub baseline: Option<Revision>,
+    /// `pod-template-hash` of the candidate revision. Required with `--baseline`, unless
+    /// `--cluster` takes both from the rollout in progress.
     #[arg(long)]
-    pub candidate: Revision,
+    pub candidate: Option<Revision>,
     /// Fewest spans each revision must report on each route before the comparison of the route
     /// is conclusive.
     #[arg(long)]
@@ -417,6 +437,8 @@ pub struct CompareArgs {
     pub timeout: Duration,
     #[arg(long, default_value = "500ms", value_parser = parse_timeout, hide = true)]
     pub poll_interval: Duration,
+    #[command(flatten)]
+    pub kubernetes: ClusterArgs,
     /// Output format: `text` for a person, `json` for a program, or `auto`, which is `text`
     /// when stdout is a terminal and `json` otherwise.
     #[arg(long, env = "REVGATE_OUTPUT", value_enum, default_value_t = OutputFormat::Auto)]
@@ -424,14 +446,21 @@ pub struct CompareArgs {
 }
 
 impl CompareArgs {
-    pub fn span_query(&self) -> SpanQuery {
+    /// The revisions given on the command line, which `Cli` checks are both given or both
+    /// left out.
+    pub fn given(&self) -> Option<(Revision, Revision)> {
+        self.baseline.clone().zip(self.candidate.clone())
+    }
+
+    /// The query of the spans of `baseline` and `candidate`.
+    pub fn span_query(&self, baseline: Revision, candidate: Revision) -> SpanQuery {
         SpanQuery {
             namespace: self.namespace.clone(),
             deployment: self.deployment.clone(),
             run_id: self.run_id.clone(),
             routes: self.routes.clone(),
-            baseline: self.baseline.clone(),
-            candidate: self.candidate.clone(),
+            baseline,
+            candidate,
             durations: match self.max_p95_increase_pct {
                 Some(_) => DurationColumn::Read,
                 None => DurationColumn::Skip,
@@ -459,16 +488,8 @@ pub struct RevisionsArgs {
     /// Time limit for the whole command, such as `30s` or `2m`, at most `24h`.
     #[arg(long, default_value = "30s", value_parser = parse_timeout)]
     pub timeout: Duration,
-    /// Also read the Deployment and its ReplicaSets from the Kubernetes API, and add the
-    /// ReplicaSet revision, replicas, and ready replicas to each revision. Uses the current
-    /// kubeconfig context, or the service account when revgate runs in a Pod. Needs a build
-    /// with the `kubernetes` feature. `REVGATE_CLUSTER` set to `0`, `false`, `no`, `off`, or
-    /// nothing leaves the mode off.
-    #[arg(long, env = "REVGATE_CLUSTER", action = ArgAction::SetTrue, value_parser = FalseyValueParser::new())]
-    pub cluster: bool,
-    /// The kubeconfig context that `--cluster` uses in place of the current context.
-    #[arg(long, value_name = "NAME", value_parser = NonEmptyStringValueParser::new())]
-    pub kube_context: Option<String>,
+    #[command(flatten)]
+    pub kubernetes: ClusterArgs,
     /// Output format: `text` for a person, `json` for a program, or `auto`, which is `text`
     /// when stdout is a terminal and `json` otherwise.
     #[arg(long, env = "REVGATE_OUTPUT", value_enum, default_value_t = OutputFormat::Auto)]
@@ -628,6 +649,8 @@ pub struct McpArgs {
 }
 
 const KUBERNETES: bool = cfg!(feature = "kubernetes");
+/// The argument error of the Kubernetes mode in a build without the `kubernetes` feature.
+const NO_KUBERNETES: &str = "--cluster and REVGATE_CLUSTER need the Kubernetes mode: this build of revgate has no Kubernetes support";
 
 impl Command {
     fn store_mut(&mut self) -> Option<&mut StoreArgs> {
@@ -730,7 +753,7 @@ fn store_flags(matches: &ArgMatches) -> Vec<StoreFlag> {
 }
 
 /// What finds a required value that is missing, by its flag.
-const TIPS: [(&str, &str); 8] = [
+const TIPS: [(&str, &str); 6] = [
     (
         "--namespace",
         "`kubectl get deployments --all-namespaces` lists each Deployment with its namespace",
@@ -738,14 +761,6 @@ const TIPS: [(&str, &str); 8] = [
     (
         "--deployment",
         "`kubectl get deployments --all-namespaces` lists each Deployment with its namespace",
-    ),
-    (
-        "--baseline",
-        "`revgate revisions --namespace <NAMESPACE> --deployment <DEPLOYMENT> --run-id <RUN_ID>` lists the revisions that served the run, oldest first",
-    ),
-    (
-        "--candidate",
-        "`revgate revisions --namespace <NAMESPACE> --deployment <DEPLOYMENT> --run-id <RUN_ID>` lists the revisions that served the run, oldest first",
     ),
     (
         "--expected-per-revision",
@@ -818,29 +833,54 @@ impl Cli {
                 }
             }
         }
-        if let Command::Revisions(args) = &cli.command {
-            if args.cluster && !KUBERNETES {
-                return Err(Self::command().error(
-                    ErrorKind::InvalidValue,
-                    "--cluster and REVGATE_CLUSTER need the Kubernetes mode: this build of revgate has no Kubernetes support",
-                ));
+        let kubernetes = match &cli.command {
+            Command::Revisions(args) => Some(&args.kubernetes),
+            Command::Compare(args) => Some(&args.kubernetes),
+            _ => None,
+        };
+        if let Some(kubernetes) = kubernetes {
+            if kubernetes.cluster && !KUBERNETES {
+                return Err(Self::command().error(ErrorKind::InvalidValue, NO_KUBERNETES));
             }
-            if args.kube_context.is_some() && !args.cluster {
+            if kubernetes.kube_context.is_some() && !kubernetes.cluster {
                 return Err(Self::command().error(
                     ErrorKind::MissingRequiredArgument,
                     "--kube-context needs --cluster or REVGATE_CLUSTER",
                 ));
             }
         }
-        if let Command::Compare(args) = &cli.command
-            && args.baseline == args.candidate
-        {
-            return Err(Self::command().error(
-                ErrorKind::ArgumentConflict,
-                "--baseline and --candidate must name different revisions",
-            ));
+        if let Command::Compare(args) = &cli.command {
+            match (&args.baseline, &args.candidate) {
+                (Some(baseline), Some(candidate)) if baseline == candidate => {
+                    return Err(Self::command().error(
+                        ErrorKind::ArgumentConflict,
+                        "--baseline and --candidate must name different revisions",
+                    ));
+                }
+                (Some(_), None) | (None, Some(_)) => {
+                    return Err(Self::command().error(
+                        ErrorKind::MissingRequiredArgument,
+                        "--baseline and --candidate go together: give both, or neither with --cluster",
+                    ));
+                }
+                (None, None) if !args.kubernetes.cluster => {
+                    return Err(Self::command().error(
+                        ErrorKind::MissingRequiredArgument,
+                        "--baseline and --candidate are required without --cluster:\n  --baseline <BASELINE>\n  --candidate <CANDIDATE>\n\ntip: `revgate revisions --namespace <NAMESPACE> --deployment <DEPLOYMENT> --run-id <RUN_ID>` lists the revisions that served the run, oldest first",
+                    ));
+                }
+                _ => {}
+            }
         }
         Ok(cli)
+    }
+
+    /// Exits with code 2: this build has no Kubernetes support.
+    #[cfg(not(feature = "kubernetes"))]
+    pub fn reject_cluster() -> ! {
+        Self::command()
+            .error(ErrorKind::InvalidValue, NO_KUBERNETES)
+            .exit()
     }
 
     /// Exits with code 2: this build has no MCP server.
@@ -860,9 +900,7 @@ impl Cli {
     /// prints, without color.
     #[cfg(feature = "mcp")]
     pub fn parse_tool_call(argv: &[String], store: &StoreArgs) -> Result<Command, String> {
-        let command = Self::command().mut_subcommand("revisions", |revisions| {
-            revisions.mut_arg("cluster", |cluster| cluster.env(None::<&'static str>))
-        });
+        let command = tool_command();
         let mut cli =
             Self::parse_from_command(command, argv).map_err(|error| error.render().to_string())?;
         if let Some(own) = cli.command.store_mut() {
@@ -870,6 +908,21 @@ impl Cli {
         }
         Ok(cli.command)
     }
+}
+
+/// The command line of the tools: the Kubernetes mode is off whatever `REVGATE_CLUSTER` says,
+/// so `compare` needs `--baseline` and `--candidate`.
+#[cfg(feature = "mcp")]
+fn tool_command() -> clap::Command {
+    let off = |cluster: clap::Arg| cluster.env(None::<&'static str>);
+    Cli::command()
+        .mut_subcommand("revisions", |revisions| revisions.mut_arg("cluster", off))
+        .mut_subcommand("compare", |compare| {
+            compare
+                .mut_arg("cluster", off)
+                .mut_arg("baseline", |arg| arg.required(true))
+                .mut_arg("candidate", |arg| arg.required(true))
+        })
 }
 
 /// The arguments that the MCP server never offers in a tool, besides the store flags, which it
@@ -882,7 +935,7 @@ const NOT_IN_TOOLS: [&str; 4] = ["output", "cluster", "kube_context", "help"];
 /// shown in `--help` and not fixed by the server is an argument.
 #[cfg(feature = "mcp")]
 pub fn tools() -> Vec<mcp::Tool> {
-    let command = Cli::command();
+    let command = tool_command();
     let store = StoreArgs::augment_args(clap::Command::new("store"));
     let owned: Vec<&str> = store
         .get_arguments()
@@ -1213,12 +1266,12 @@ mod tests {
             "--deployment",
             "checkout",
         ]);
-        for tip in TIPS.iter().take(7).skip(2).map(|(_, tip)| tip) {
+        for tip in TIPS.iter().take(5).skip(2).map(|(_, tip)| tip) {
             assert_eq!(text.matches(tip).count(), 1, "{tip}: {text}");
         }
         assert!(!text.contains(TIPS[0].1), "{text}");
         let text = tips(&["revgate", "trace"]);
-        assert!(text.contains(&format!("tip: {}", TIPS[7].1)), "{text}");
+        assert!(text.contains(&format!("tip: {}", TIPS[5].1)), "{text}");
         assert_eq!(text.matches("tip:").count(), 1, "{text}");
     }
 

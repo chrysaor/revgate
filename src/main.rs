@@ -3,7 +3,6 @@ use std::io::{self, IsTerminal, Write};
 #[cfg(feature = "mcp")]
 use std::io::{BufRead, Read};
 use std::process::ExitCode;
-#[cfg(feature = "kubernetes")]
 use std::time::Instant;
 
 use revgate::cli::{
@@ -17,7 +16,7 @@ use revgate::cluster;
 use revgate::diagnosis::{Check, Diagnosis};
 #[cfg(feature = "kubernetes")]
 use revgate::domain::ClusterView;
-use revgate::domain::RevisionSummary;
+use revgate::domain::{ClusterSides, Revision, RevisionSummary};
 use revgate::imbh;
 #[cfg(feature = "mcp")]
 use revgate::mcp;
@@ -57,13 +56,21 @@ fn open(args: &StoreArgs) -> Box<dyn TraceStore> {
 }
 
 fn compare(args: &CompareArgs) -> Report {
+    let started = Instant::now();
+    let (baseline, candidate, cluster) = match sides(args) {
+        Ok(sides) => sides,
+        Err(error) => {
+            eprintln!("revgate: {error}");
+            return report::cluster_failed(&error);
+        }
+    };
     let client = open(&args.store);
-    let query = args.span_query();
+    let query = args.span_query(baseline, candidate);
     match store::poll(
         client.as_ref(),
         &query,
         args.expected_per_revision,
-        args.timeout,
+        args.timeout.saturating_sub(started.elapsed()),
         args.poll_interval,
     ) {
         Ok(observations) => report::compare(
@@ -76,12 +83,63 @@ fn compare(args: &CompareArgs) -> Report {
             args.expected_per_revision,
             args.max_delta_pp,
             args.max_p95_increase_pct,
-        ),
+        )
+        .with_cluster(cluster),
         Err(error) => {
             eprintln!("revgate: {error}");
             report::query_failed(&error.to_string())
         }
     }
+}
+
+/// The revisions that `compare` judges, and their ReplicaSets in the Kubernetes mode, which
+/// reads the cluster before the store is asked.
+fn sides(args: &CompareArgs) -> Result<(Revision, Revision, Option<ClusterSides>), String> {
+    match args.given() {
+        Some((baseline, candidate)) if !args.kubernetes.cluster => Ok((baseline, candidate, None)),
+        given => cluster_sides(args, given),
+    }
+}
+
+#[cfg(feature = "kubernetes")]
+fn cluster_sides(
+    args: &CompareArgs,
+    given: Option<(Revision, Revision)>,
+) -> Result<(Revision, Revision, Option<ClusterSides>), String> {
+    let rollout = cluster::read_rollout(
+        args.kubernetes.kube_context.as_deref(),
+        &args.namespace,
+        &args.deployment,
+        args.timeout - store::closing_reserve(args.timeout),
+    )?;
+    let ((baseline, candidate), chose) = match given {
+        Some(pair) => (pair, false),
+        None => {
+            let (baseline, candidate) = rollout
+                .in_progress()
+                .map_err(|reason| reason.message(&args.deployment))?;
+            eprintln!(
+                "revgate: the rollout of Deployment {} is at revision {}: baseline {}, candidate {}",
+                args.deployment,
+                candidate.replica_set.revision,
+                baseline.revision,
+                candidate.revision
+            );
+            (
+                (baseline.revision.clone(), candidate.revision.clone()),
+                true,
+            )
+        }
+    };
+    let sides = rollout.sides(&baseline, &candidate, chose);
+    Ok((baseline, candidate, Some(sides)))
+}
+
+/// Without the `kubernetes` feature `Cli` rejects `--cluster`, so both revisions are given and
+/// `sides` never comes here.
+#[cfg(not(feature = "kubernetes"))]
+fn cluster_sides(_: &CompareArgs, _: Option<(Revision, Revision)>) -> ! {
+    Cli::reject_cluster()
 }
 
 fn revisions(args: &RevisionsArgs) -> Report {
@@ -97,7 +155,7 @@ fn revisions(args: &RevisionsArgs) -> Report {
                 summaries.len()
             );
             #[cfg(feature = "kubernetes")]
-            if args.cluster {
+            if args.kubernetes.cluster {
                 return cluster_revisions(args, summaries, deadline);
             }
             report::revisions(&summaries)
@@ -115,13 +173,14 @@ fn cluster_revisions(
     summaries: Vec<RevisionSummary>,
     deadline: Instant,
 ) -> Report {
-    match cluster::read_revisions(
-        args.kube_context.as_deref(),
+    match cluster::read_rollout(
+        args.kubernetes.kube_context.as_deref(),
         &args.namespace,
         &args.deployment,
         deadline.saturating_duration_since(Instant::now()),
     ) {
-        Ok(replica_sets) => {
+        Ok(rollout) => {
+            let replica_sets = rollout.replica_sets;
             eprintln!(
                 "revgate: {} ReplicaSets of Deployment {} in the cluster",
                 replica_sets.len(),

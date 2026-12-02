@@ -65,7 +65,7 @@ Each journey also checks that the baseline of the report is the revision that se
 
 The script reads both hashes with `kubectl` before it sends a request, because it needs the candidate to probe for it. The Deployment carries its current revision number in the annotation `deployment.kubernetes.io/revision`. The ReplicaSet that the Deployment owns, by its `ownerReferences`, with the same annotation is the revision that serves, and its `pod-template-hash` label is the hash. The script runs this before the change for the baseline, and after the change until it finds a new hash for the candidate.
 
-`revgate revisions` reads the same hashes from the spans of a run, and `revgate revisions --cluster` adds the ReplicaSet of each. They need spans first, so they answer after the requests, not before. The journeys `kind-revisions` and `kind-revisions-cluster` of `scripts/verify-kind` check that both list the hashes that `kubectl` shows.
+`revgate revisions` reads the same hashes from the spans of a run, and `revgate revisions --cluster` adds the ReplicaSet of each. They need spans first, so they answer after the requests, not before. `revgate compare --cluster` needs no hash at all: it judges the ReplicaSet of the revision of the Deployment against the highest lower one that still has replicas. The journeys `kind-revisions` and `kind-revisions-cluster` of `scripts/verify-kind` check that both list the hashes that `kubectl` shows.
 
 ## Traps
 

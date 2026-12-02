@@ -11,7 +11,7 @@ use kube::config::KubeConfigOptions;
 use kube::core::Selector;
 use kube::{Client, Config};
 
-use crate::domain::{ClusterRevision, DeploymentName, Namespace, ReplicaSetState};
+use crate::domain::{ClusterRevision, DeploymentName, Namespace, ReplicaSetState, Rollout};
 
 /// The label that the Deployment controller puts on each of its ReplicaSets and their Pods.
 const HASH_LABEL: &str = "pod-template-hash";
@@ -21,12 +21,12 @@ const REVISION_ANNOTATION: &str = "deployment.kubernetes.io/revision";
 /// Reads the Deployment and the ReplicaSets it controls, with the kubeconfig context
 /// `context`, or else the current context of the kubeconfig, or else the service account of
 /// the Pod that runs revgate. Sends two GET requests and ends within `timeout`.
-pub fn read_revisions(
+pub fn read_rollout(
     context: Option<&str>,
     namespace: &Namespace,
     deployment: &DeploymentName,
     timeout: Duration,
-) -> Result<Vec<ClusterRevision>, String> {
+) -> Result<Rollout, String> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -46,7 +46,7 @@ async fn read(
     context: Option<&str>,
     namespace: &Namespace,
     deployment: &DeploymentName,
-) -> Result<Vec<ClusterRevision>, String> {
+) -> Result<Rollout, String> {
     let config = match context {
         Some(context) => Config::from_kubeconfig(&KubeConfigOptions {
             context: Some(context.to_owned()),
@@ -87,7 +87,21 @@ async fn read(
                 api_error(error)
             )
         })?;
-    replica_set_revisions(&found, &listed.items)
+    rollout(&found, &listed.items)
+}
+
+/// The revision number of `deployment` and the ReplicaSets that it controls, as
+/// `replica_set_revisions` reads them.
+pub fn rollout(deployment: &Deployment, replica_sets: &[ReplicaSet]) -> Result<Rollout, String> {
+    Ok(Rollout {
+        revision: deployment
+            .metadata
+            .annotations
+            .as_ref()
+            .and_then(|annotations| annotations.get(REVISION_ANNOTATION))
+            .and_then(|text| revision_number(text)),
+        replica_sets: replica_set_revisions(deployment, replica_sets)?,
+    })
 }
 
 /// The text of a failed request: the code, reason, and message of the `Status` that the API
@@ -299,11 +313,34 @@ pub(crate) mod fixtures {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use super::fixtures::*;
     use super::*;
 
     fn read(fields: &[Fields]) -> Result<Vec<ClusterRevision>, String> {
         replica_set_revisions(&deployment(), &replica_sets(fields))
+    }
+
+    #[test]
+    fn the_rollout_reads_the_revision_number_of_the_deployment() {
+        let replica_sets = replica_sets(&[Fields::valid("a", 1, 1, 1)]);
+        for (annotation, want) in [
+            (Some("7"), NonZeroU64::new(7)),
+            (Some("0"), None),
+            (Some("x"), None),
+            (None, None),
+        ] {
+            let mut found = deployment();
+            found.metadata.annotations = annotation
+                .map(|text| BTreeMap::from([(REVISION_ANNOTATION.to_owned(), text.to_owned())]));
+            let read = rollout(&found, &replica_sets).unwrap();
+            assert_eq!(read.revision, want, "{annotation:?}");
+            assert_eq!(read.replica_sets, vec![cluster_revision("a", 1, 1, 1)]);
+        }
+        let mut other = deployment();
+        other.metadata.uid = None;
+        assert!(rollout(&other, &replica_sets).is_err());
     }
 
     #[test]

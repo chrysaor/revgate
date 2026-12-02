@@ -544,3 +544,400 @@ mod text {
         );
     }
 }
+
+mod compare {
+    use super::*;
+    use revgate::report::COMPARE_SCHEMA;
+
+    const ROUTE: &str = "GET /checkout";
+
+    fn deployment_at(revision: &str) -> Value {
+        let mut found = deployment();
+        found["metadata"]["annotations"] = json!({"deployment.kubernetes.io/revision": revision});
+        found
+    }
+
+    fn rows(revision: &str, count: usize, failing: usize) -> Vec<Value> {
+        let prefix = revision.as_bytes()[0];
+        (0..count)
+            .map(|i| {
+                json!({
+                    "trace_id": format!("{prefix:02x}{i:030x}"),
+                    "span_id": format!("{i:016x}"),
+                    "route": ROUTE,
+                    "revision": revision,
+                    "http_status": if i < failing { 500.0 } else { 200.0 },
+                })
+            })
+            .collect()
+    }
+
+    fn store(baseline: &str, candidate: &str) -> FakeImbh {
+        let mut spans = rows(baseline, 10, 0);
+        spans.extend(rows(candidate, 10, 0));
+        FakeImbh::serving(spans)
+    }
+
+    fn paused() -> Value {
+        replica_set_list(vec![
+            replica_set(IDLE, "3", 1, Some(1), UID),
+            replica_set(NEWER, "2", 2, Some(2), UID),
+            replica_set(OLDER, "1", 0, None, UID),
+        ])
+    }
+
+    fn compare(imbh: &FakeImbh, extra: &[&str]) -> Vec<String> {
+        let mut args: Vec<String> = [
+            "compare",
+            "--imbh-url",
+            &imbh.url,
+            "--namespace",
+            "demo",
+            "--deployment",
+            "checkout",
+            "--run-id",
+            "smoke-42",
+            "--route",
+            ROUTE,
+            "--expected-per-revision",
+            "10",
+            "--timeout",
+            "10s",
+            "--output",
+            "json",
+        ]
+        .map(String::from)
+        .to_vec();
+        args.extend(extra.iter().map(|a| (*a).to_owned()));
+        args
+    }
+
+    fn report(output: &Output) -> Value {
+        common::json_stdout(output, &serde_json::from_str(COMPARE_SCHEMA).unwrap())
+    }
+
+    fn assert_cluster_failed(output: &Output, needle: &str) {
+        assert_eq!(output.status.code(), Some(7), "stderr: {}", stderr(output));
+        let found = report(output);
+        assert_eq!(found["status"], "cluster_failed");
+        let error = found["error"].as_str().unwrap();
+        assert!(error.contains(needle), "{error}");
+        assert!(stderr(output).contains(needle), "{}", stderr(output));
+    }
+
+    #[test]
+    fn the_cluster_mode_compares_the_revisions_of_the_rollout_in_progress() {
+        let imbh = store(NEWER, IDLE);
+        let api = api(Some(deployment_at("3")), paused());
+        let config = kubeconfig("compare-rollout", &[("fake", &api.url)], "fake");
+
+        let output = run(&compare(&imbh, &["--cluster"]), &config, &[]);
+
+        assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+        let found = report(&output);
+        assert_eq!(found["status"], "pass");
+        assert_eq!(found["baseline"]["revision"], NEWER);
+        assert_eq!(found["candidate"]["revision"], IDLE);
+        assert_eq!(
+            found["cluster"],
+            json!({
+                "chose_revisions": true,
+                "baseline": {"revision": 2, "replicas": 2, "ready_replicas": 2},
+                "candidate": {"revision": 3, "replicas": 1, "ready_replicas": 1},
+            })
+        );
+        let sql = imbh.first_sql();
+        assert!(sql.contains(&format!("'{NEWER}'")), "{sql}");
+        assert!(sql.contains(&format!("'{IDLE}'")), "{sql}");
+        assert!(!sql.contains(OLDER), "{sql}");
+        assert_eq!(api.request_count(), 2);
+        assert!(
+            stderr(&output).contains(&format!(
+                "revgate: the rollout of Deployment checkout is at revision 3: baseline {NEWER}, candidate {IDLE}"
+            )),
+            "{}",
+            stderr(&output)
+        );
+    }
+
+    #[test]
+    fn the_baseline_is_the_highest_lower_revision_that_still_wants_pods() {
+        let imbh = store(OLDER, IDLE);
+        let api = api(
+            Some(deployment_at("5")),
+            replica_set_list(vec![
+                replica_set(IDLE, "5", 1, Some(0), UID),
+                replica_set(NEWER, "4", 0, None, UID),
+                replica_set(OLDER, "2", 3, Some(3), UID),
+                replica_set("9a8b7c6d5e", "1", 1, Some(1), UID),
+            ]),
+        );
+        let config = kubeconfig("compare-baseline", &[("fake", &api.url)], "fake");
+
+        let output = run(&compare(&imbh, &["--cluster"]), &config, &[]);
+
+        assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+        let found = report(&output);
+        assert_eq!(found["baseline"]["revision"], OLDER);
+        assert_eq!(found["candidate"]["revision"], IDLE);
+        assert_eq!(
+            found["cluster"]["candidate"],
+            json!({"revision": 5, "replicas": 1, "ready_replicas": 0})
+        );
+    }
+
+    #[test]
+    fn a_finished_rollout_fails_before_the_store_is_asked() {
+        let imbh = store(NEWER, IDLE);
+        let api = api(
+            Some(deployment_at("2")),
+            replica_set_list(vec![
+                replica_set(NEWER, "2", 2, Some(2), UID),
+                replica_set(OLDER, "1", 0, None, UID),
+            ]),
+        );
+        let config = kubeconfig("compare-finished", &[("fake", &api.url)], "fake");
+
+        let output = run(&compare(&imbh, &["--cluster"]), &config, &[]);
+
+        assert_cluster_failed(
+            &output,
+            "no rollout is in progress: no ReplicaSet of Deployment checkout below revision 2 has replicas",
+        );
+        assert_eq!(imbh.request_count(), 0);
+    }
+
+    #[test]
+    fn a_deployment_without_a_replica_set_of_its_revision_fails() {
+        let imbh = store(NEWER, IDLE);
+        let api = api(Some(deployment_at("4")), paused());
+        let config = kubeconfig("compare-no-candidate", &[("fake", &api.url)], "fake");
+
+        let output = run(&compare(&imbh, &["--cluster"]), &config, &[]);
+
+        assert_cluster_failed(
+            &output,
+            "Deployment checkout has no ReplicaSet of its revision 4",
+        );
+        assert_eq!(imbh.request_count(), 0);
+    }
+
+    #[test]
+    fn a_deployment_without_a_revision_number_fails() {
+        for annotations in [
+            json!({}),
+            json!({"deployment.kubernetes.io/revision": "two"}),
+        ] {
+            let imbh = store(NEWER, IDLE);
+            let mut found = deployment();
+            found["metadata"]["annotations"] = annotations.clone();
+            let api = api(Some(found), paused());
+            let config = kubeconfig("compare-no-revision", &[("fake", &api.url)], "fake");
+
+            let output = run(&compare(&imbh, &["--cluster"]), &config, &[]);
+
+            assert_cluster_failed(
+                &output,
+                "Deployment checkout has no annotation deployment.kubernetes.io/revision that is a whole number above 0",
+            );
+            assert_eq!(imbh.request_count(), 0, "{annotations}");
+        }
+    }
+
+    #[test]
+    fn revisions_given_on_the_command_line_win_and_gain_their_replica_sets() {
+        let imbh = store(OLDER, "1a2b3c4d5e");
+        let api = api(Some(deployment_at("3")), paused());
+        let config = kubeconfig("compare-given", &[("fake", &api.url)], "fake");
+
+        let output = run(
+            &compare(
+                &imbh,
+                &[
+                    "--cluster",
+                    "--baseline",
+                    OLDER,
+                    "--candidate",
+                    "1a2b3c4d5e",
+                ],
+            ),
+            &config,
+            &[],
+        );
+
+        assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+        assert_eq!(
+            report(&output)["cluster"],
+            json!({
+                "chose_revisions": false,
+                "baseline": {"revision": 1, "replicas": 0, "ready_replicas": 0},
+                "candidate": null,
+            })
+        );
+    }
+
+    #[test]
+    fn without_the_cluster_mode_the_report_has_no_cluster_and_the_api_is_not_asked() {
+        let imbh = store(NEWER, IDLE);
+        let api = api(Some(deployment_at("3")), paused());
+        let config = kubeconfig("compare-off", &[("fake", &api.url)], "fake");
+
+        let output = run(
+            &compare(&imbh, &["--baseline", NEWER, "--candidate", IDLE]),
+            &config,
+            &[("REVGATE_CLUSTER", "0")],
+        );
+
+        assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+        assert!(report(&output).get("cluster").is_none());
+        assert_eq!(api.request_count(), 0);
+    }
+
+    #[test]
+    fn the_text_names_the_replica_set_of_each_side() {
+        let imbh = store(NEWER, IDLE);
+        let api = api(Some(deployment_at("3")), paused());
+        let config = kubeconfig("compare-text", &[("fake", &api.url)], "fake");
+        let mut args = compare(&imbh, &["--cluster"]);
+        let at = args.iter().position(|a| a == "json").unwrap();
+        args[at] = "text".to_owned();
+
+        let output = run(&args, &config, &[]);
+
+        assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+        let text = common::text_stdout(&output);
+        assert_eq!(
+            common::field(&text, "cluster"),
+            Some("revisions of the rollout in progress"),
+            "{text}"
+        );
+        assert_eq!(
+            common::field(&text, "replica sets"),
+            Some("baseline revision 2, 2 of 2 ready; candidate revision 3, 1 of 1 ready"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn baseline_and_candidate_go_together_and_are_required_without_the_cluster_mode() {
+        let imbh = store(NEWER, IDLE);
+        let api = api(Some(deployment_at("3")), paused());
+        let config = kubeconfig("compare-args", &[("fake", &api.url)], "fake");
+        for (extra, needle) in [
+            (
+                vec!["--cluster", "--baseline", NEWER],
+                "--baseline and --candidate go together",
+            ),
+            (
+                vec!["--cluster", "--candidate", IDLE],
+                "--baseline and --candidate go together",
+            ),
+            (
+                vec!["--baseline", NEWER],
+                "--baseline and --candidate go together",
+            ),
+            (
+                vec![],
+                "--baseline and --candidate are required without --cluster",
+            ),
+        ] {
+            let output = run(&compare(&imbh, &extra), &config, &[]);
+            assert_eq!(output.status.code(), Some(2), "{extra:?}");
+            assert!(
+                stderr(&output).contains(needle),
+                "{extra:?}: {}",
+                stderr(&output)
+            );
+        }
+        assert_eq!(imbh.request_count(), 0);
+        assert_eq!(api.request_count(), 0);
+    }
+    #[test]
+    fn an_api_server_that_never_answers_ends_compare_within_the_timeout() {
+        let imbh = store(NEWER, IDLE);
+        let url = silent_server();
+        let config = kubeconfig("compare-silent", &[("fake", &url)], "fake");
+        let args: Vec<String> = compare(&imbh, &["--cluster"])
+            .into_iter()
+            .map(|a| if a == "10s" { "2s".to_owned() } else { a })
+            .collect();
+
+        common::warm_up();
+        let started = Instant::now();
+        let output = run(&args, &config, &[]);
+        let elapsed = started.elapsed();
+
+        assert_cluster_failed(&output, "did not answer within the timeout");
+        assert!(elapsed < Duration::from_secs(2), "took {elapsed:?}");
+        assert_eq!(imbh.request_count(), 0);
+    }
+
+    #[test]
+    fn the_kube_context_of_compare_needs_the_cluster_mode() {
+        let imbh = store(NEWER, IDLE);
+        let api = api(Some(deployment_at("3")), paused());
+        let config = kubeconfig("compare-context-alone", &[("fake", &api.url)], "fake");
+
+        let output = run(
+            &compare(
+                &imbh,
+                &[
+                    "--baseline",
+                    NEWER,
+                    "--candidate",
+                    IDLE,
+                    "--kube-context",
+                    "fake",
+                ],
+            ),
+            &config,
+            &[],
+        );
+
+        assert_eq!(output.status.code(), Some(2), "stderr: {}", stderr(&output));
+        assert!(
+            stderr(&output).contains("--kube-context needs --cluster or REVGATE_CLUSTER"),
+            "{}",
+            stderr(&output)
+        );
+        assert_eq!(api.request_count(), 0);
+        assert_eq!(imbh.request_count(), 0);
+    }
+
+    #[test]
+    fn a_compare_of_several_routes_adds_the_replica_sets_once() {
+        let mut spans = Vec::new();
+        for route in [ROUTE, "GET /health"] {
+            for revision in [NEWER, IDLE] {
+                spans.extend(rows(revision, 10, 0).into_iter().map(|mut row| {
+                    row["route"] = json!(route);
+                    let id = row["trace_id"].as_str().unwrap().to_owned();
+                    let tag = if route == ROUTE { "0" } else { "1" };
+                    row["trace_id"] = json!(format!("{tag}{}", &id[1..]));
+                    row
+                }));
+            }
+        }
+        let imbh = FakeImbh::serving(spans);
+        let api = api(Some(deployment_at("3")), paused());
+        let config = kubeconfig("compare-routes", &[("fake", &api.url)], "fake");
+
+        let output = run(
+            &compare(&imbh, &["--cluster", "--route", "GET /health"]),
+            &config,
+            &[],
+        );
+
+        assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+        let found = report(&output);
+        assert_eq!(found["routes"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            found["cluster"],
+            json!({
+                "chose_revisions": true,
+                "baseline": {"revision": 2, "replicas": 2, "ready_replicas": 2},
+                "candidate": {"revision": 3, "replicas": 1, "ready_replicas": 1},
+            })
+        );
+    }
+}

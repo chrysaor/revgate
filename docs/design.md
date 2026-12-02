@@ -511,16 +511,18 @@ The release archives and a plain `cargo install revgate` leave the feature out i
 | A second archive per target with the feature | Deferred. It doubles the release builds and the archives to check. It is the next choice once step two makes the mode useful for `compare` and a user asks for a binary. |
 | Turn the feature on by default | Rejected. Every user would pay for a client that only the users of the mode run, against the direction of the project. |
 
-### Step two: compare without --baseline and --candidate
+### Step two: compare --cluster
 
-Not implemented. With the mode on, `compare` can take both revisions from the Deployment, and `inconclusive` can say why a revision has too few spans.
+With the mode on, `compare` reads the cluster before it asks the store, and can take both revisions from the Deployment.
 
 - The candidate is the ReplicaSet of the Deployment whose revision number equals the `deployment.kubernetes.io/revision` annotation of the Deployment. The Deployment controller writes that annotation when it starts a rollout.
-- The baseline is the ReplicaSet with the largest revision number below the candidate that still has replicas. A rollout that has finished has none, and the command then fails with exit code 7 and says that no rollout is in progress. It never guesses a baseline from a ReplicaSet scaled to 0.
-- `--baseline` and `--candidate` given explicitly win over the cluster. Without the mode both stay required, as they are now.
-- The report adds the `replica_set` object of each side, as in `revisions`, and says that the cluster chose the revisions.
-- An `inconclusive` report adds the ready replicas of each side, so an agent can tell a candidate with no ready Pod from a candidate that served too few requests of the run. The verdict rules do not change. A cluster read that fails after the spans were judged does not turn a `pass` or a `regression` into another status: the mode reads the cluster before it polls, and a failure there is exit code 7 before any judgment.
-- `schema/compare.v1.json` then gains the optional fields of the mode, and `schema_version` stays 1 if no field changes meaning.
+- The baseline is the ReplicaSet with the highest revision number below the candidate whose `spec.replicas` is above 0. A rollout that has finished has none, and the command fails with `cluster_failed` and exit code 7: `no rollout is in progress: no ReplicaSet of Deployment checkout below revision 2 has replicas`. It never takes a baseline from a ReplicaSet scaled to 0, so it never judges a rollout that is over.
+- A Deployment without the annotation, or with one that is not a whole number above 0, and a Deployment with no ReplicaSet of its revision, are also `cluster_failed`. `revisions --cluster` does not need the annotation and keeps working without it.
+- `--baseline` and `--candidate` go together. Given with the mode, they win over the cluster, and the report still adds their ReplicaSets. One of them alone is an argument error in both builds, and without the mode both stay required, as before.
+- The report adds `cluster`: `chose_revisions`, and the `replica_set` object of each side as in `revisions`, or `null` for a revision without a ReplicaSet. The ready replicas tell an `inconclusive` candidate with no ready Pod from one that served too few requests of the run. The text adds the lines `cluster` and `replica sets`.
+- The verdict rules do not change. The mode reads the cluster first, within the closing reserve of `--timeout`, and the polling gets the rest of the time. A failure there is exit code 7 before any query, so a cluster read never turns a `pass` or a `regression` into another status.
+- The MCP server never uses the mode: the `compare` tool ignores `REVGATE_CLUSTER` and still requires `baseline` and `candidate`.
+- `schema/compare.v1.json` gains the optional `cluster` object and the status `cluster_failed`, and `schema_version` stays 1, since no field changes meaning.
 
 ## The doctor command
 
@@ -1097,6 +1099,8 @@ A seventh journey, `kind-doctor`, runs `doctor` with the run ID and the route of
 An eighth journey, `kind-trace`, runs `trace` on the first `evidence` trace ID of the regression row. The sample app records an `exception` event and the status `Error` on every request that it fails on purpose, with a message that names the request index. The SERVER span of the trace must hold that message for the index that the sender logged with the trace ID. On 2026-11-29 on Kubernetes 1.37.0 it did, and the trace held that one span: its parent is the span ID of the `traceparent` that the sender made up, which no exporter sent.
 
 A ninth journey, `kind-revisions-cluster`, runs `revisions --cluster` on the same paused rollout with the build that has the `kubernetes` feature, the kubeconfig that kind wrote, and `--kube-context kind-<name>`. The span fields of every revision must equal the report of `kind-revisions`. The `replica_set` of every revision and the `without_spans` list must equal what `kubectl get replicasets --output json` shows for the ReplicaSets that the Deployment controls, read before and after the command, and both revisions of the rollout must have ready replicas. The ReplicaSets of the earlier journeys served no span of the run, so `without_spans` is not empty.
+
+The journey `kind-compare-cluster` runs `compare --cluster` without `--baseline` and `--candidate` on the paused rollout of `kind-send`. The cluster must choose the two revisions of that rollout, the candidate must carry the revision of the Deployment, the baseline must be the highest lower revision with replicas in `kubectl get replicasets`, `cluster` must equal the ReplicaSets that `kubectl` reads, and the counts must equal those of the `compare` of `kind-send` with both revisions given. After the rollout resumes and finishes, `kind-compare-cluster-finished` must give `cluster_failed`, exit code 7, and `no rollout is in progress`, while `kubectl` shows no lower ReplicaSet with replicas.
 
 A tenth journey, `kind-send`, uses `revgate send` and no other sender on the same paused rollout. It sends 100 requests of `GET /checkout?i=50`, which both revisions answer with 200, and 100 of `GET /checkout?i=5` with `--concurrency 4`, which the candidate with `FAIL_PERCENT=10` answers with 500. `compare` with the smaller `answered` of the two revisions as `--expected-per-revision` must report `regression`. The journey checks that `imbhd` stores one span per answered request of each revision with the 5xx count of `send`, that `compare` counts the same, and that the `evidence` of `compare` is the first three candidate trace IDs that `send` printed. On 2026-11-29 on Kubernetes 1.37.0, kube-proxy sent 135 of the 200 requests to the baseline and 65 to the candidate, `imbhd` stored exactly those spans with the 36 failures that `send` counted, and `compare` reported `regression` with `--expected-per-revision 65`.
 

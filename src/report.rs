@@ -8,8 +8,8 @@ use serde::Serialize;
 
 use crate::diagnosis::{Check, Diagnosis};
 use crate::domain::{
-    AttributeNames, ClusterView, MaxDeltaPp, MaxP95IncreasePct, ReplicaSetState, RevisionSummary,
-    RevisionTally, RunId,
+    AttributeNames, ClusterSides, ClusterView, MaxDeltaPp, MaxP95IncreasePct, ReplicaSetState,
+    RevisionSummary, RevisionTally, RunId,
 };
 use crate::send::SendTally;
 use crate::trace::{SpanKind, SpanStatus, TraceView};
@@ -45,11 +45,12 @@ pub enum Status {
 
 impl Status {
     /// The statuses that `compare` reports.
-    pub const COMPARE: [Status; 4] = [
+    pub const COMPARE: [Status; 5] = [
         Status::Pass,
         Status::Regression,
         Status::Inconclusive,
         Status::QueryFailed,
+        Status::ClusterFailed,
     ];
     /// The statuses that `revisions` reports.
     pub const REVISIONS: [Status; 3] = [Status::Ok, Status::QueryFailed, Status::ClusterFailed];
@@ -167,6 +168,17 @@ pub struct CompareOutput {
     #[serde(flatten)]
     latency: Option<LatencyChecks>,
     evidence: Vec<EvidenceOutput>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cluster: Option<Box<ClusterSidesOutput>>,
+}
+
+/// The ReplicaSet of each side of `compare` in the Kubernetes mode, and whether the cluster
+/// chose the revisions.
+#[derive(Debug, Serialize)]
+pub struct ClusterSidesOutput {
+    chose_revisions: bool,
+    baseline: Option<ReplicaSetOutput>,
+    candidate: Option<ReplicaSetOutput>,
 }
 
 /// The verdict of one route of a `compare` of several routes.
@@ -200,6 +212,8 @@ pub struct RoutesOutput {
     #[serde(skip_serializing_if = "Option::is_none")]
     max_p95_increase_pct: Option<f64>,
     routes: Vec<RouteOutput>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cluster: Option<ClusterSidesOutput>,
 }
 
 #[derive(Debug, Serialize)]
@@ -336,6 +350,23 @@ pub struct Report {
 }
 
 impl Report {
+    /// The report of `compare` with the ReplicaSet of each side that the Kubernetes mode read.
+    /// Another report, or `None`, leaves the report as it is.
+    #[must_use]
+    pub fn with_cluster(mut self, sides: Option<ClusterSides>) -> Self {
+        let output = sides.map(|sides| ClusterSidesOutput {
+            chose_revisions: sides.chose_revisions,
+            baseline: sides.baseline.as_ref().map(replica_set_output),
+            candidate: sides.candidate.as_ref().map(replica_set_output),
+        });
+        match &mut self.output {
+            Output::Compare(compare) => compare.cluster = output.map(Box::new),
+            Output::Routes(routes) => routes.cluster = output,
+            _ => {}
+        }
+        self
+    }
+
     /// The report as one line of JSON: what the command prints with `--output json`.
     pub fn json(&self) -> serde_json::Result<String> {
         serde_json::to_string(&self.output)
@@ -499,6 +530,7 @@ fn one_route(
             resolution: resolution.map(resolution_output),
             latency,
             evidence: evidence_output(evidence),
+            cluster: None,
         }),
     }
 }
@@ -550,6 +582,7 @@ pub fn compare(
             max_delta_pp: max_delta_pp.nearest_f64(),
             max_p95_increase_pct: max_p95_increase_pct.map(MaxP95IncreasePct::nearest_f64),
             routes: judged.iter().map(route_output).collect(),
+            cluster: None,
         }),
     }
 }
