@@ -697,7 +697,7 @@ mod tests {
         out
     }
 
-    fn readme_table() -> String {
+    fn usage_table() -> String {
         let allowances = ["0.1", "0.5", "1", "2", "5"];
         let mut lines = vec![
             format!(
@@ -714,11 +714,11 @@ mod tests {
     }
 
     #[test]
-    fn the_readme_table_of_request_counts_is_the_count_that_resolves_each_allowance() {
-        let table = readme_table();
+    fn the_usage_table_of_request_counts_is_the_count_that_resolves_each_allowance() {
+        let table = usage_table();
         assert!(
-            include_str!("../README.md").contains(&table),
-            "README.md needs this table:\n{table}"
+            include_str!("../docs/usage.md").contains(&table),
+            "docs/usage.md needs this table:\n{table}"
         );
     }
 

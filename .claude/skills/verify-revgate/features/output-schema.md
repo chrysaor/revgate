@@ -24,5 +24,5 @@ Preconditions:
 
 ## Gotchas
 
-- A change to a field changes `schema/compare.v1.json`, `docs/design.md`, and the README example together.
+- A change to a field changes `schema/compare.v1.json`, `docs/design.md`, and the examples in `README.md` and `docs/usage.md` together.
 - `schema_version` rises only when a field or a status changes meaning.

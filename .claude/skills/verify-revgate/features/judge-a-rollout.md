@@ -21,7 +21,7 @@
 
 ## How to get to it (user POV)
 
-- Deploy an app that records the attributes in the README table, roll out a revision, send test requests with a run ID, read the two hashes with `revgate revisions` or `kubectl get replicasets`, and run `revgate compare`.
+- Deploy an app that records the attributes in the table of `docs/usage.md`, roll out a revision, send test requests with a run ID, read the two hashes with `revgate revisions` or `kubectl get replicasets`, and run `revgate compare`.
 
 ## Driving it with scripts/verify
 
