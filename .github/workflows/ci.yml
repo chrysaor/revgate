@@ -190,7 +190,6 @@ jobs:
         env:
           REVGATE_IMBH_URL: ${{ steps.runs.outputs.imbh-url }}
         with:
-          binary: target/debug/revgate
           namespace: demo
           deployment: checkout
           run-id: ${{ steps.runs.outputs.regression-run }}
@@ -261,7 +260,7 @@ jobs:
           expect "pass report" "$(jq -r .status "$PASS_REPORT")" pass
           expect "routes report" "$(jq -r '[.routes[].status] | join(",")' "$ROUTES_REPORT")" "regression,inconclusive"
           expect "hostile report" "$(jq -r '.error | contains("HOSTILE")' "$HOSTILE_REPORT")" true
-          expect "pass binary" "$("$PASS_BINARY" --version)" "revgate 0.3.0"
+          expect "pass binary" "$("$PASS_BINARY" --version)" "revgate 0.4.0"
           exit "$failed"
       - if: ${{ always() }}
         run: scripts/verify-kind cleanup

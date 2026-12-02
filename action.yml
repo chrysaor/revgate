@@ -14,7 +14,7 @@ inputs:
     description: Test run ID recorded in the revgate.run_id span attribute.
     required: true
   routes:
-    description: SERVER span names to compare, one per line, such as GET /checkout. revgate 0.3.0 takes one.
+    description: SERVER span names to compare, one per line, such as GET /checkout. Up to 32.
     required: true
   baseline:
     description: pod-template-hash of the baseline revision.
@@ -36,7 +36,7 @@ inputs:
   version:
     description: The revgate release to install. A version that this action does not pin needs the sha256 input.
     required: false
-    default: "0.3.0"
+    default: "0.4.0"
   sha256:
     description: SHA-256 of the release archive for the runner, for a version that this action does not pin.
     required: false

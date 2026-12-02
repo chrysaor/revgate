@@ -226,6 +226,44 @@ With 100 requests per revision and no failure, the interval is -2.7 to +2.7 poin
 
 The columns are `--max-delta-pp`. A test in `src/verdict.rs` computes the table with the same code as `compare` and fails when this one differs. A candidate whose rate does rise needs more requests than the table gives, because its interval moves toward the allowance. [The design](design.md#resolution-and-chance) explains the choice of the interval.
 
+## Compare in GitHub Actions
+
+The action of this repository installs revgate 0.4.0, checks the SHA-256 of the archive against a hash that the action holds, runs `compare`, and sets the verdict as outputs. Pin it to a commit SHA, which also pins the hashes. The step fails on every status but `pass`, after it sets the outputs, so a later step can read them with `continue-on-error: true`:
+
+```yaml
+- id: revgate
+  continue-on-error: true
+  uses: chrysaor/revgate@<commit-sha>
+  env:
+    REVGATE_IMBH_URL: http://imbh.example.internal:4318
+  with:
+    namespace: demo
+    deployment: checkout
+    run-id: ${{ github.run_id }}-${{ github.run_attempt }}
+    routes: GET /checkout
+    baseline: 64b8d95f77
+    candidate: 75bc9649b6
+    expected-per-revision: 100
+    max-delta-pp: 5
+- if: steps.revgate.outputs.status == 'regression'
+  run: kubectl rollout undo deployment/checkout --namespace demo
+```
+
+| Output | Value |
+| --- | --- |
+| `status` | `pass`, `regression`, `inconclusive`, or `query_failed`. Empty when `compare` wrote no report. |
+| `exit-code` | The exit code of `compare`. |
+| `delta-pp` | The largest `delta_pp` of the judged routes. Empty when no route was judged. |
+| `report` | The path of the JSON report. |
+| `binary` | The path of the revgate binary, for the next commands. |
+
+- Set the store in the `env:` of the step with the variables of `compare`. For ClickHouse, set `REVGATE_STORE: clickhouse`, `REVGATE_CLICKHOUSE_URL`, `REVGATE_CLICKHOUSE_USER`, and `REVGATE_CLICKHOUSE_PASSWORD: ${{ secrets.<name> }}`. The action has no input for a password.
+- `routes` takes one route per line, up to 32.
+- `version` installs another release. A version that the action does not pin needs `sha256`, the SHA-256 of the archive for the runner, and for a pinned version `sha256` must equal the pin.
+- `binary` runs a revgate binary that an earlier step built, and nothing is downloaded.
+- The runner must be Linux on x86-64 or ARM64 with glibc 2.34 or later, such as `ubuntu-22.04` and later, or macOS on Apple silicon. Any other runner fails with a message that names its platform.
+- The log shows the command line and the report. Text from the app or the store in it cannot issue a workflow command. [The design](design.md#the-github-action) explains why.
+
 ## Read the spans from ClickHouse
 
 When the OpenTelemetry Collector exports your traces to ClickHouse with the `clickhouse` exporter of the contrib distribution, `compare`, `revisions`, `doctor`, and `trace` read them there with `--store clickhouse`. The output, the verdict, and the exit codes do not change.
