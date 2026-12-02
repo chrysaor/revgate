@@ -185,5 +185,5 @@ These are known gaps. The tests do not cover them, and the code does not handle 
 
 - `delta_pp` in the report is an `f64`. The property tests show that it is exact for a whole number of points with up to 100000 spans per revision, and that its sign is right for any `u64` counts. They do not bound its rounding error for larger counts. [The design](design.md#the-verdict) explains why the verdict does not depend on it.
 - `resolution_pp` and `interval_pp` are `f64` values. A property shows that `interval_pp` agrees with the exact warning when the allowance is more than 10^-9 points from an end. Closer to an end the shown interval can disagree with the warning, which itself is exact.
-- The README table of request counts holds for a candidate with the same rate as the baseline. A test checks each answer and a window of counts above it, 3000 counts at a rate of 0.1% or less and 60 at 5%, not every larger count.
+- The table of request counts in `docs/usage.md` holds for a candidate with the same rate as the baseline. A test checks each answer and a window of counts above it, 3000 counts at a rate of 0.1% or less and 60 at 5%, not every larger count.
 - The tests do not cover a production collector that samples traces. [The design](design.md#production-sampling) explains why the counts are then wrong.

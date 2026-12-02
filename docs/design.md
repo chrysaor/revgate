@@ -194,7 +194,7 @@ The measurements were taken on 2026-12-01 in two copies of the crate that differ
 
 | Option | Verdict |
 | --- | --- |
-| In the default build, without a feature (chosen) | The people who need completion type the commands by hand and install with `cargo install revgate` or a release archive. Both have the command, and the README gives them one way to install the script. |
+| In the default build, without a feature (chosen) | The people who need completion type the commands by hand and install with `cargo install revgate` or a release archive. Both have the command, and [the usage guide](usage.md#tab-completion) gives them one way to install the script. |
 | A default feature, as `tls` is | Rejected. `--no-default-features` could then leave out 134 KB, at the cost of a second build of the command line to test, a branch in `cli.rs`, and an error message for the build without the command. |
 | An opt-in feature, as `kubernetes` is | Rejected. The release archives and a plain `cargo install` would lack the command, so the users it is for would have to build revgate again to get it. |
 | A script per shell, written by hand | Rejected. It drifts from the flags with each change of `src/cli.rs`. |
@@ -288,9 +288,9 @@ Each row is a unit test in `src/verdict.rs`.
 
 A property compares both warnings with arithmetic in `i128` on counts up to 300 and allowances with up to four decimals, and draws allowances at both ends of the interval. Another sets the warnings of a verdict to every subset and checks that the status, the exit code, and every field of the report but `warnings` stay the same.
 
-### The table of the README
+### The table of request counts
 
-[How many requests](../README.md#how-many-requests) gives, for a baseline rate and an allowance, the fewest requests per revision `n` at which a candidate with the same rate gets no warning, and every count above `n` gets none either. A side of `n` requests at the rate `r` has `floor(n * r)` failures, so the interval does not narrow evenly and a count can warn after a smaller one did not. A test in `src/verdict.rs` searches with `resolution`, checks a window of counts above the answer, writes the table, and fails when the README holds another one.
+[How many requests](usage.md#how-many-requests) gives, for a baseline rate and an allowance, the fewest requests per revision `n` at which a candidate with the same rate gets no warning, and every count above `n` gets none either. A side of `n` requests at the rate `r` has `floor(n * r)` failures, so the interval does not narrow evenly and a count can warn after a smaller one did not. A test in `src/verdict.rs` searches with `resolution`, checks a window of counts above the answer, writes the table, and fails when the README holds another one.
 
 ## Several routes
 

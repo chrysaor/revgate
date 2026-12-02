@@ -10,6 +10,10 @@ This file lists the notable changes in each release. The format follows [Keep a 
 - `scripts/verify all` proves the p95 on `imbhd` and ClickHouse: an increase of exactly 20% passes `--max-p95-increase-pct 20`, one more nanosecond per step is a regression, and the spans with a 5xx do not count.
 - `revgate mcp`, in a build with the new cargo feature `mcp`, serves `compare`, `revisions`, `doctor`, and `trace` as read-only MCP tools over stdio, for MCP revision 2026-07-28 by the `_meta` of each request and for 2025-11-25 after `initialize`. The flags of `mcp` fix the store of every call. The arguments of a tool are the flags of its command, read from the clap definition, and its result is the JSON report of the command, byte for byte, as text and as `structuredContent`, with the schema of the command as its output schema. `query_failed` is a tool error. The feature adds no crate. A build without it rejects `revgate mcp` with exit code 2.
 
+### Changed
+
+- The README is a short overview with a quick start, the exit codes, and the commands. [`docs/usage.md`](docs/usage.md) holds each command with its output and exit codes, and the table of request counts.
+
 ## 0.4.0 - 2026-12-02
 
 ### Added
