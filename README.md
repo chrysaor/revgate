@@ -89,7 +89,7 @@ cargo install revgate --locked
 
 | Build | Adds |
 | --- | --- |
-| `--features kubernetes` | `revisions --cluster`, which reads the ReplicaSets of the Deployment from the Kubernetes API. |
+| `--features kubernetes` | `revisions --cluster`, which reads the ReplicaSets of the Deployment from the Kubernetes API, and `compare --cluster`, which judges the rollout in progress without `--baseline` and `--candidate`. |
 | `--features mcp` | `revgate mcp`, which serves `compare`, `revisions`, `doctor`, and `trace` as MCP tools. |
 | `--no-default-features` | A smaller binary without TLS, which rejects `https://`. |
 
@@ -129,7 +129,7 @@ revgate compare --namespace demo --deployment checkout --run-id smoke-42 --route
 | 4 | `query_failed` | The trace store did not answer, or its answer could not be read. |
 | 5 | none | revgate could not write its report. |
 | 6 | `not_found` | `trace` found no span of the trace. |
-| 7 | `cluster_failed` | `revisions --cluster` could not read the Kubernetes API. |
+| 7 | `cluster_failed` | `--cluster` could not read the Kubernetes API, or `compare --cluster` found no rollout in progress. |
 | 8 | `incomplete` | `send` did not get a response to every request. |
 
 Continue a rollout on 0, roll it back on 1, and treat every other code as no answer.

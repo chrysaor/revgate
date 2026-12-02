@@ -2397,3 +2397,51 @@ fn a_candidate_whose_every_request_failed_has_no_p95_and_the_rate_still_decides(
     assert_eq!(report["status"], "inconclusive");
     assert_eq!(report["regressions"], json!([]));
 }
+
+fn without_revisions(url: &str) -> Vec<String> {
+    let mut args = base_args(Some(url));
+    for flag in ["--baseline", "--candidate"] {
+        let at = args.iter().position(|a| a == flag).unwrap();
+        args.drain(at..at + 2);
+    }
+    args
+}
+
+#[test]
+fn baseline_and_candidate_are_required_without_the_cluster_mode_with_a_tip() {
+    let imbh = FakeImbh::serving(Vec::new());
+    let mut one = without_revisions(&imbh.url);
+    one.extend(["--candidate".to_owned(), CANDIDATE.to_owned()]);
+    for (args, needle) in [
+        (
+            without_revisions(&imbh.url),
+            "--baseline and --candidate are required without --cluster:\n  --baseline <BASELINE>\n  --candidate <CANDIDATE>\n\ntip: `revgate revisions",
+        ),
+        (one, "--baseline and --candidate go together"),
+    ] {
+        let output = run(&args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(needle), "{stderr}");
+    }
+    assert_eq!(imbh.request_count(), 0);
+}
+
+#[cfg(not(feature = "kubernetes"))]
+#[test]
+fn without_kubernetes_support_compare_in_the_cluster_mode_is_an_argument_error() {
+    let imbh = FakeImbh::serving(Vec::new());
+    let mut args = without_revisions(&imbh.url);
+    args.push("--cluster".to_owned());
+    for (args, vars) in [
+        (args, vec![]),
+        (without_revisions(&imbh.url), vec![("REVGATE_CLUSTER", "1")]),
+    ] {
+        let output = run_with_env(&args, &vars);
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("no Kubernetes support"), "{stderr}");
+    }
+    assert_eq!(imbh.request_count(), 0);
+}

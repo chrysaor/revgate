@@ -50,7 +50,9 @@ usage: scripts/verify-kind <command>
   doctor     check that the cluster is ours and that both services answer
   journeys   roll out revisions of checkout, send requests, judge them with revgate, read
              the exception of a failed request with revgate trace, and send the requests of
-             a paused rollout with revgate send alone, run examples/rollout/deployment.sh with the
+             a paused rollout with revgate send alone, judge that rollout with compare --cluster
+             and no revision, check that compare --cluster finds no rollout once it finished,
+             run examples/rollout/deployment.sh with the
              kubectl and jq of the host for a rollout that continues, one that it undoes, and one
              that it holds, judge two revisions of checkout-java from the attributes that the
              Collector adds, and run the analysis step of checkout-canary for a canary that is
@@ -605,6 +607,71 @@ cluster_revisions() {
 	record kind-revisions-cluster "$verdict_status" "$dir"
 }
 
+cluster_compare() {
+	dir="$1"
+	want="$2"
+	baseline_want="$3"
+	candidate_want="$4"
+	shift 4
+	mkdir -p "$dir"
+	kind export kubeconfig --name "$name" --kubeconfig "$kubeconfig" 2>/dev/null
+	node_kubectl --namespace demo get deployment checkout --output json >"$dir/deployment.json"
+	node_kubectl --namespace demo get replicasets --selector app=checkout --output json >"$dir/replicasets.json"
+	printf "revgate compare --imbh-url %s --namespace demo --deployment checkout --route 'GET /checkout' --cluster --kube-context 'kind-%s'" "$imbh_url" "$name" >"$dir/command.txt"
+	for arg in "$@"; do
+		printf " '%s'" "$arg" >>"$dir/command.txt"
+	done
+	echo >>"$dir/command.txt"
+	KUBECONFIG="$kubeconfig" "$cluster_bin" compare --imbh-url "$imbh_url" --namespace demo --deployment checkout \
+		--route 'GET /checkout' --cluster --kube-context "kind-$name" "$@" \
+		>"$dir/stdout.json" 2>"$dir/stderr.txt" && cluster_status=0 || cluster_status=$?
+	echo "$cluster_status" >"$dir/exit-code.txt"
+	python3 -I - "$dir" "$want" "$baseline_want" "$candidate_want" >"$dir/check.txt" <<'PY' && verdict_status=0 || verdict_status=$?
+import json, sys
+dir, want, baseline, candidate = sys.argv[1:5]
+failed = False
+def expect(ok, text):
+    global failed
+    print(("PASS  " if ok else "FAIL  ") + text)
+    failed = failed or not ok
+code = int(open(f"{dir}/exit-code.txt").read())
+report = json.load(open(f"{dir}/stdout.json"))
+stderr = open(f"{dir}/stderr.txt").read()
+deployment = json.load(open(f"{dir}/deployment.json"))
+number = int(deployment["metadata"]["annotations"]["deployment.kubernetes.io/revision"])
+sets = {}
+for item in json.load(open(f"{dir}/replicasets.json"))["items"]:
+    sets[item["metadata"]["labels"]["pod-template-hash"]] = {
+        "revision": int(item["metadata"]["annotations"]["deployment.kubernetes.io/revision"]),
+        "replicas": item["spec"]["replicas"],
+        "ready_replicas": item.get("status", {}).get("readyReplicas", 0),
+    }
+lower = [r["revision"] for r in sets.values() if r["revision"] < number and r["replicas"] > 0]
+if want == "finished":
+    expect(code == 7, f"a finished rollout exits 7: {code}")
+    expect(report.get("status") == "cluster_failed", f"the status is cluster_failed: {report.get('status')}")
+    message = f"no rollout is in progress: no ReplicaSet of Deployment checkout below revision {number} has replicas"
+    expect(report.get("error") == message, f"the error says that no rollout is in progress: {report.get('error')}")
+    expect(message in stderr, "stderr names the reason")
+    expect(not lower, f"kubectl shows no ReplicaSet below revision {number} with replicas: {lower}")
+else:
+    expect(code == 1, f"the rollout in progress is a regression with exit 1: {code}")
+    expect(report.get("status") == "regression", f"the status is regression: {report.get('status')}")
+    expect(report["baseline"]["revision"] == baseline, f"the cluster chose the baseline {baseline}: {report['baseline']['revision']}")
+    expect(report["candidate"]["revision"] == candidate, f"the cluster chose the candidate {candidate}: {report['candidate']['revision']}")
+    expect(sets[candidate]["revision"] == number, f"the candidate carries revision {number} of the Deployment: {sets[candidate]['revision']}")
+    want_cluster = {"chose_revisions": True, "baseline": sets[baseline], "candidate": sets[candidate]}
+    expect(report.get("cluster") == want_cluster, f"the report has the ReplicaSets that kubectl reads: {report.get('cluster')} against {want_cluster}")
+    expect(lower and max(lower) == sets[baseline]["revision"], f"the baseline is the highest lower revision with replicas: {sorted(lower)}")
+    line = f"revgate: the rollout of Deployment checkout is at revision {number}: baseline {baseline}, candidate {candidate}"
+    expect(line in stderr, "stderr names the rollout and both revisions")
+    plain = json.load(open(f"{dir}/../stdout.json"))
+    expect((report["baseline"], report["candidate"]) == (plain["baseline"], plain["candidate"]), "the counts equal those of the same compare with --baseline and --candidate")
+sys.exit(1 if failed else 0)
+PY
+	record "$(basename "$dir")" "$verdict_status" "$dir"
+}
+
 journeys() {
 	require_ours
 	trap restore_rollout EXIT
@@ -804,6 +871,8 @@ journeys() {
 			--baseline "$baseline" --candidate "$candidate" --status regression \
 			>"$dir/check.txt" && verdict_status=0 || verdict_status=$?
 		record "$id" "$verdict_status" "$dir"
+		cluster_compare "$dir/kind-compare-cluster" progress "$baseline" "$candidate" --run-id "$run" \
+			--expected-per-revision "$expected" --max-delta-pp 5 --timeout 60s
 	else
 		{
 			cat "$dir/stored.txt"
@@ -816,6 +885,8 @@ journeys() {
 	node_kubectl --namespace demo rollout status deployment/checkout --timeout=180s >>"$rollouts"
 	retire_others "$candidate"
 	describe_state "resumed: $candidate finished its rollout"
+	cluster_compare "$root/kind-compare-cluster-finished" finished "" "" --run-id "$run" \
+		--expected-per-revision 1 --timeout 30s
 
 	roll 0 4 >/dev/null
 	example_journey kind-example-continued continued "$imbh_url" 5 set env deployment/checkout ROLLOUT=5

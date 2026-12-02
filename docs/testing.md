@@ -99,11 +99,11 @@ CI runs every mutant on every pull request and on `main`, in 16 jobs that each r
 
 ### The Kubernetes mode
 
-`scripts/check.sh` runs `cargo clippy` and `cargo test` once more with `--features kubernetes`. `tests/cluster.rs` compiles only in that build. It serves the Deployment and the ReplicaSet list from a fake API server on `http://127.0.0.1`, named in a kubeconfig that the test writes with a token user. It proves the joined report and its schema, that the command sends exactly two GET requests, `REVGATE_CLUSTER`, `--kube-context`, exit code 7 for a missing Deployment, a forbidden list, a malformed ReplicaSet, and an unreachable server, and that an API server that never answers and a credential plugin that never ends both stop within `--timeout`.
+`scripts/check.sh` runs `cargo clippy` and `cargo test` once more with `--features kubernetes`. `tests/cluster.rs` compiles only in that build. It serves the Deployment and the ReplicaSet list from a fake API server on `http://127.0.0.1`, named in a kubeconfig that the test writes with a token user. It proves the joined report and its schema, that the command sends exactly two GET requests, `REVGATE_CLUSTER`, `--kube-context`, exit code 7 for a missing Deployment, a forbidden list, a malformed ReplicaSet, and an unreachable server, and that an API server that never answers and a credential plugin that never ends both stop within `--timeout`. `mod compare` proves that `compare --cluster` judges the revisions of the rollout in progress, the choice of the baseline, `cluster_failed` before any query for a finished rollout, a Deployment without a ReplicaSet of its revision, and one without a revision number, that given revisions win, and the text lines.
 
 `tests/revisions.rs` runs in both builds. `without_the_cluster_mode_no_command_connects_to_the_kubernetes_api` points a kubeconfig and `KUBERNETES_SERVICE_HOST` at a listener that counts connections, runs every command without the mode and with `REVGATE_CLUSTER` set to `0`, `false`, and the empty string, and requires zero connections. In the build without the feature, `without_kubernetes_support_the_cluster_mode_is_an_argument_error_with_exit_2` proves that `--cluster` and `REVGATE_CLUSTER=1` are argument errors that read neither IMBH nor the cluster. `run_with_env` removes `REVGATE_CLUSTER` and the in-cluster variables and points `KUBECONFIG` at a missing file, so no test reads the kubeconfig of the machine that runs it.
 
-The fake proves the contract of the CLI and how `kube` behaves. The journey `kind-revisions-cluster` of `scripts/verify-kind` proves the ReplicaSet values against a real API server.
+The fake proves the contract of the CLI and how `kube` behaves. The journeys `kind-revisions-cluster`, `kind-compare-cluster`, and `kind-compare-cluster-finished` of `scripts/verify-kind` prove the ReplicaSet values and the choice of the revisions against a real API server.
 
 ### Real `imbhd`
 
@@ -145,56 +145,4 @@ While the repository is private, the macOS check runs only on a push to `main`, 
 | The report of several routes | A property in `src/report.rs`, a contract test in `mod several_routes` of `tests/compare.rs`, and a `compare-routes-` journey. The golden tests of `mod one_route` must keep passing unchanged. |
 | TLS or the CA file | A contract test in `mod over_tls` of `tests/compare.rs`, and a journey in `scripts/verify`. |
 | The SQL, the TraceQL, or row parsing | A property in `src/imbh.rs` or `src/clickhouse.rs`, a unit test in `src/tempo.rs`, a contract test in `tests/clickhouse.rs` or `tests/tempo.rs` for the request, and a journey in `scripts/verify`, which runs it on every store. |
-| The Kubernetes mode | A unit test or a property of `replica_set_revisions` in `src/cluster.rs` or of `ClusterView::join` in `src/domain.rs`, a contract test in `tests/cluster.rs` with the fake API server, and the journey `kind-revisions-cluster`. |
-| The requests of `send` | A contract test in `tests/send.rs` with the fake app, and a journey in `scripts/verify`. |
-| The text of a report | A unit test or a property in `src/report/text.rs`, and a test in `mod text` of the file of the command in `tests/`. |
-| A rule of the tally of `send` | A unit test or a property in `src/send.rs`. |
-| The completion scripts | A contract test in `tests/completions.rs`. A new command, flag, or value needs no change there, because the test reads them from the clap definition. |
-| An attribute flag | A contract test in `tests/compare.rs` and in the test file of each command, a property of the SQL in `src/imbh.rs` and `src/clickhouse.rs`, and a journey of the `renamed` Deployment in `scripts/verify`. |
-| Rollouts, the sample app, the Collector, `deploy/kind/`, or `examples/rollout/` | A journey in `scripts/verify-kind`. |
-| `action.yml` or `action/` | A test in `scripts/check-action.py`, and a use of the action in the `action` job of `.github/workflows/ci.yml` when only a runner can show it. |
-
-## Start with a failing test
-
-1. Write the test for the behavior you want.
-2. Run it and watch it fail for the reason you expect. Put the failure in the commit message.
-3. Change the code until the test passes. Do not weaken the test to make it pass.
-4. Run `scripts/check.sh` and `scripts/mutants.sh`. A missed mutant in the code you changed needs another test.
-
-## Test review before a release
-
-A release ends with a review of the tests that it adds or changes. A passing suite proves the code only as far as its tests are right, and a wrong test passes as quietly as a right one. The review is the last step before the release pull request merges.
-
-`scripts/tests-since.sh v<previous version>` lists what to read: the tests and the journeys added, those removed or renamed, the changes to the mutant exclusions, and the test files with changed lines.
-
-Read each added or changed test and each journey, and answer these questions:
-
-- **Can it fail?** Break the behavior that the test names and run the test. A test that still passes proves nothing. `scripts/mutants.sh` answers this for the Rust tests. For a journey, check that the text it searches for appears only in the right result.
-- **Does it check what its name says?** The assertion must cover the behavior in the name, and no less.
-- **Is the expected value independent of the code under test?** An expected value computed by the function under test, or by a copy of its logic, agrees with a wrong result.
-- **Does it check what a user observes?** Exit code, stdout, stderr, and the schema, and not the internals.
-- **Does it depend on timing or on the load of the machine?** A time limit in a test needs a margin and a reason.
-- **Was a test weakened?** Read each removed or renamed test and each assertion that became looser. The behavior it covered must be covered elsewhere, or the removal must follow a decision that the changelog records.
-- **Is each excluded mutant still equivalent or out of reach?** Check each entry of `.cargo/mutants.toml` against [Excluded mutants](#excluded-mutants).
-- **Does each new behavior of the changelog have a test and, when it reaches IMBH or ClickHouse, a journey?**
-
-Write the result in the description of the release pull request: the number of tests and journeys read, each defect found, and how it was fixed. A defect blocks the release.
-
-## Excluded mutants
-
-`.cargo/mutants.toml` excludes four mutants.
-
-| Mutant | Why it is excluded |
-| --- | --- |
-| `src/store.rs`: replace `<` with `<=` in `poll` | The loop condition `Instant::now() + interval < deadline` and its `<=` form differ only when the sum equals the deadline to the nanosecond, which no test can arrange. The `<=` form then sleeps once more, finds no time left, and ends with the same observation. |
-| `src/store.rs`: replace `CaCertificates::read` with `Ok(Default::default())`, and `CaCertificates::trust` with `Default::default()` | The `read` and `trust` of the build without TLS are code that the default build does not compile, so no test of the default build reaches them. The build without TLS rejects both mutants, because `CaCertificates` is an empty enum there, and neither it nor `ConfigBuilder<AgentScope>` implements `Default`. The patterns also match `read` and `trust` of the default build, whose same mutants are unviable for the same reason. |
-| `src/target.rs`: replace `\|` with `^` in `trace_context` | The two halves of the trace ID are a `u64` shifted 64 bits left and a `u64`, so no bit is set in both. Exclusive or and inclusive or then give the same number for every input. |
-
-## Limits
-
-These are known gaps. The tests do not cover them, and the code does not handle them.
-
-- `delta_pp` in the report is an `f64`. The property tests show that it is exact for a whole number of points with up to 100000 spans per revision, and that its sign is right for any `u64` counts. They do not bound its rounding error for larger counts. [The design](design.md#the-verdict) explains why the verdict does not depend on it.
-- `resolution_pp` and `interval_pp` are `f64` values. A property shows that `interval_pp` agrees with the exact warning when the allowance is more than 10^-9 points from an end. Closer to an end the shown interval can disagree with the warning, which itself is exact.
-- The table of request counts in `docs/usage.md` holds for a candidate with the same rate as the baseline. A test checks each answer and a window of counts above it, 3000 counts at a rate of 0.1% or less and 60 at 5%, not every larger count.
-- The tests do not cover a production collector that samples traces. [The design](design.md#production-sampling) explains why the counts are then wrong.
+| The Kubernetes mode | A unit test or a property of `replica_set_revisions` in `src/cluster.rs` or of `ClusterView::join` or `Rollout` in `src/domain.rs`, a contract test in `tests/cluster.rs` with the fake API server, and the journeys `kind-revisions-cluster` and `kind-compare-cluster`. |

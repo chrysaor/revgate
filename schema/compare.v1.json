@@ -2,12 +2,12 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/chrysaor/revgate/blob/main/schema/compare.v1.json",
   "title": "revgate compare output",
-  "description": "The single JSON object that `revgate compare` writes to stdout. Exit codes: 0 pass, 1 regression, 3 inconclusive, 4 query_failed. Exit code 5 means that revgate could not write this object. A warning never changes the status or the exit code. With one --route, the object is the verdict of that route. With several, it holds the verdict of each route in `routes`, and its status is the worst status of the routes. With --max-p95-increase-pct, a compared route also judges its p95 latency, and its status is the worst status of its two checks; without it, no field about latency appears.",
+  "description": "The single JSON object that `revgate compare` writes to stdout. Exit codes: 0 pass, 1 regression, 3 inconclusive, 4 query_failed, 7 cluster_failed. Exit code 5 means that revgate could not write this object. A warning never changes the status or the exit code. With one --route, the object is the verdict of that route. With several, it holds the verdict of each route in `routes`, and its status is the worst status of the routes. With --max-p95-increase-pct, a compared route also judges its p95 latency, and its status is the worst status of its two checks; without it, no field about latency appears.",
   "type": "object",
   "required": ["schema_version", "status"],
   "properties": {
     "schema_version": { "const": 1 },
-    "status": { "enum": ["pass", "regression", "inconclusive", "query_failed"] }
+    "status": { "enum": ["pass", "regression", "inconclusive", "query_failed", "cluster_failed"] }
   },
   "oneOf": [
     {
@@ -41,7 +41,8 @@
         "latency": { "$ref": "#/$defs/latency" },
         "regressions": { "$ref": "#/$defs/regressions" },
         "warnings": { "$ref": "#/$defs/warnings" },
-        "evidence": { "$ref": "#/$defs/evidence" }
+        "evidence": { "$ref": "#/$defs/evidence" },
+        "cluster": { "$ref": "#/$defs/cluster" }
       },
       "dependentRequired": {
         "max_p95_increase_pct": ["latency"],
@@ -73,17 +74,18 @@
         "candidate": { "$ref": "#/$defs/tally" },
         "max_delta_pp": { "$ref": "#/$defs/max_delta_pp" },
         "max_p95_increase_pct": { "$ref": "#/$defs/max_p95_increase_pct" },
-        "evidence": { "$ref": "#/$defs/evidence" }
+        "evidence": { "$ref": "#/$defs/evidence" },
+        "cluster": { "$ref": "#/$defs/cluster" }
       }
     },
     {
-      "description": "The request to the trace store failed, answered with a non-2xx status, or returned rows that could not be parsed.",
+      "description": "query_failed: the request to the trace store failed, answered with a non-2xx status, or returned rows that could not be parsed. cluster_failed: in the Kubernetes mode, the kubeconfig could not be read, a Kubernetes API request failed or did not answer in time, the Deployment does not exist, a ReplicaSet of it could not be read, or, without --baseline and --candidate, the Deployment has no rollout in progress. The cluster is read before the store, so a cluster_failed report holds no verdict.",
       "type": "object",
       "required": ["schema_version", "status", "error"],
       "additionalProperties": false,
       "properties": {
         "schema_version": { "const": 1 },
-        "status": { "const": "query_failed" },
+        "status": { "enum": ["query_failed", "cluster_failed"] },
         "error": { "type": "string" }
       }
     },
@@ -158,7 +160,8 @@
               }
             ]
           }
-        }
+        },
+        "cluster": { "$ref": "#/$defs/cluster" }
       },
       "allOf": [
         {
@@ -184,6 +187,48 @@
     }
   ],
   "$defs": {
+    "cluster": {
+      "description": "Present only in the Kubernetes mode, --cluster or REVGATE_CLUSTER: the ReplicaSet of each side when the cluster was read, before the store.",
+      "type": "object",
+      "required": ["chose_revisions", "baseline", "candidate"],
+      "additionalProperties": false,
+      "properties": {
+        "chose_revisions": {
+          "description": "true when --baseline and --candidate were left out and the cluster chose them: the candidate is the ReplicaSet of the deployment.kubernetes.io/revision of the Deployment, and the baseline the ReplicaSet of the highest lower revision whose spec.replicas is above 0. false when both were given.",
+          "type": "boolean"
+        },
+        "baseline": { "$ref": "#/$defs/replica_set" },
+        "candidate": { "$ref": "#/$defs/replica_set" }
+      }
+    },
+    "replica_set": {
+      "description": "What the Kubernetes API reported about the ReplicaSet of the revision, or null when the Deployment has no ReplicaSet of it.",
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["revision", "replicas", "ready_replicas"],
+          "additionalProperties": false,
+          "properties": {
+            "revision": {
+              "description": "The deployment.kubernetes.io/revision annotation of the ReplicaSet.",
+              "type": "integer",
+              "minimum": 1
+            },
+            "replicas": {
+              "description": "spec.replicas: the Pods that the Deployment wants of this revision.",
+              "type": "integer",
+              "minimum": 0
+            },
+            "ready_replicas": {
+              "description": "status.readyReplicas: the Pods of this revision that are ready. 0 when the API leaves it out. With an inconclusive verdict, 0 tells a revision without a ready Pod from one that served too few requests of the run.",
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        },
+        { "type": "null" }
+      ]
+    },
     "route": {
       "description": "The SERVER span name of the route, `{method} {http.route}`, as given to --route.",
       "type": "string",

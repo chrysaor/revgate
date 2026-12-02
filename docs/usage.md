@@ -111,6 +111,30 @@ cargo install revgate --locked --features kubernetes
 - A build without the feature rejects `--cluster` and `REVGATE_CLUSTER` with exit code 2.
 - Without `--cluster`, no command reads the kubeconfig or contacts the cluster, in either build.
 
+### Judge the rollout in progress
+
+`compare --cluster` without `--baseline` and `--candidate` takes both from the Deployment. The candidate is the ReplicaSet of the revision of the Deployment, its `deployment.kubernetes.io/revision` annotation. The baseline is the ReplicaSet of the highest lower revision that still has replicas, such as the old ReplicaSet of a paused rollout:
+
+```sh
+revgate compare --cluster \
+	--namespace demo --deployment checkout \
+	--run-id smoke-42 --route 'GET /checkout' --expected-per-revision 100
+```
+
+stderr names the choice, `revgate: the rollout of Deployment checkout is at revision 3: baseline 64b8d95f77, candidate 75bc9649b6`, and the report adds the ReplicaSet of each side:
+
+```json
+"cluster": {
+	"chose_revisions": true,
+	"baseline": {"revision": 2, "replicas": 2, "ready_replicas": 2},
+	"candidate": {"revision": 3, "replicas": 1, "ready_replicas": 1}
+}
+```
+
+- A rollout that has finished has no baseline with replicas. revgate then says `no rollout is in progress`, with `"status":"cluster_failed"` and exit code 7, and does not query the store.
+- `--baseline` and `--candidate` given with `--cluster` win, and `chose_revisions` is `false`. A revision without a ReplicaSet has `null`.
+- With an `inconclusive` verdict, `ready_replicas` of 0 says that the revision had no ready Pod.
+
 ## Compare two revisions
 
 ```sh
