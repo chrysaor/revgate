@@ -1010,6 +1010,25 @@ mod properties {
         }
     }
 
+    fn route_names() -> impl Strategy<Value = Vec<String>> {
+        prop_oneof![0..=Routes::MAX + 2, Routes::MAX - 1..=Routes::MAX + 1]
+            .prop_flat_map(|count| proptest::collection::btree_set("\\PC{1,8}", count))
+            .prop_flat_map(|names| {
+                let count = names.len();
+                (
+                    Just(names.into_iter().collect::<Vec<String>>()),
+                    proptest::option::of(0..count.max(1)),
+                )
+            })
+            .prop_map(|(mut names, twice)| {
+                if let Some(again) = twice.and_then(|at| names.get(at).cloned()) {
+                    names.push(again);
+                }
+                names
+            })
+            .prop_shuffle()
+    }
+
     proptest! {
         #![proptest_config(config())]
 
@@ -1145,7 +1164,7 @@ mod properties {
 
         #[test]
         fn routes_are_accepted_exactly_when_there_are_1_to_32_distinct_ones(
-            names in proptest::collection::vec(prop_oneof!["GET /[a-c]", "\\PC{1,8}"], 0..40),
+            names in route_names(),
         ) {
             let given: Vec<Route> = names.iter().filter_map(|n| n.parse().ok()).collect();
             let distinct: BTreeSet<&str> = given.iter().map(Route::as_str).collect();
