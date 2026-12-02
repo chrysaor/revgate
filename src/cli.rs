@@ -1,6 +1,6 @@
 //! The argument boundary. Every value is parsed into a domain type here, once.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::num::NonZeroU64;
 use std::time::Duration;
 
@@ -18,6 +18,8 @@ use crate::domain::{
     Namespace, REVISION_ATTRIBUTE, RUN_ID_ATTRIBUTE, Revision, Route, Routes, RunId,
     STATUS_ATTRIBUTE, TraceId,
 };
+#[cfg(feature = "mcp")]
+use crate::mcp;
 use crate::report::text::{Rerun, StoreFlag};
 use crate::store::{
     CaCertificates, DoctorQuery, DurationColumn, RevisionQuery, SpanQuery, TraceQuery,
@@ -58,6 +60,9 @@ pub enum Command {
         #[arg(value_enum)]
         shell: CompletionShell,
     },
+    /// Serve compare, revisions, doctor, and trace as MCP tools over stdio, reading the store
+    /// that these flags name. Needs a build with the `mcp` feature.
+    Mcp(McpArgs),
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -184,7 +189,7 @@ pub enum StoreKind {
 
 /// Where the spans are read from, and which of their attributes hold the revision, the run
 /// ID, and the status.
-#[derive(Debug, Args)]
+#[derive(Debug, Clone, Args)]
 pub struct StoreArgs {
     /// The store of the spans.
     #[arg(long, env = "REVGATE_STORE", value_enum, default_value_t = StoreKind::Imbh)]
@@ -581,6 +586,13 @@ impl SendArgs {
     }
 }
 
+/// The flags of `mcp`: the trace store of every tool call, fixed when the server starts.
+#[derive(Debug, Args)]
+pub struct McpArgs {
+    #[command(flatten)]
+    pub store: StoreArgs,
+}
+
 const KUBERNETES: bool = cfg!(feature = "kubernetes");
 
 impl Command {
@@ -590,12 +602,13 @@ impl Command {
             Self::Revisions(args) => Some(&mut args.store),
             Self::Doctor(args) => Some(&mut args.store),
             Self::Trace(args) => Some(&mut args.store),
+            Self::Mcp(args) => Some(&mut args.store),
             Self::Send(_) | Self::Schema { .. } | Self::Completions { .. } => None,
         }
     }
 
     /// The `--output` of the command. `schema` and `completions` have none: they always print
-    /// the JSON Schema or the script.
+    /// the JSON Schema or the script. `mcp` has none: it writes MCP messages.
     pub fn output(&self) -> Option<OutputFormat> {
         match self {
             Self::Compare(args) => Some(args.output),
@@ -603,7 +616,7 @@ impl Command {
             Self::Doctor(args) => Some(args.output),
             Self::Trace(args) => Some(args.output),
             Self::Send(args) => Some(args.output),
-            Self::Schema { .. } | Self::Completions { .. } => None,
+            Self::Schema { .. } | Self::Completions { .. } | Self::Mcp(_) => None,
         }
     }
 
@@ -638,7 +651,9 @@ impl Command {
                 store: store(),
                 ..Rerun::default()
             },
-            Self::Send(_) | Self::Schema { .. } | Self::Completions { .. } => Rerun::default(),
+            Self::Send(_) | Self::Schema { .. } | Self::Completions { .. } | Self::Mcp(_) => {
+                Rerun::default()
+            }
         }
     }
 }
@@ -742,11 +757,17 @@ fn with_tips(mut error: clap::Error) -> clap::Error {
 impl Cli {
     /// Parses the process arguments, exiting with code 2 on any argument error.
     pub fn parse_args() -> Self {
-        let matches = Self::command()
-            .try_get_matches()
-            .unwrap_or_else(|error| with_tips(error).exit());
-        let mut cli = Self::from_arg_matches(&matches)
-            .unwrap_or_else(|error| error.format(&mut Self::command()).exit());
+        Self::parse_from_command(Self::command(), std::env::args_os())
+            .unwrap_or_else(|error| error.exit())
+    }
+
+    fn parse_from_command(
+        command: clap::Command,
+        args: impl IntoIterator<Item = impl Into<OsString> + Clone>,
+    ) -> Result<Self, clap::Error> {
+        let matches = command.try_get_matches_from(args).map_err(with_tips)?;
+        let mut cli =
+            Self::from_arg_matches(&matches).map_err(|error| error.format(&mut Self::command()))?;
         if let Some((_, sub)) = matches.subcommand() {
             cli.rerun = cli.command.rerun(sub);
         }
@@ -755,41 +776,131 @@ impl Cli {
         {
             match Login::from_env() {
                 Ok(login) => store.clickhouse_login = login,
-                Err(message) => Self::command()
-                    .error(ErrorKind::InvalidValue, message)
-                    .exit(),
+                Err(message) => {
+                    return Err(Self::command().error(ErrorKind::InvalidValue, message));
+                }
             }
         }
         if let Command::Revisions(args) = &cli.command {
             if args.cluster && !KUBERNETES {
-                Self::command()
-                    .error(
-                        ErrorKind::InvalidValue,
-                        "--cluster and REVGATE_CLUSTER need the Kubernetes mode: this build of revgate has no Kubernetes support",
-                    )
-                    .exit();
+                return Err(Self::command().error(
+                    ErrorKind::InvalidValue,
+                    "--cluster and REVGATE_CLUSTER need the Kubernetes mode: this build of revgate has no Kubernetes support",
+                ));
             }
             if args.kube_context.is_some() && !args.cluster {
-                Self::command()
-                    .error(
-                        ErrorKind::MissingRequiredArgument,
-                        "--kube-context needs --cluster or REVGATE_CLUSTER",
-                    )
-                    .exit();
+                return Err(Self::command().error(
+                    ErrorKind::MissingRequiredArgument,
+                    "--kube-context needs --cluster or REVGATE_CLUSTER",
+                ));
             }
         }
         if let Command::Compare(args) = &cli.command
             && args.baseline == args.candidate
         {
-            Self::command()
-                .error(
-                    ErrorKind::ArgumentConflict,
-                    "--baseline and --candidate must name different revisions",
-                )
-                .exit();
+            return Err(Self::command().error(
+                ErrorKind::ArgumentConflict,
+                "--baseline and --candidate must name different revisions",
+            ));
         }
-        cli
+        Ok(cli)
     }
+
+    /// Exits with code 2: this build has no MCP server.
+    #[cfg(not(feature = "mcp"))]
+    pub fn reject_mcp() -> ! {
+        Self::command()
+            .error(
+                ErrorKind::InvalidValue,
+                "revgate mcp needs the MCP server: this build of revgate has no MCP support",
+            )
+            .exit()
+    }
+
+    /// Parses the command line of a tool call as the process arguments are parsed, and puts
+    /// the store of the server in place of the store of the call. `REVGATE_CLUSTER` is not
+    /// read: the tools never use the Kubernetes mode. The error is the text that the command
+    /// prints, without color.
+    #[cfg(feature = "mcp")]
+    pub fn parse_tool_call(argv: &[String], store: &StoreArgs) -> Result<Command, String> {
+        let command = Self::command().mut_subcommand("revisions", |revisions| {
+            revisions.mut_arg("cluster", |cluster| cluster.env(None::<&'static str>))
+        });
+        let mut cli =
+            Self::parse_from_command(command, argv).map_err(|error| error.render().to_string())?;
+        if let Some(own) = cli.command.store_mut() {
+            *own = store.clone();
+        }
+        Ok(cli.command)
+    }
+}
+
+/// The arguments that the MCP server never offers in a tool, besides the store flags, which it
+/// fixes when it starts: the output format, which is always JSON, the Kubernetes mode, and the
+/// help.
+#[cfg(feature = "mcp")]
+const NOT_IN_TOOLS: [&str; 4] = ["output", "cluster", "kube_context", "help"];
+
+/// The tools of the MCP server, made from the subcommands of the same name: each flag that is
+/// shown in `--help` and not fixed by the server is an argument.
+#[cfg(feature = "mcp")]
+pub fn tools() -> Vec<mcp::Tool> {
+    let command = Cli::command();
+    let store = StoreArgs::augment_args(clap::Command::new("store"));
+    let owned: Vec<&str> = store
+        .get_arguments()
+        .map(|arg| arg.get_id().as_str())
+        .chain(NOT_IN_TOOLS)
+        .collect();
+    mcp::ToolName::ALL
+        .into_iter()
+        .filter_map(|name| {
+            let sub = command.find_subcommand(name.as_str())?;
+            let params = sub
+                .get_arguments()
+                .filter(|arg| !arg.is_hide_set() && !owned.contains(&arg.get_id().as_str()))
+                .filter_map(tool_param)
+                .collect();
+            Some(mcp::Tool {
+                name,
+                about: sub.get_about().map(ToString::to_string).unwrap_or_default(),
+                params,
+            })
+        })
+        .collect()
+}
+
+#[cfg(feature = "mcp")]
+fn tool_param(arg: &clap::Arg) -> Option<mcp::Param> {
+    let kind = match arg.get_action() {
+        ArgAction::Append => mcp::Kind::List,
+        ArgAction::Set
+            if arg.get_value_parser().type_id() == std::any::TypeId::of::<NonZeroU64>() =>
+        {
+            mcp::Kind::Count
+        }
+        ArgAction::Set => mcp::Kind::Text,
+        _ => return None,
+    };
+    let flag = arg.get_long().map(str::to_owned);
+    Some(mcp::Param {
+        name: flag
+            .as_deref()
+            .unwrap_or(arg.get_id().as_str())
+            .replace('-', "_"),
+        flag,
+        kind,
+        required: arg.is_required_set(),
+        description: arg
+            .get_long_help()
+            .or(arg.get_help())
+            .map(ToString::to_string)
+            .unwrap_or_default(),
+        default: arg
+            .get_default_values()
+            .first()
+            .map(|value| value.to_string_lossy().into_owned()),
+    })
 }
 
 #[cfg(test)]

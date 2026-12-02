@@ -335,6 +335,13 @@ pub struct Report {
     pub output: Output,
 }
 
+impl Report {
+    /// The report as one line of JSON: what the command prints with `--output json`.
+    pub fn json(&self) -> serde_json::Result<String> {
+        serde_json::to_string(&self.output)
+    }
+}
+
 fn tally_output(tally: &RevisionTally) -> TallyOutput {
     TallyOutput {
         revision: tally.revision.to_string(),

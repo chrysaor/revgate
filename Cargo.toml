@@ -25,6 +25,7 @@ clap_complete = "4.6"
 default = ["tls"]
 tls = ["ureq/rustls"]
 kubernetes = ["dep:kube", "dep:k8s-openapi", "dep:tokio"]
+mcp = []
 
 [lints.rust]
 unsafe_code = "forbid"

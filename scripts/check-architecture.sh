@@ -3,7 +3,7 @@ set -eu
 
 cd "$(dirname -- "$0")/.."
 
-core="src/domain.rs src/verdict.rs src/report.rs src/report/text.rs src/diagnosis.rs src/trace.rs src/send.rs"
+core="src/domain.rs src/verdict.rs src/report.rs src/report/text.rs src/diagnosis.rs src/trace.rs src/send.rs src/mcp.rs"
 fail=0
 
 report() {

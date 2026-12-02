@@ -503,6 +503,32 @@ revgate doctor \
 
 Print the JSON Schema of the output with `revgate schema doctor`. The same schema is in [`schema/doctor.v1.json`](schema/doctor.v1.json).
 
+## Serve the tools over MCP
+
+A build with the `mcp` feature serves `compare`, `revisions`, `doctor`, and `trace` as read-only MCP tools over stdio:
+
+```sh
+cargo install revgate --locked --features mcp
+```
+
+```json
+{
+	"mcpServers": {
+		"revgate": {
+			"command": "revgate",
+			"args": ["mcp", "--imbh-url", "http://imbh:4318"]
+		}
+	}
+}
+```
+
+- The flags of `revgate mcp` name the one store that every tool reads, with the same flags and environment variables as the commands. A tool cannot name another store, and the ClickHouse password comes only from `REVGATE_CLICKHOUSE_PASSWORD` of the server.
+- The arguments of each tool are the flags of its command, such as `route`, `baseline`, and `expected_per_revision`. The result is the JSON report of the command, as text and as `structuredContent`, with the schema of the command as its output schema.
+- `query_failed` is a tool error. A regression or an inconclusive verdict is an answer.
+- The server speaks MCP 2026-07-28 to a client that sends the version in `_meta`, and 2025-11-25 after `initialize`.
+
+[The design](docs/design.md#the-mcp-server) explains the choices.
+
 ## Limits
 
 - It compares HTTP 5xx responses, and the p95 latency with `--max-p95-increase-pct`. 4xx responses and gRPC status codes are not part of the verdict.
