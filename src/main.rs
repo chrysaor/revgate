@@ -29,6 +29,7 @@ use revgate::report::{
 use revgate::send::SendTally;
 use revgate::store::{self, TraceStore};
 use revgate::target;
+use revgate::tempo;
 use revgate::trace::TraceView;
 use revgate::verdict::judge_routes;
 
@@ -45,6 +46,12 @@ fn open(args: &StoreArgs) -> Box<dyn TraceStore> {
             args.clickhouse_table(),
             args.attributes(),
             args.clickhouse_login.clone(),
+        )),
+        StoreKind::Tempo => Box::new(tempo::Client::new(
+            &args.tempo_url,
+            args.tempo_ca_file.as_ref(),
+            args.attributes(),
+            args.tempo_window,
         )),
     }
 }

@@ -45,5 +45,6 @@ Each feature file starts with an H1 title and one paragraph that describes the b
 - [Query failures](./query-failures.md) covers exit code 4.
 - [Connect over TLS](./connect-over-tls.md) covers `https://`, `--imbh-ca-file`, and the build without TLS.
 - [Read the spans from ClickHouse](./read-from-clickhouse.md) covers `--store clickhouse`, the twin journeys against ClickHouse and the Collector, credentials, and the database and the table.
+- [Read the spans from Tempo](./read-from-tempo.md) covers `--store tempo`, the twin journeys against Tempo, the window, and the limit of live traces.
 - [Name the attributes](./name-the-attributes.md) covers `--revision-attribute`, `--run-id-attribute`, `--status-attribute`, the `attribute` of each `doctor` check, and the Collector of the kind journey `kind-collector`.
 - [Judge a rollout on a real cluster](./judge-a-rollout.md) covers the kind journeys: a real app, the Downward API, rolling updates, and a paused rollout.

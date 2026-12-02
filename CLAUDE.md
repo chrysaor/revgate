@@ -1,6 +1,6 @@
 # revgate
 
-A Rust CLI for agents. It compares the HTTP 5xx rate of two revisions of a Kubernetes Deployment from OpenTelemetry traces stored in IMBH or in the ClickHouse table of the OpenTelemetry Collector `clickhouse` exporter, and prints one JSON verdict. Public, dual-licensed `MIT OR Apache-2.0`. The design is in `docs/design.md`.
+A Rust CLI for agents. It compares the HTTP 5xx rate of two revisions of a Kubernetes Deployment from OpenTelemetry traces stored in IMBH, in the ClickHouse table of the OpenTelemetry Collector `clickhouse` exporter, or in Grafana Tempo, and prints one JSON verdict. Public, dual-licensed `MIT OR Apache-2.0`. The design is in `docs/design.md`.
 
 ## Direction
 
@@ -25,12 +25,13 @@ Light for those who want it light, and full support for MCP clients and automate
 `docs/architecture.md` explains the structure: a functional core and an imperative shell. `scripts/check-architecture.sh` enforces it.
 
 - The core is `src/domain.rs`, `src/verdict.rs`, `src/diagnosis.rs`, `src/report.rs`, `src/report/text.rs`, `src/trace.rs`, `src/send.rs`, and `src/mcp.rs`. It imports no shell module and does no I/O: no `clap`, no `ureq`, no `kube`, no `tokio`, no clock, no print macro.
-- The shell is `src/cli.rs`, `src/store.rs`, `src/rows.rs`, `src/imbh.rs`, `src/clickhouse.rs`, `src/cluster.rs`, `src/target.rs`, and `src/main.rs`.
+- The shell is `src/cli.rs`, `src/store.rs`, `src/rows.rs`, `src/imbh.rs`, `src/clickhouse.rs`, `src/tempo.rs`, `src/cluster.rs`, `src/target.rs`, and `src/main.rs`.
 - `src/cluster.rs` is the Kubernetes API boundary, built only with the `kubernetes` feature. It reads the Deployment and its ReplicaSets with two GET requests and turns them into domain types in one pure function. Without `--cluster` or `REVGATE_CLUSTER`, no code path reaches it.
 - `src/cli.rs` is the argument boundary. It parses and validates once and builds the types in `src/domain.rs`. Code past it does not validate again.
 - `src/store.rs` is the port to a trace store: the four queries and the `TraceStore` trait, with the HTTP call, the CA file, and the polling loop that both stores share. `src/rows.rs` turns the rows of every store into spans and counts each `(trace_id, span_id)` once.
 - `src/imbh.rs` is the IMBH adapter. It builds the SQL for `imbhd` and calls `POST /api/query`.
 - `src/clickhouse.rs` is the ClickHouse adapter. It builds constant SQL for the exporter table, sends every value as a `param_<name>` query parameter, and sends the user and the password from `REVGATE_CLICKHOUSE_USER` and `REVGATE_CLICKHOUSE_PASSWORD` in headers. The password never appears in a flag, a URL, stdout, stderr, or an error.
+- `src/tempo.rs` is the Tempo adapter. It builds one TraceQL search for `GET /api/search` with every value a quoted string, reads `GET /api/v2/traces/<id>` for `trace`, and turns both answers into the rows of `src/rows.rs`. An answer that Tempo may have cut is an error.
 - `src/target.rs` is the boundary to the app under test. `send` sends its requests there and reads the status and the `x-revgate-revision` header of each response.
 - `src/mcp.rs` is the MCP server as pure functions, built only with the `mcp` feature. `src/main.rs` reads the lines of stdin, and `src/cli.rs` builds the tools from the clap definition and parses each call with it.
 - `src/report.rs` owns the JSON output and the one mapping from status to exit code. `src/report/text.rs` renders the same report as text for a person.
@@ -46,11 +47,11 @@ Light for those who want it light, and full support for MCP clients and automate
 - Values from arguments reach SQL. The domain types restrict their characters. Do not build SQL from a raw string. For ClickHouse, the SQL is constant text and every value is a query parameter.
 - Text that the app under test wrote in a span is untrusted. Keep it inside JSON strings, or in the text of `src/report/text.rs`, bounded and with hidden characters replaced, as `src/trace.rs` does. Never print it to stderr or put it in an error message.
 
-## IMBH and ClickHouse facts are not guesses
+## IMBH, ClickHouse, and Tempo facts are not guesses
 
-- `docs/design.md` lists the IMBH facts and the ClickHouse facts that `scripts/verify all` confirms against a real `imbhd`, a real ClickHouse, and a real Collector. Do not add a branch for behavior you have not observed.
+- `docs/design.md` lists the IMBH, ClickHouse, and Tempo facts that `scripts/verify all` confirms against a real `imbhd`, a real ClickHouse, a real Tempo, and a real Collector. Do not add a branch for behavior you have not observed.
 - The IMBH documentation is not the source of truth. It does not list `json_get_num`, and `imbhd` 0.9.0 has it. Ask the server.
-- A change to the SQL or to row parsing is proven by `scripts/verify all`, not by the fake `imbhd`.
+- A change to the SQL, the TraceQL, or row parsing is proven by `scripts/verify all`, not by the fake `imbhd`.
 
 ## Verification
 

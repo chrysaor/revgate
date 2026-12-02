@@ -448,3 +448,26 @@ pub fn kubeconfig(name: &str, contexts: &[(&str, &str)], current: &str) -> PathB
     fs::write(&path, text).unwrap();
     path
 }
+
+impl FakeImbh {
+    pub fn get_requests(&self) -> Vec<(String, Vec<(String, String)>)> {
+        self.request_lines()
+            .iter()
+            .map(|line| {
+                let mut parts = line.split(' ');
+                assert_eq!(parts.next(), Some("GET"), "{line}");
+                let target = parts.next().unwrap();
+                let (path, query) = target.split_once('?').unwrap_or((target, ""));
+                let fields = query
+                    .split('&')
+                    .filter(|field| !field.is_empty())
+                    .map(|field| {
+                        let (key, value) = field.split_once('=').unwrap_or((field, ""));
+                        (percent_decode(key), percent_decode(value))
+                    })
+                    .collect();
+                (path.to_owned(), fields)
+            })
+            .collect()
+    }
+}

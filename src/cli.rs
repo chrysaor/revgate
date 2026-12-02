@@ -1,7 +1,9 @@
 //! The argument boundary. Every value is parsed into a domain type here, once.
 
 use std::ffi::{OsStr, OsString};
+use std::marker::PhantomData;
 use std::num::NonZeroU64;
+use std::str::FromStr;
 use std::time::Duration;
 
 use clap::builder::{FalseyValueParser, NonEmptyStringValueParser, StyledStr, TypedValueParser};
@@ -25,6 +27,7 @@ use crate::store::{
     CaCertificates, DoctorQuery, DurationColumn, RevisionQuery, SpanQuery, TraceQuery,
 };
 use crate::target::{Header, Plan, Url};
+use crate::tempo;
 
 #[derive(Debug, Parser)]
 #[command(name = "revgate", version, about)]
@@ -153,14 +156,17 @@ fn parse_imbh_url(value: &str) -> Result<String, String> {
 
 const DEFAULT_IMBH_URL: &str = "http://127.0.0.1:4318";
 const DEFAULT_CLICKHOUSE_URL: &str = "http://127.0.0.1:8123";
+const DEFAULT_TEMPO_URL: &str = "http://127.0.0.1:3200";
 
-/// Parses `--clickhouse-url` into a `clickhouse::Url` with an error that does not repeat the
-/// value, as the error of a `value_parser` function would.
+/// Parses the URL of a store, `--clickhouse-url` or `--tempo-url`, with an error that does not
+/// repeat the value, as the error of a `value_parser` function would.
 #[derive(Debug, Clone, Copy)]
-struct ClickHouseUrlParser;
+struct SecretUrlParser<T>(PhantomData<fn() -> T>);
 
-impl TypedValueParser for ClickHouseUrlParser {
-    type Value = clickhouse::Url;
+impl<T: FromStr<Err = &'static str> + Clone + Send + Sync + 'static> TypedValueParser
+    for SecretUrlParser<T>
+{
+    type Value = T;
 
     fn parse_ref(
         &self,
@@ -170,7 +176,7 @@ impl TypedValueParser for ClickHouseUrlParser {
     ) -> Result<Self::Value, clap::Error> {
         value
             .to_str()
-            .ok_or("ClickHouse URL is not UTF-8")
+            .ok_or("URL is not UTF-8")
             .and_then(str::parse)
             .map_err(|rule| {
                 clap::Error::raw(ErrorKind::InvalidValue, format!("{rule}\n")).with_cmd(cmd)
@@ -185,6 +191,8 @@ pub enum StoreKind {
     Imbh,
     /// The table of the OpenTelemetry Collector `clickhouse` exporter, at `--clickhouse-url`.
     Clickhouse,
+    /// Grafana Tempo, at `--tempo-url`.
+    Tempo,
 }
 
 /// Where the spans are read from, and which of their attributes hold the revision, the run
@@ -204,7 +212,7 @@ pub struct StoreArgs {
     /// Base URL of the ClickHouse HTTP interface, starting with `http://` or `https://`,
     /// without a user, a password, or a query. The user and the password come from
     /// `REVGATE_CLICKHOUSE_USER` and `REVGATE_CLICKHOUSE_PASSWORD` and travel in headers.
-    #[arg(long, env = "REVGATE_CLICKHOUSE_URL", value_name = "URL", default_value = DEFAULT_CLICKHOUSE_URL, value_parser = ClickHouseUrlParser)]
+    #[arg(long, env = "REVGATE_CLICKHOUSE_URL", value_name = "URL", default_value = DEFAULT_CLICKHOUSE_URL, value_parser = SecretUrlParser::<clickhouse::Url>(PhantomData))]
     pub clickhouse_url: clickhouse::Url,
     /// PEM file of the CA certificates that an `https://` ClickHouse must chain to, at most
     /// 1 MiB. They replace the Mozilla root certificates built into revgate.
@@ -228,6 +236,17 @@ pub struct StoreArgs {
     pub clickhouse_table: Identifier,
     #[arg(skip)]
     pub clickhouse_login: Login,
+    /// Base URL of the Tempo HTTP API, starting with `http://` or `https://`.
+    #[arg(long, env = "REVGATE_TEMPO_URL", value_name = "URL", default_value = DEFAULT_TEMPO_URL, value_parser = SecretUrlParser::<tempo::Url>(PhantomData))]
+    pub tempo_url: tempo::Url,
+    /// PEM file of the CA certificates that an `https://` Tempo must chain to, at most 1 MiB.
+    /// They replace the Mozilla root certificates built into revgate.
+    #[arg(long, env = "REVGATE_TEMPO_CA_FILE", value_name = "PATH", value_parser = CaCertificates::read)]
+    pub tempo_ca_file: Option<CaCertificates>,
+    /// How far back a Tempo search looks from now, at least 1s and at most 168h, the longest
+    /// search that Tempo takes.
+    #[arg(long, env = "REVGATE_TEMPO_WINDOW", value_name = "DURATION", default_value = "1h", value_parser = parse_tempo_window)]
+    pub tempo_window: Duration,
     /// Resource attribute that holds the revision of a span, such as the `pod-template-hash`
     /// label that the Collector `k8s_attributes` processor adds to the spans of a Pod.
     #[arg(long, env = "REVGATE_REVISION_ATTRIBUTE", value_name = "NAME", default_value = REVISION_ATTRIBUTE)]
@@ -301,6 +320,16 @@ fn parse_duration(value: &str) -> Result<Duration, String> {
         .and_then(|count| count.checked_mul(millis_per_unit))
         .map(Duration::from_millis)
         .ok_or_else(|| "duration is too large".to_owned())
+}
+
+const MAX_TEMPO_WINDOW: Duration = Duration::from_secs(168 * 3600);
+
+fn parse_tempo_window(value: &str) -> Result<Duration, String> {
+    match parse_duration(value)? {
+        d if d < Duration::from_secs(1) => Err("duration must be at least 1s".to_owned()),
+        d if d > MAX_TEMPO_WINDOW => Err("duration must be at most 168h".to_owned()),
+        d => Ok(d),
+    }
 }
 
 fn parse_timeout(value: &str) -> Result<Duration, String> {
@@ -660,7 +689,7 @@ impl Command {
 
 /// The flags of the trace store and of the attributes that it holds, as the argument ID and
 /// the flag.
-const STORE_FLAGS: [(&str, &str); 10] = [
+const STORE_FLAGS: [(&str, &str); 13] = [
     ("store", "--store"),
     ("imbh_url", "--imbh-url"),
     ("imbh_ca_file", "--imbh-ca-file"),
@@ -668,6 +697,9 @@ const STORE_FLAGS: [(&str, &str); 10] = [
     ("clickhouse_ca_file", "--clickhouse-ca-file"),
     ("clickhouse_database", "--clickhouse-database"),
     ("clickhouse_table", "--clickhouse-table"),
+    ("tempo_url", "--tempo-url"),
+    ("tempo_ca_file", "--tempo-ca-file"),
+    ("tempo_window", "--tempo-window"),
     ("revision_attribute", "--revision-attribute"),
     ("run_id_attribute", "--run-id-attribute"),
     ("status_attribute", "--status-attribute"),

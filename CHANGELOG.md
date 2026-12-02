@@ -4,6 +4,11 @@ This file lists the notable changes in each release. The format follows [Keep a 
 
 ## Unreleased
 
+### Added
+
+- `--store tempo` reads the spans of `compare`, `revisions`, `doctor`, and `trace` from Grafana Tempo at `--tempo-url`, with `--tempo-ca-file` for an `https://` Tempo and `--tempo-window`, one hour by default and at most 168 hours, as the time range of each search. The first three commands send one TraceQL search with `select` to `/api/search`, every value a quoted string, and `trace` reads `/api/v2/traces/<id>`. The output, the schemas, the verdicts, and the exit codes do not change. An answer that Tempo may have cut, with 100000 traces or a trace with more matching spans than it shows, fails with `query_failed`, and `doctor` marks it `truncated`. A `--tempo-url` with a user, a password, a query, or a fragment is an argument error that does not repeat the URL. A status recorded as a string has no value in a Tempo search, so record it as an integer. The feature adds no crate.
+- `scripts/verify all` starts Tempo 3.1.1 behind the Collector and runs every journey of `compare`, `revisions`, `doctor`, `trace`, and the MCP server against it as a `tempo-` twin of the `imbhd` journey.
+
 ## 0.5.0 - 2026-12-02
 
 ### Added

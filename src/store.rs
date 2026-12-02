@@ -212,12 +212,39 @@ pub(crate) fn send(
     body: &str,
     timeout: Duration,
 ) -> Result<String, QueryError> {
-    let mut response = request
+    let response = request
         .config()
         .timeout_global(Some(timeout))
         .build()
         .send(body)
         .map_err(|e| QueryError::transport(format!("{store} request to {url} failed"), &e))?;
+    answer(store, url, response)
+}
+
+/// Sends one GET to `url` as `send` does. A 404 answer is `None`.
+pub(crate) fn get(
+    store: &str,
+    url: &str,
+    request: ureq::RequestBuilder<ureq::typestate::WithoutBody>,
+    timeout: Duration,
+) -> Result<Option<String>, QueryError> {
+    let response = request
+        .config()
+        .timeout_global(Some(timeout))
+        .build()
+        .call()
+        .map_err(|e| QueryError::transport(format!("{store} request to {url} failed"), &e))?;
+    if response.status() == ureq::http::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    answer(store, url, response).map(Some)
+}
+
+fn answer(
+    store: &str,
+    url: &str,
+    mut response: ureq::http::Response<ureq::Body>,
+) -> Result<String, QueryError> {
     let status = response.status();
     let text = response
         .body_mut()
