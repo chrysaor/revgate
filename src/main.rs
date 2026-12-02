@@ -253,6 +253,7 @@ fn encode(
 ) -> (serde_json::Result<String>, u8) {
     let text = match rendering {
         Some(Rendering::Text { color }) => Ok(report::text::render(&report, rerun, color)),
+        Some(Rendering::Markdown) => Ok(report::text::markdown(&report, rerun)),
         Some(Rendering::Json) | None => report.json(),
     };
     (text, report.status.exit_code())

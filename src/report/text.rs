@@ -63,6 +63,19 @@ pub fn render(report: &Report, rerun: &Rerun, color: bool) -> String {
     page.finish(color)
 }
 
+/// Draws a report as Markdown for a CI summary or a pull request comment: the status word in
+/// bold, then the text without color in a code fence. The fence is longer than every run of
+/// backticks in the text, so no value closes it, and Markdown renders nothing inside it.
+pub fn markdown(report: &Report, rerun: &Rerun) -> String {
+    let text = render(report, rerun, false);
+    let longest = text.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+    let fence = "`".repeat(longest.max(2) + 1);
+    format!(
+        "**{}**\n\n{fence}text\n{text}\n{fence}",
+        status_word(report.status)
+    )
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tone {
     Good,
@@ -2476,6 +2489,32 @@ mod tests {
         assert_eq!(quote("it's"), r"'it'\''s'");
         assert_eq!(quote("$HOME"), "'$HOME'");
     }
+
+    #[test]
+    fn markdown_puts_the_status_in_bold_over_the_text_without_color_in_a_code_fence() {
+        let report = trace_report();
+        let text = render(&report, &rerun(), false);
+        assert_eq!(
+            markdown(&report, &rerun()),
+            format!("**OK**\n\n```text\n{text}\n```")
+        );
+        let failed = report::query_failed("imbhd answered 503");
+        let text = render(&failed, &rerun(), false);
+        assert_eq!(
+            markdown(&failed, &rerun()),
+            format!("**QUERY FAILED**\n\n```text\n{text}\n```")
+        );
+    }
+
+    #[test]
+    fn the_fence_is_longer_than_every_run_of_backticks_in_the_text() {
+        let failed = report::query_failed("a ```` b ` c");
+        let text = render(&failed, &rerun(), false);
+        assert_eq!(
+            markdown(&failed, &rerun()),
+            format!("**QUERY FAILED**\n\n`````text\n{text}\n`````")
+        );
+    }
 }
 
 #[cfg(test)]
@@ -2640,6 +2679,31 @@ mod properties {
             prop_assert_eq!(plain.lines().any(|l| l == below), warned("allowance_below_resolution"));
             prop_assert_eq!(plain.lines().any(|l| l == chance), warned("allowance_within_chance"));
             prop_assert_eq!(plain.matches("warning").count(), json["warnings"].as_array().unwrap().len());
+        }
+
+        #[test]
+        fn no_text_that_the_app_wrote_closes_the_code_fence_of_the_markdown(
+            spans in trace_spans(70),
+            error in prop_oneof![hostile_text(), "[`a\n ]{0,40}"],
+            rerun in rerun(),
+        ) {
+            let trace = report::trace(&TraceView::from_spans(
+                "0123456789abcdef0123456789abcdef".parse().unwrap(),
+                spans,
+            ));
+            for report in [trace, report::query_failed(&error), report::cluster_failed(&error)] {
+                let plain = render(&report, &rerun, false);
+                let shown = markdown(&report, &rerun);
+                let mut lines = shown.lines();
+                let status = lines.next().unwrap();
+                prop_assert_eq!(status, format!("**{}**", status_word(report.status)));
+                prop_assert_eq!(lines.next(), Some(""));
+                let open = lines.next().unwrap();
+                let fence = open.strip_suffix("text").unwrap();
+                prop_assert!(fence.len() >= 3 && fence.chars().all(|c| c == '`'), "{:?}", open);
+                prop_assert!(!plain.contains(fence), "{:?} in {:?}", fence, plain);
+                prop_assert_eq!(&shown, &format!("{status}\n\n{open}\n{plain}\n{fence}"));
+            }
         }
 
         #[test]

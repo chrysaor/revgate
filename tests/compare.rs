@@ -1419,6 +1419,33 @@ mod text {
         shown.strip_suffix(" pp").unwrap().parse().unwrap()
     }
 
+    fn without_output(args: &[String]) -> Vec<String> {
+        let mut args = args.to_vec();
+        if let Some(at) = args.iter().position(|a| a == "--output") {
+            args.drain(at..at + 2);
+        }
+        args
+    }
+
+    #[test]
+    fn markdown_wraps_the_text_under_the_status_with_the_exit_code_of_the_json() {
+        let mut spans = rows(BASELINE, 100, |i| i < 2);
+        spans.extend(rows(CANDIDATE, 100, |i| i % 10 == 7));
+        let imbh = FakeImbh::serving(spans);
+        let args = base_args(Some(&imbh.url));
+        let (output, _, text) = both(&args, &[]);
+        for markdown in [
+            run_with_env(&with_output(&args, "markdown"), &[]),
+            run_with_env(&without_output(&args), &[("REVGATE_OUTPUT", "markdown")]),
+        ] {
+            assert_eq!(markdown.status.code(), output.status.code());
+            assert_eq!(
+                String::from_utf8(markdown.stdout).unwrap(),
+                format!("**REGRESSION**\n\n```text\n{text}```\n")
+            );
+        }
+    }
+
     #[test]
     fn a_regression_shows_every_value_of_the_json_and_the_trace_command_of_its_evidence() {
         let mut spans = rows(BASELINE, 100, |i| i < 2);

@@ -264,6 +264,16 @@ The action of this repository installs revgate 0.4.0, checks the SHA-256 of the 
 - The runner must be Linux on x86-64 or ARM64 with glibc 2.34 or later, such as `ubuntu-22.04` and later, or macOS on Apple silicon. Any other runner fails with a message that names its platform.
 - The log shows the command line and the report. Text from the app or the store in it cannot issue a workflow command. [The design](design.md#the-github-action) explains why.
 
+## Write the report as Markdown
+
+`--output markdown`, or `REVGATE_OUTPUT=markdown`, writes the status word in bold and then the text of the report in a code fence, for the summary of a CI job or a comment on a pull request. The exit code is the one of the JSON. Nothing that the app or the store wrote renders as Markdown, because it stays inside the fence.
+
+```sh
+revgate compare --namespace demo --deployment checkout --run-id smoke-42 --route 'GET /checkout' \
+	--baseline 64b8d95f77 --candidate 75bc9649b6 --expected-per-revision 100 \
+	--output markdown >>"$GITHUB_STEP_SUMMARY"
+```
+
 ## Read the spans from ClickHouse
 
 When the OpenTelemetry Collector exports your traces to ClickHouse with the `clickhouse` exporter of the contrib distribution, `compare`, `revisions`, `doctor`, and `trace` read them there with `--store clickhouse`. The output, the verdict, and the exit codes do not change.

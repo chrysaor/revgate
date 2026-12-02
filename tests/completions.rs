@@ -121,7 +121,7 @@ fn the_cli_has_the_commands_flags_and_values_that_the_scripts_are_checked_agains
     assert!(longs.contains("route") && longs.contains("run-id-attribute"));
     assert!(longs.contains("poll-interval"), "{longs:?}");
     let output = compare.flags.iter().find(|f| f.long == "output").unwrap();
-    assert_eq!(output.values, set(&["auto", "json", "text"]));
+    assert_eq!(output.values, set(&["auto", "json", "markdown", "text"]));
     let completions = subcommands()
         .into_iter()
         .find(|c| c.name == "completions")
@@ -262,7 +262,7 @@ fn bash_offers_every_command_and_the_flags_and_values_of_each() {
 fn the_script_is_the_same_whatever_the_output_variable_and_the_terminal() {
     for shell in SHELLS {
         let piped = script(shell);
-        for format in ["json", "text", "auto"] {
+        for format in ["json", "text", "markdown", "auto"] {
             let output = completions(&[shell], &[("REVGATE_OUTPUT", format)]);
             assert_eq!(output.status.code(), Some(0));
             assert_eq!(String::from_utf8(output.stdout).unwrap(), piped);
