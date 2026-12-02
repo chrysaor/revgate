@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/chrysaor/revgate/blob/main/schema/compare.v1.json",
   "title": "revgate compare output",
-  "description": "The single JSON object that `revgate compare` writes to stdout. Exit codes: 0 pass, 1 regression, 3 inconclusive, 4 query_failed, 7 cluster_failed. Exit code 5 means that revgate could not write this object. A warning never changes the status or the exit code. With one --route, the object is the verdict of that route. With several, it holds the verdict of each route in `routes`, and its status is the worst status of the routes. With --max-p95-increase-pct, a compared route also judges its p95 latency, and its status is the worst status of its two checks; without it, no field about latency appears.",
+  "description": "The single JSON object that `revgate compare` and `revgate gate` write to stdout. The report of gate adds `gate` to a verdict, and an error while gate writes the Deployment is cluster_failed. Exit codes: 0 pass, 1 regression, 3 inconclusive, 4 query_failed, 7 cluster_failed. Exit code 5 means that revgate could not write this object. A warning never changes the status or the exit code. With one --route, the object is the verdict of that route. With several, it holds the verdict of each route in `routes`, and its status is the worst status of the routes. With --max-p95-increase-pct, a compared route also judges its p95 latency, and its status is the worst status of its two checks; without it, no field about latency appears.",
   "type": "object",
   "required": ["schema_version", "status"],
   "properties": {
@@ -42,7 +42,8 @@
         "regressions": { "$ref": "#/$defs/regressions" },
         "warnings": { "$ref": "#/$defs/warnings" },
         "evidence": { "$ref": "#/$defs/evidence" },
-        "cluster": { "$ref": "#/$defs/cluster" }
+        "cluster": { "$ref": "#/$defs/cluster" },
+        "gate": { "$ref": "#/$defs/gate" }
       },
       "dependentRequired": {
         "max_p95_increase_pct": ["latency"],
@@ -75,7 +76,8 @@
         "max_delta_pp": { "$ref": "#/$defs/max_delta_pp" },
         "max_p95_increase_pct": { "$ref": "#/$defs/max_p95_increase_pct" },
         "evidence": { "$ref": "#/$defs/evidence" },
-        "cluster": { "$ref": "#/$defs/cluster" }
+        "cluster": { "$ref": "#/$defs/cluster" },
+        "gate": { "$ref": "#/$defs/gate" }
       }
     },
     {
@@ -161,7 +163,8 @@
             ]
           }
         },
-        "cluster": { "$ref": "#/$defs/cluster" }
+        "cluster": { "$ref": "#/$defs/cluster" },
+        "gate": { "$ref": "#/$defs/gate" }
       },
       "allOf": [
         {
@@ -187,6 +190,30 @@
     }
   ],
   "$defs": {
+    "gate": {
+      "description": "Present only in the report of revgate gate: the action after the verdict, and the test requests that gate sent to the Service before compare. The Deployment changed only when applied is true.",
+      "type": "object",
+      "required": ["action", "dry_run", "applied", "requests"],
+      "additionalProperties": false,
+      "properties": {
+        "action": {
+          "description": "resume on pass: spec.paused is set to false. undo on regression: spec.template is set to the Pod template of the baseline ReplicaSet, without its pod-template-hash label, and spec.paused to false. none on any other status.",
+          "enum": ["resume", "undo", "none"]
+        },
+        "dry_run": { "description": "true with --dry-run, which writes nothing.", "type": "boolean" },
+        "applied": { "description": "true when gate wrote the action to the Deployment.", "type": "boolean" },
+        "requests": {
+          "type": "object",
+          "required": ["requested", "sent", "answered"],
+          "additionalProperties": false,
+          "properties": {
+            "requested": { "type": "integer", "minimum": 1 },
+            "sent": { "type": "integer", "minimum": 0 },
+            "answered": { "type": "integer", "minimum": 0 }
+          }
+        }
+      }
+    },
     "cluster": {
       "description": "Present only in the Kubernetes mode, --cluster or REVGATE_CLUSTER: the ReplicaSet of each side when the cluster was read, before the store.",
       "type": "object",

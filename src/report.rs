@@ -8,8 +8,8 @@ use serde::Serialize;
 
 use crate::diagnosis::{Check, Diagnosis};
 use crate::domain::{
-    AttributeNames, ClusterSides, ClusterView, MaxDeltaPp, MaxP95IncreasePct, ReplicaSetState,
-    RevisionSummary, RevisionTally, RunId,
+    AttributeNames, ClusterSides, ClusterView, GateAction, GateRun, MaxDeltaPp, MaxP95IncreasePct,
+    ReplicaSetState, RevisionSummary, RevisionTally, RunId,
 };
 use crate::send::SendTally;
 use crate::trace::{SpanKind, SpanStatus, TraceView};
@@ -170,6 +170,32 @@ pub struct CompareOutput {
     evidence: Vec<EvidenceOutput>,
     #[serde(skip_serializing_if = "Option::is_none")]
     cluster: Option<Box<ClusterSidesOutput>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    gate: Option<Box<GateOutput>>,
+}
+
+/// What `gate` did after the verdict, and the test requests it sent.
+#[derive(Debug, Serialize)]
+pub struct GateOutput {
+    action: GateActionOutput,
+    dry_run: bool,
+    applied: bool,
+    requests: RequestsOutput,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum GateActionOutput {
+    Resume,
+    Undo,
+    None,
+}
+
+#[derive(Debug, Serialize)]
+struct RequestsOutput {
+    requested: u64,
+    sent: u64,
+    answered: u64,
 }
 
 /// The ReplicaSet of each side of `compare` in the Kubernetes mode, and whether the cluster
@@ -214,6 +240,8 @@ pub struct RoutesOutput {
     routes: Vec<RouteOutput>,
     #[serde(skip_serializing_if = "Option::is_none")]
     cluster: Option<ClusterSidesOutput>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    gate: Option<Box<GateOutput>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -362,6 +390,41 @@ impl Report {
         match &mut self.output {
             Output::Compare(compare) => compare.cluster = output.map(Box::new),
             Output::Routes(routes) => routes.cluster = output,
+            _ => {}
+        }
+        self
+    }
+
+    /// What `gate` does after this verdict: resume on `pass`, undo on `regression`, and
+    /// nothing on any other status.
+    pub fn gate_action(&self) -> GateAction {
+        match self.status {
+            Status::Pass => GateAction::Resume,
+            Status::Regression => GateAction::Undo,
+            _ => GateAction::Nothing,
+        }
+    }
+
+    /// The report of `compare` with what `gate` did. Another report is left as it is.
+    #[must_use]
+    pub fn with_gate(mut self, run: GateRun) -> Self {
+        let output = GateOutput {
+            action: match run.action {
+                GateAction::Resume => GateActionOutput::Resume,
+                GateAction::Undo => GateActionOutput::Undo,
+                GateAction::Nothing => GateActionOutput::None,
+            },
+            dry_run: run.dry_run,
+            applied: run.applied,
+            requests: RequestsOutput {
+                requested: run.requested,
+                sent: run.sent,
+                answered: run.answered,
+            },
+        };
+        match &mut self.output {
+            Output::Compare(compare) => compare.gate = Some(Box::new(output)),
+            Output::Routes(routes) => routes.gate = Some(Box::new(output)),
             _ => {}
         }
         self
@@ -531,6 +594,7 @@ fn one_route(
             latency,
             evidence: evidence_output(evidence),
             cluster: None,
+            gate: None,
         }),
     }
 }
@@ -583,6 +647,7 @@ pub fn compare(
             max_p95_increase_pct: max_p95_increase_pct.map(MaxP95IncreasePct::nearest_f64),
             routes: judged.iter().map(route_output).collect(),
             cluster: None,
+            gate: None,
         }),
     }
 }

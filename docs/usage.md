@@ -135,6 +135,42 @@ stderr names the choice, `revgate: the rollout of Deployment checkout is at revi
 - `--baseline` and `--candidate` given with `--cluster` win, and `chose_revisions` is `false`. A revision without a ReplicaSet has `null`.
 - With an `inconclusive` verdict, `ready_replicas` of 0 says that the revision had no ready Pod.
 
+## Gate the rollout in progress
+
+`revgate gate`, in a build with the `kubernetes` feature, runs the whole check of a paused rollout and acts on the verdict. It reads the Deployment and picks both revisions as `compare --cluster` does, sends `--count` test requests with the run ID to the Service at `--url`, runs `compare`, and then:
+
+| Verdict | What `gate` writes to the Deployment | Exit code |
+| --- | --- | --- |
+| `pass` | `spec.paused: false`, so the rollout goes on. | 0 |
+| `regression` | The Pod template of the baseline ReplicaSet, without its `pod-template-hash` label, and `spec.paused: false`, as `kubectl rollout undo` does. | 1 |
+| `inconclusive` | Nothing. The rollout stays as it is for a person. | 3 |
+| `query_failed` | Nothing. | 4 |
+
+```sh
+revgate gate \
+	--namespace demo --deployment checkout --route 'GET /checkout' \
+	--url 'http://checkout.demo/checkout?i=5' --count 200 --concurrency 4 \
+	--run-id smoke-42 --expected-per-revision 20 --max-delta-pp 5 --timeout 2m
+```
+
+The report is the report of `compare` with `cluster` and one more object:
+
+```json
+"gate": {
+	"action": "undo",
+	"dry_run": false,
+	"applied": true,
+	"requests": {"requested": 200, "sent": 200, "answered": 200}
+}
+```
+
+- The Deployment changed only when `applied` is `true`. `--dry-run` judges the same way and names the action in `action` and on stderr, `revgate: dry run: would undo the rollout of Deployment checkout to revision 14 (544595747f)`, and writes nothing.
+- The requests stop at half of `--timeout`, `compare` polls until nine tenths, and the write uses the rest.
+- Before it writes, `gate` reads the Deployment again. When its `metadata.generation` changed since the first read, someone changed its spec while `gate` judged it, and `gate` writes nothing. The write is one `PUT` that carries the `resourceVersion` it read, so the API server refuses it when the Deployment changed in between. Both are `cluster_failed` with exit code 7, and the error names the verdict, such as `the verdict is pass, but revgate did not resume the rollout: Deployment checkout changed while revgate judged it, from generation 4 to 5`.
+- A finished rollout, with no lower ReplicaSet that has replicas, is `cluster_failed` before any request is sent.
+- `gate` does not pause a rollout or hold new Pods. Start the rollout so that it stops with both revisions serving, as [Gate a rollout](rollouts.md) shows, and run `gate` then.
+- `gate` needs `get` and `update` on `deployments` and `list` on `replicasets` in the namespace, and nothing else. [`examples/rollout/gate-rbac.yaml`](../examples/rollout/gate-rbac.yaml) is that Role with a ServiceAccount and a RoleBinding. The MCP server does not offer `gate`.
+
 ## Compare two revisions
 
 ```sh

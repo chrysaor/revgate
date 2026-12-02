@@ -11,10 +11,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::{
     CheckOutcome, CheckOutput, ClusterRevisionsOutput, ClusterSidesOutput, CompareOutput,
-    DoctorOutput, EvidenceOutput, FailureOutput, LatencyChecks, NotFoundOutput, Output,
-    RegressionOutput, ReplicaSetOutput, Report, ResolutionOutput, RevisionOutput, RevisionsOutput,
-    RouteOutput, RoutesOutput, SendOutput, SpanOutput, Status, TallyOutput, TraceOutput,
-    WarningOutput,
+    DoctorOutput, EvidenceOutput, FailureOutput, GateActionOutput, GateOutput, LatencyChecks,
+    NotFoundOutput, Output, RegressionOutput, ReplicaSetOutput, Report, ResolutionOutput,
+    RevisionOutput, RevisionsOutput, RouteOutput, RoutesOutput, SendOutput, SpanOutput, Status,
+    TallyOutput, TraceOutput, WarningOutput,
 };
 use crate::domain::{DeploymentName, Namespace, Route, RunId};
 use crate::trace::clean;
@@ -380,6 +380,7 @@ struct Judged<'a> {
     latency: Option<&'a LatencyChecks>,
     evidence: &'a [EvidenceOutput],
     cluster: Option<&'a ClusterSidesOutput>,
+    gate: Option<&'a GateOutput>,
 }
 
 fn compare(page: &mut Page, output: &CompareOutput) {
@@ -397,6 +398,7 @@ fn compare(page: &mut Page, output: &CompareOutput) {
             latency: output.latency.as_ref(),
             evidence: &output.evidence,
             cluster: output.cluster.as_deref(),
+            gate: output.gate.as_deref(),
         },
     );
 }
@@ -427,6 +429,25 @@ fn cluster_facts(cluster: &ClusterSidesOutput) -> Vec<Vec<Cell>> {
                 side("candidate", cluster.candidate.as_ref())
             )),
         ],
+    ]
+}
+
+/// What `gate` did after the verdict, and the test requests it sent.
+fn gate_fact(gate: &GateOutput) -> Vec<Cell> {
+    let action = match (gate.action, gate.dry_run) {
+        (GateActionOutput::None, _) => "left the rollout as it is",
+        (GateActionOutput::Resume, true) => "would resume the rollout (dry run)",
+        (GateActionOutput::Undo, true) => "would undo the rollout to the baseline (dry run)",
+        (GateActionOutput::Resume, false) => "resumed the rollout",
+        (GateActionOutput::Undo, false) => "undid the rollout to the baseline",
+    };
+    let requests = &gate.requests;
+    vec![
+        left("gate"),
+        left(format!(
+            "{action}; sent {} of {} requests, {} answered",
+            requests.sent, requests.requested, requests.answered
+        )),
     ]
 }
 
@@ -563,6 +584,9 @@ fn judged(page: &mut Page, output: &Judged<'_>) {
     if let Some(cluster) = output.cluster {
         facts.extend(cluster_facts(cluster));
     }
+    if let Some(gate) = output.gate {
+        facts.push(gate_fact(gate));
+    }
     page.table("  ", facts);
     let warnings = output.resolution.iter().flat_map(|r| &r.warnings);
     for (index, warning) in warnings.enumerate() {
@@ -650,9 +674,15 @@ fn routes(page: &mut Page, output: &RoutesOutput) {
         row
     }));
     page.table("  ", rows);
-    if let Some(cluster) = &output.cluster {
+    let mut facts = output
+        .cluster
+        .as_ref()
+        .map(cluster_facts)
+        .unwrap_or_default();
+    facts.extend(output.gate.as_deref().map(gate_fact));
+    if !facts.is_empty() {
         page.blank();
-        page.table("  ", cluster_facts(cluster));
+        page.table("  ", facts);
     }
     for route in order {
         page.blank();
@@ -672,6 +702,7 @@ fn routes(page: &mut Page, output: &RoutesOutput) {
                 latency: route.latency.as_ref(),
                 evidence: &route.evidence,
                 cluster: None,
+                gate: None,
             },
         );
         page.lines.extend(block.lines.into_iter().map(|line| {
