@@ -109,6 +109,9 @@ pub enum OutputFormat {
     Json,
     /// Lines for a person to read, with the commands to run next.
     Text,
+    /// The text in a Markdown code block under the status in bold, for a CI summary or a pull
+    /// request comment.
+    Markdown,
 }
 
 impl OutputFormat {
@@ -121,6 +124,7 @@ impl OutputFormat {
         match self {
             OutputFormat::Json => Rendering::Json,
             OutputFormat::Text => text,
+            OutputFormat::Markdown => Rendering::Markdown,
             OutputFormat::Auto if terminal => text,
             OutputFormat::Auto => Rendering::Json,
         }
@@ -132,6 +136,7 @@ impl OutputFormat {
 pub enum Rendering {
     Json,
     Text { color: bool },
+    Markdown,
 }
 
 #[cfg(feature = "tls")]
@@ -984,6 +989,8 @@ mod tests {
             (OutputFormat::Text, false, true, text(false)),
             (OutputFormat::Json, true, true, Rendering::Json),
             (OutputFormat::Json, false, false, Rendering::Json),
+            (OutputFormat::Markdown, true, true, Rendering::Markdown),
+            (OutputFormat::Markdown, false, false, Rendering::Markdown),
         ] {
             assert_eq!(
                 format.rendering(terminal, allowed),

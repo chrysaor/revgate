@@ -38,7 +38,7 @@ next
   revgate trace 14d54121a7942cd3b06a37162e22147e --imbh-url http://127.0.0.1:31461
 ```
 
-The first line is progress on stderr. A pipe, a file, or an agent gets the same report as one JSON object, and `--output json` or `--output text` chooses one. The status word and the word `warning` are colored on a terminal, unless `NO_COLOR` is set.
+The first line is progress on stderr. A pipe, a file, or an agent gets the same report as one JSON object, and `--output json` or `--output text` chooses one. `--output markdown` puts the text in a code block for a CI summary or a pull request comment. The status word and the word `warning` are colored on a terminal, unless `NO_COLOR` is set.
 
 The warning says that 100 requests per revision are too few to tell a rise of 5 points from chance. It does not change the verdict or the exit code. [How many requests](docs/usage.md#how-many-requests) shows how many are enough.
 

@@ -15,6 +15,7 @@ A person who runs `revgate compare`, `revisions`, `doctor`, `trace`, or `send` a
 ## How to get to it (user POV)
 
 - Run any of the five commands in a terminal, or add `--output text` to write the text into a pipe or a file without color.
+- Add `--output markdown` to get the same text in a code fence under the status in bold. `cargo test markdown` holds it: the fence is never closed by a value, and the text inside equals `--output text`.
 
 ## Driving it with scripts/verify
 
