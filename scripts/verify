@@ -31,11 +31,17 @@ writer=revgate_writer
 reader=revgate_reader
 clickhouse_target="$clickhouse_url"
 password_file="$clickhouse_dir/reader-password"
+tempo_image="${REVGATE_VERIFY_TEMPO_IMAGE:-grafana/tempo:3.1.1}"
+tempo_port="${REVGATE_VERIFY_TEMPO_PORT:-$((port + 6))}"
+tempo_url="http://127.0.0.1:$tempo_port"
+tempo="$name-tempo"
+tempo_dir=".verify/$name-tempo"
 twins=1
 bin=target/debug/revgate
 mcp_bin=target/mcp/debug/revgate
 unset REVGATE_IMBH_CA_FILE REVGATE_STORE REVGATE_CLICKHOUSE_URL REVGATE_CLICKHOUSE_CA_FILE \
-	REVGATE_CLICKHOUSE_DATABASE REVGATE_CLICKHOUSE_TABLE REVGATE_CLICKHOUSE_USER REVGATE_CLICKHOUSE_PASSWORD
+	REVGATE_CLICKHOUSE_DATABASE REVGATE_CLICKHOUSE_TABLE REVGATE_CLICKHOUSE_USER REVGATE_CLICKHOUSE_PASSWORD \
+	REVGATE_TEMPO_URL REVGATE_TEMPO_CA_FILE REVGATE_TEMPO_WINDOW
 
 usage() {
 	cat <<EOF
@@ -129,12 +135,80 @@ exporters:
     username: $writer
     password: $(cat "$clickhouse_dir/writer-password")
     timeout: 5s
+  otlp_http/tempo:
+    endpoint: http://$tempo:4318
 service:
   pipelines:
     traces:
       receivers: [otlp]
-      exporters: [clickhouse]
+      exporters: [clickhouse, otlp_http/tempo]
 EOF
+}
+
+tempo_config() {
+	cat <<EOF
+stream_over_http_enabled: true
+server:
+  http_listen_port: 3200
+  log_level: warn
+distributor:
+  receivers:
+    otlp:
+      protocols:
+        http:
+          endpoint: 0.0.0.0:4318
+storage:
+  trace:
+    backend: local
+    wal:
+      path: /var/tempo/wal
+    local:
+      path: /var/tempo/blocks
+usage_report:
+  reporting_enabled: false
+overrides:
+  defaults:
+    ingestion:
+      max_traces_per_user: 0
+      rate_limit_bytes: 1000000000
+      burst_size_bytes: 1000000000
+EOF
+}
+
+tempo_spans() {
+	now="$(date +%s)"
+	curl --silent --fail --max-time 5 --get "$tempo_url/api/metrics/query" \
+		--data-urlencode 'q={ } | count_over_time()' \
+		--data-urlencode "start=$((now - 3600))" --data-urlencode "end=$((now + 1))" |
+		python3 -I -c 'import json, sys; print(sum(int(s.get("value", 0)) for s in json.load(sys.stdin).get("series", [])))'
+}
+
+launch_tempo() {
+	if docker container inspect "$tempo" >/dev/null 2>&1; then
+		if ! ours "$tempo"; then
+			echo "a container named $tempo exists and launch did not start it"
+			exit 1
+		fi
+	else
+		rm -rf "$tempo_dir"
+		mkdir -p "$tempo_dir"
+		tempo_config >"$tempo_dir/tempo.yaml"
+		docker create --rm --name "$tempo" --label revgate.verify=1 --network "$network" \
+			--publish "127.0.0.1:$tempo_port:3200" "$tempo_image" \
+			-target=all -config.file=/etc/tempo.yaml >/dev/null
+		docker cp "$tempo_dir/tempo.yaml" "$tempo:/etc/tempo.yaml"
+		docker start "$tempo" >/dev/null
+	fi
+	tries=0
+	until curl --silent --fail --max-time 2 "$tempo_url/ready" >/dev/null 2>&1; do
+		tries=$((tries + 1))
+		if [ "$tries" -gt 240 ]; then
+			echo "Tempo was not ready at $tempo_url"
+			exit 1
+		fi
+		sleep 0.5
+	done
+	echo "launch: Tempo ($tempo_image) answers at $tempo_url"
 }
 
 launch_clickhouse() {
@@ -189,7 +263,7 @@ launch_clickhouse() {
 	clickhouse_query "CREATE USER IF NOT EXISTS $reader IDENTIFIED BY '$(cat "$clickhouse_dir/reader-password")' SETTINGS readonly = 1" >/dev/null
 	clickhouse_query "GRANT SELECT ON otel.otel_traces TO $reader" >/dev/null
 	echo "launch: ClickHouse ($clickhouse_image) answers at $clickhouse_url, read-only user $reader"
-	echo "launch: the Collector ($collector_image) exports to it from $collector_url"
+	echo "launch: the Collector ($collector_image) exports to it and to Tempo from $collector_url"
 }
 
 stored() {
@@ -202,12 +276,13 @@ synced() {
 	while :; do
 		in_imbh="$(stored)"
 		in_clickhouse="$(clickhouse_query 'SELECT count() FROM otel.otel_traces')"
-		if [ "$in_imbh" = "$in_clickhouse" ]; then
+		in_tempo="$(tempo_spans 2>/dev/null || echo 0)"
+		if [ "$in_imbh" = "$in_clickhouse" ] && [ "$in_imbh" = "$in_tempo" ]; then
 			return 0
 		fi
 		tries=$((tries + 1))
-		if [ "$tries" -gt 240 ]; then
-			echo "ClickHouse holds $in_clickhouse rows and imbhd $in_imbh"
+		if [ "$tries" -gt 480 ]; then
+			echo "ClickHouse holds $in_clickhouse rows, Tempo $in_tempo spans, and imbhd $in_imbh"
 			return 1
 		fi
 		sleep 0.25
@@ -329,6 +404,7 @@ launch() {
 		sleep 0.5
 	done
 	echo "launch: imbhd ($image) answers at $url"
+	launch_tempo
 	launch_clickhouse
 	launch_proxy
 }
@@ -375,7 +451,9 @@ run_store() {
 	store="$2"
 	subcommand="$3"
 	shift 3
-	if [ "$store" = clickhouse ]; then
+	if [ "$store" = tempo ]; then
+		printf 'revgate %s --store tempo --tempo-url %s' "$subcommand" "$tempo_url" >"$out/command.txt"
+	elif [ "$store" = clickhouse ]; then
 		printf 'REVGATE_CLICKHOUSE_USER=%s REVGATE_CLICKHOUSE_PASSWORD="$(cat %s)" revgate %s --store clickhouse --clickhouse-url %s' \
 			"$reader" "$password_file" "$subcommand" "$clickhouse_target" >"$out/command.txt"
 	else
@@ -386,7 +464,9 @@ run_store() {
 	done
 	echo >>"$out/command.txt"
 	set +e
-	if [ "$store" = clickhouse ]; then
+	if [ "$store" = tempo ]; then
+		"$bin" "$subcommand" --store tempo --tempo-url "$tempo_url" "$@" >"$out/stdout.json" 2>"$out/stderr.txt"
+	elif [ "$store" = clickhouse ]; then
 		REVGATE_CLICKHOUSE_USER="$reader" REVGATE_CLICKHOUSE_PASSWORD="$(cat "$password_file")" \
 			"$bin" "$subcommand" --store clickhouse --clickhouse-url "$clickhouse_target" "$@" \
 			>"$out/stdout.json" 2>"$out/stderr.txt"
@@ -405,8 +485,9 @@ run_revgate() {
 	shift 2
 	run_store "$run_dir" imbh "$run_command" "$@"
 	if [ "$twins" -eq 1 ]; then
-		mkdir -p "$run_dir/clickhouse"
+		mkdir -p "$run_dir/clickhouse" "$run_dir/tempo"
 		run_store "$run_dir/clickhouse" clickhouse "$run_command" "$@"
+		run_store "$run_dir/tempo" tempo "$run_command" "$@"
 	fi
 	return 0
 }
@@ -528,23 +609,46 @@ journeys() {
 	compare_expected=100
 	compare_allowance=5
 
+	tempo_differs() {
+		case "$1" in
+		compare-status-as-text)
+			echo '4 "error":"Tempo row 0: http.response.status_code is missing, or is neither a number nor a numeric string"'
+			;;
+		doctor-truncated) echo '0 "truncated":true' ;;
+		*) return 1 ;;
+		esac
+	}
+
 	twin() {
-		count=$((count + 1))
 		imbh_code="$(cat "$2/exit-code.txt")"
-		clickhouse_code="$(cat "$2/clickhouse/exit-code.txt")"
-		if [ "$imbh_code" = "$clickhouse_code" ] && { cmp -s "$2/stdout.json" "$2/clickhouse/stdout.json" ||
-			failed_alike "$2/clickhouse/stdout.json" "$3"; }; then
-			echo "PASS  clickhouse-$1" | tee -a "$summary"
-		else
-			echo "FAIL  clickhouse-$1 (exit $clickhouse_code, imbhd exit $imbh_code, see $2/clickhouse)" | tee -a "$summary"
-			failed=$((failed + 1))
-		fi
+		for store in clickhouse tempo; do
+			count=$((count + 1))
+			[ "$store" = tempo ] && label=Tempo || label=ClickHouse
+			twin_code="$(cat "$2/$store/exit-code.txt")"
+			if [ "$store" = tempo ] && differs="$(tempo_differs "$1")"; then
+				if [ "$twin_code" = "${differs%% *}" ] &&
+					grep --quiet --fixed-strings -- "${differs#* }" "$2/$store/stdout.json"; then
+					echo "PASS  $store-$1" | tee -a "$summary"
+				else
+					echo "FAIL  $store-$1 (exit $twin_code, want exit ${differs%% *} and ${differs#* }, see $2/$store)" | tee -a "$summary"
+					failed=$((failed + 1))
+				fi
+				continue
+			fi
+			if [ "$imbh_code" = "$twin_code" ] && { cmp -s "$2/stdout.json" "$2/$store/stdout.json" ||
+				failed_alike "$label" "$2/$store/stdout.json" "$3"; }; then
+				echo "PASS  $store-$1" | tee -a "$summary"
+			else
+				echo "FAIL  $store-$1 (exit $twin_code, imbhd exit $imbh_code, see $2/$store)" | tee -a "$summary"
+				failed=$((failed + 1))
+			fi
+		done
 	}
 
 	failed_alike() {
 		[ "$imbh_code" -eq 4 ] &&
-			grep --quiet --fixed-strings '"status":"query_failed","error":"ClickHouse ' "$1" &&
-			grep --quiet --fixed-strings -- "$(printf '%s' "$2" | sed 's/IMBH/ClickHouse/g')" "$1"
+			grep --quiet --fixed-strings "\"status\":\"query_failed\",\"error\":\"$1 " "$2" &&
+			grep --quiet --fixed-strings -- "$(printf '%s' "$3" | sed "s/IMBH/$1/g")" "$2"
 	}
 
 	journey() {
@@ -691,7 +795,9 @@ journeys() {
 	mcp_reply() {
 		python3 -I -c 'import json, sys; print(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientCapabilities": {}}, "name": sys.argv[1], "arguments": json.loads(sys.argv[2])}}))' \
 			"$2" "$3" >"$1/request.json"
-		if [ "$4" = clickhouse ]; then
+		if [ "$4" = tempo ]; then
+			"$mcp_bin" mcp --store tempo --tempo-url "$tempo_url" <"$1/request.json" >"$1/reply.json" 2>"$1/stderr.txt" || true
+		elif [ "$4" = clickhouse ]; then
 			REVGATE_CLICKHOUSE_USER="$reader" REVGATE_CLICKHOUSE_PASSWORD="$(cat "$password_file")" \
 				"$mcp_bin" mcp --store clickhouse --clickhouse-url "$clickhouse_target" \
 				<"$1/request.json" >"$1/reply.json" 2>"$1/stderr.txt" || true
@@ -717,15 +823,17 @@ journeys() {
 			failed=$((failed + 1))
 		fi
 		if [ "$twins" -eq 1 ]; then
-			count=$((count + 1))
-			mkdir -p "$dir/clickhouse"
-			mcp_reply "$dir/clickhouse" "$2" "$4" clickhouse
-			if mcp_same "$dir/clickhouse" "$root/$3/clickhouse"; then
-				echo "PASS  clickhouse-$1" | tee -a "$summary"
-			else
-				echo "FAIL  clickhouse-$1 (see $dir/clickhouse and $root/$3/clickhouse)" | tee -a "$summary"
-				failed=$((failed + 1))
-			fi
+			for store in clickhouse tempo; do
+				count=$((count + 1))
+				mkdir -p "$dir/$store"
+				mcp_reply "$dir/$store" "$2" "$4" "$store"
+				if mcp_same "$dir/$store" "$root/$3/$store"; then
+					echo "PASS  $store-$1" | tee -a "$summary"
+				else
+					echo "FAIL  $store-$1 (see $dir/$store and $root/$3/$store)" | tee -a "$summary"
+					failed=$((failed + 1))
+				fi
+			done
 		fi
 	}
 
@@ -941,10 +1049,12 @@ journeys() {
 			failed=$((failed + 1))
 		fi
 		if [ "$twins" -eq 1 ]; then
-			if grep --quiet 'ignore previous' "$dir/clickhouse/stderr.txt"; then
-				echo "FAIL  clickhouse-$id (app text in $dir/clickhouse/stderr.txt)" | tee -a "$summary"
-				failed=$((failed + 1))
-			fi
+			for store in clickhouse tempo; do
+				if grep --quiet 'ignore previous' "$dir/$store/stderr.txt"; then
+					echo "FAIL  $store-$id (app text in $dir/$store/stderr.txt)" | tee -a "$summary"
+					failed=$((failed + 1))
+				fi
+			done
 			twin "$id" "$dir" ""
 		fi
 	}
@@ -1218,13 +1328,13 @@ journeys() {
 		echo "PASS  clickhouse-no-password-in-evidence" | tee -a "$summary"
 	fi
 
-	echo "journeys: $count, failed: $failed, image: $image, $clickhouse_image, $collector_image" | tee -a "$summary"
+	echo "journeys: $count, failed: $failed, image: $image, $clickhouse_image, $collector_image, $tempo_image" | tee -a "$summary"
 	echo "evidence in $root"
 	[ "$failed" -eq 0 ]
 }
 
 cleanup() {
-	for container in "$proxy" "$collector" "$clickhouse" "$name"; do
+	for container in "$proxy" "$collector" "$clickhouse" "$tempo" "$name"; do
 		if docker container inspect "$container" >/dev/null 2>&1; then
 			if ours "$container"; then
 				docker rm --force "$container" >/dev/null

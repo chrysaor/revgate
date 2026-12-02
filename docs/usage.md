@@ -291,6 +291,24 @@ GRANT SELECT ON otel.otel_traces TO revgate_reader;
 
 [The design](design.md#clickhouse) has the columns that each query reads.
 
+## Read the spans from Tempo
+
+When the OpenTelemetry Collector or your app sends your traces to Grafana Tempo, `compare`, `revisions`, `doctor`, and `trace` read them there with `--store tempo`. The output, the verdict, and the exit codes do not change.
+
+```sh
+export REVGATE_STORE=tempo
+export REVGATE_TEMPO_URL=http://tempo.internal.example:3200
+revgate compare --namespace demo --deployment checkout --run-id smoke-42 --route 'GET /checkout' \
+	--baseline 64b8d95f77 --candidate 75bc9649b6 --expected-per-revision 100
+```
+
+- revgate reads the HTTP API, port 3200 by default. `https://` and `--tempo-ca-file` work as `--imbh-url` and `--imbh-ca-file` do. revgate sends no credential.
+- Each search looks back `--tempo-window` from now, one hour by default and at most 168 hours.
+- Record the status as an integer attribute. A search shows a status recorded as the string `"500"` as no value, so `compare` fails with `query_failed` and `doctor` names the spans.
+- Tempo keeps at most 10000 live traces per tenant by default and drops the spans of more. For a run of more requests, raise `max_traces_per_user` in the overrides of Tempo.
+
+[The design](design.md#tempo) has the TraceQL of each query.
+
 ## Read a failed trace
 
 `evidence` names the trace IDs of failed candidate requests. `revgate trace` prints the spans of one of them with the exceptions that the app recorded, so an agent can say why the request failed.

@@ -26,7 +26,7 @@ Launch builds `target/debug/revgate` and starts `ghcr.io/moriyoshi/imbh:0.9.0` a
 
 Launch also creates a CA and a server certificate for `localhost` with `openssl` in `.verify/revgate-verify-tls/`, and starts `nginx:1.31.10-alpine-slim` as the container `revgate-verify-tls`, which terminates TLS at `https://localhost:14320` and passes requests to `imbhd`. Both containers join the Docker network `revgate-verify-net`. Ready means that `curl --cacert` reached `/health` through the proxy, and the command prints `launch: nginx:... terminates TLS at ...`. The TLS port is the `imbhd` port plus one unless `REVGATE_VERIFY_TLS_PORT` sets it.
 
-Launch also starts `clickhouse/clickhouse-server:26.10.12.13-alpine` as `revgate-verify-ch`, published at `http://127.0.0.1:14322`, and `otel/opentelemetry-collector-contrib:0.165.0` as `revgate-verify-otel`, which takes OTLP/HTTP at `http://127.0.0.1:14323` and exports to ClickHouse with the `clickhouse` exporter, `create_schema: true`, database `otel`, and table `otel_traces`. Ready means that the exporter created the table. Launch then creates the read-only user `revgate_reader` with `SELECT` on that table and a random password in `.verify/revgate-verify-ch/reader-password`, and prints `launch: ClickHouse (...) answers at ...` and `launch: the Collector (...) exports to it from ...`. The proxy also terminates TLS in front of ClickHouse at `https://localhost:14324`. The ports are the `imbhd` port plus three, four, and five unless `REVGATE_VERIFY_CLICKHOUSE_PORT`, `REVGATE_VERIFY_COLLECTOR_PORT`, and `REVGATE_VERIFY_CLICKHOUSE_TLS_PORT` set them.
+Launch also starts `clickhouse/clickhouse-server:26.10.12.13-alpine` as `revgate-verify-ch`, published at `http://127.0.0.1:14322`, and `otel/opentelemetry-collector-contrib:0.165.0` as `revgate-verify-otel`, which takes OTLP/HTTP at `http://127.0.0.1:14323` and exports to ClickHouse with the `clickhouse` exporter, `create_schema: true`, database `otel`, and table `otel_traces`. Ready means that the exporter created the table. Launch then creates the read-only user `revgate_reader` with `SELECT` on that table and a random password in `.verify/revgate-verify-ch/reader-password`, and prints `launch: ClickHouse (...) answers at ...` and `launch: the Collector (...) exports to it from ...`. The proxy also terminates TLS in front of ClickHouse at `https://localhost:14324`. The ports are the `imbhd` port plus three, four, and five unless `REVGATE_VERIFY_CLICKHOUSE_PORT`, `REVGATE_VERIFY_COLLECTOR_PORT`, and `REVGATE_VERIFY_CLICKHOUSE_TLS_PORT` set them. Launch starts `grafana/tempo:3.1.1` as `revgate-verify-tempo` first, at `http://127.0.0.1:14325`, the `imbhd` port plus six unless `REVGATE_VERIFY_TEMPO_PORT` sets it, with the limit of live traces raised, and the Collector exports every span to it as well. It prints `launch: Tempo (...) answers at ...`.
 
 Requirements: `cargo`, a running Docker daemon, `curl`, `openssl`, and `python3`.
 
@@ -36,7 +36,7 @@ Two instances can run side by side. Give each its own name and port:
 REVGATE_VERIFY_NAME=revgate-verify-2 REVGATE_VERIFY_PORT=14321 scripts/verify launch
 ```
 
-Pass the same variables to every later command. `IMBH_IMAGE` selects another `imbhd` version, and `REVGATE_VERIFY_CLICKHOUSE_IMAGE` and `REVGATE_VERIFY_COLLECTOR_IMAGE` other ClickHouse and Collector versions.
+Pass the same variables to every later command. `IMBH_IMAGE` selects another `imbhd` version, `REVGATE_VERIFY_CLICKHOUSE_IMAGE` and `REVGATE_VERIFY_COLLECTOR_IMAGE` other ClickHouse and Collector versions, and `REVGATE_VERIFY_TEMPO_IMAGE` another Tempo version.
 
 ### On kind
 
@@ -98,7 +98,7 @@ Run every scripted journey:
 scripts/verify journeys
 ```
 
-It prints `PASS` or `FAIL` per journey and ends with `journeys: <n>, failed: 0, image: ...` with the three images. Each journey of `compare`, `revisions`, `doctor`, and `trace` runs on both stores, and its twin `clickhouse-<journey>` passes when ClickHouse gives the same exit code and stdout as `imbhd`. Each `text-` journey runs one command with `--output json` and `--output text` and checks the text against the JSON, and each `terminal-` journey runs one on a pseudo-terminal. The journeys are the features in `features/`. `scripts/verify all` runs `launch`, `journeys`, and `cleanup` in one step, and CI runs it on every pull request.
+It prints `PASS` or `FAIL` per journey and ends with `journeys: <n>, failed: 0, image: ...` with the three images. Each journey of `compare`, `revisions`, `doctor`, and `trace` runs on both stores, and its twins `clickhouse-<journey>` and `tempo-<journey>` pass when ClickHouse and Tempo give the same exit code and stdout as `imbhd`. Each `text-` journey runs one command with `--output json` and `--output text` and checks the text against the JSON, and each `terminal-` journey runs one on a pseudo-terminal. The journeys are the features in `features/`. `scripts/verify all` runs `launch`, `journeys`, and `cleanup` in one step, and CI runs it on every pull request.
 
 ### On kind
 
@@ -122,7 +122,7 @@ Each `compare` and each `journeys` run writes to `.verify/<UTC timestamp>-<comma
 | `exit-code.txt` | the exit code |
 | `summary.txt` | one line per journey and the totals (`journeys` only) |
 
-A `journeys` run has one directory per journey with the first four files, and a `clickhouse/` directory with the same four files from the run against ClickHouse.
+A `journeys` run has one directory per journey with the first four files, and `clickhouse/` and `tempo/` directories with the same four files from the runs against ClickHouse and Tempo.
 
 A `scripts/verify-kind journeys` run writes to `.verify/<UTC timestamp>-kind-journeys/`. It holds `summary.txt`, `cluster.txt` with the node and its image, and `rollouts.txt` with the output of every `rollout status` and the ReplicaSets and Pods after each step. Each journey directory adds these files to the four above:
 
@@ -170,5 +170,5 @@ Cleanup removes the four containers and the network that `launch` started. It re
 
 - The IMBH documentation is not the source of truth. It does not list `json_get_num`, and `imbhd` 0.9.0 has it. Ask the server with `curl http://127.0.0.1:14319/api/query --data "<SQL>"`.
 - The ClickHouse documentation is not the source of truth either. Ask the server with `curl` and the writer headers in `.verify/revgate-verify-ch/`.
-- When a run confirms or refutes a fact about IMBH or ClickHouse, update the list in `docs/design.md` in the same change.
+- When a run confirms or refutes a fact about IMBH, ClickHouse, or Tempo, update the list in `docs/design.md` in the same change.
 - The feature map in `features/` lists what a user can do. A proof that drives one convenient journey is incomplete when the map lists other entry points for the behavior that you changed.

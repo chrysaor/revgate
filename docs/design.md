@@ -860,7 +860,7 @@ revgate compare --store clickhouse --clickhouse-url http://clickhouse:8123 \
 
 | Flag | Variable | Default | Meaning |
 | --- | --- | --- | --- |
-| `--store` | `REVGATE_STORE` | `imbh` | `imbh` or `clickhouse`. |
+| `--store` | `REVGATE_STORE` | `imbh` | `imbh`, `clickhouse`, or `tempo`. |
 | `--clickhouse-url` | `REVGATE_CLICKHOUSE_URL` | `http://127.0.0.1:8123` | The HTTP interface, `http://` or `https://`. |
 | `--clickhouse-ca-file` | `REVGATE_CLICKHOUSE_CA_FILE` | none | The CA file for an `https://` ClickHouse, with the rules of `--imbh-ca-file`. |
 | `--clickhouse-database` | `REVGATE_CLICKHOUSE_DATABASE` | `otel` | The `database` setting of the exporter. |
@@ -958,6 +958,85 @@ The script starts `clickhouse/clickhouse-server:26.10.12.13-alpine` and `otel/op
 - A server whose profile sets `output_format_json_quote_64bit_integers` to 1 sends `start_ns` and `duration_ns` as strings. A `readonly = 1` user cannot change that setting per query, so the command fails with `query_failed` and does not guess.
 - The schema with the `JSON` type, and tables that the exporter did not create, are not read.
 - The routes travel in the URL. A proxy in front of ClickHouse with a smaller limit on the request line, such as the 8 KiB of the nginx default `large_client_header_buffers`, can reject a long list of long routes, and the command fails with `query_failed`.
+
+## Tempo
+
+`compare`, `revisions`, `doctor`, and `trace` can read the spans from Grafana Tempo with `--store tempo`. The four commands keep their output, their schemas, their verdicts, and their exit codes. Only the store changes.
+
+```sh
+revgate compare --store tempo --tempo-url http://tempo:3200 \
+	--namespace demo --deployment checkout --run-id smoke-42 --route 'GET /checkout' \
+	--baseline 64b8d95f77 --candidate 75bc9649b6 --expected-per-revision 100
+```
+
+| Flag | Variable | Default | Meaning |
+| --- | --- | --- | --- |
+| `--tempo-url` | `REVGATE_TEMPO_URL` | `http://127.0.0.1:3200` | The HTTP API, `http://` or `https://`, without a user, a password, a query, or a fragment. |
+| `--tempo-ca-file` | `REVGATE_TEMPO_CA_FILE` | none | The CA file for an `https://` Tempo, with the rules of `--imbh-ca-file`. |
+| `--tempo-window` | `REVGATE_TEMPO_WINDOW` | `1h` | How far back each search looks from now, `1s` to `168h`. |
+
+### Decisions
+
+- **The search API, not SQL.** `compare`, `revisions`, and `doctor` send one TraceQL query to `GET /api/search` with `| select(...)`, which returns the selected attributes of each matching span. `trace` reads `GET /api/v2/traces/<id>`. Tempo support adds no dependency and no cargo feature. Without `--store tempo`, no code path reaches it.
+- **Every value is a quoted TraceQL string.** `tempo::string` puts each value in double quotes and a backslash before each backslash and each quote. The attribute names are quoted the same way, as in `span."revgate.run_id"`. A route of `GET /a"b\c` selects its spans.
+- **A window that ends now.** A search covers `--tempo-window` back from the second after now. Tempo rejects a search longer than 168 hours, so the flag takes no more. The run of a rollout check is minutes old, and one hour keeps the search small.
+- **A cut answer is an error.** A search returns at most `limit` traces and at most `spss` matching spans of each trace, and Tempo says nothing when it cuts. `revgate` asks for 100000 traces and 100 spans, and fails with `query_failed` when the answer holds 100000 traces or a trace whose `matched` is more than the spans it shows. `doctor` reads the 10001 latest traces and marks such an answer `truncated`, as it does past 10000 spans.
+- **The trace ID gets its leading zeros back.** A search answer leaves out the leading zeros of a trace ID. `revgate` pads it to 32 digits. A span ID keeps its zeros.
+- **No credential.** `revgate` sends no header to Tempo. A Tempo behind a proxy that asks for a token or a tenant header rejects it.
+
+### The query
+
+| Filter or field | TraceQL or answer |
+| --- | --- |
+| SERVER spans | `kind = server` |
+| `--namespace`, `--deployment` | `resource."k8s.namespace.name" = "demo"`, `resource."k8s.deployment.name" = "checkout"` |
+| `--route`, `name` | `(name = "a" \|\| name = "b")`, and the `name` of each span |
+| `revision`, `--baseline`, `--candidate` | `resource."k8s.pod.label.pod-template-hash"`, selected |
+| A span with a revision, in `revisions` | `resource."k8s.pod.label.pod-template-hash" != nil` |
+| `--run-id` | `span."revgate.run_id" = "smoke-42"` |
+| Spans without a run ID or of the run, in `doctor` | `(span."revgate.run_id" = "smoke-42" \|\| span."revgate.run_id" = nil)` |
+| `has_run_id`, in `doctor` | The run ID attribute is in the answer |
+| `http_status` | `span."http.response.status_code"`, selected: an `intValue`, or `"nil"` |
+| `trace_id`, `span_id` | `traceID` padded to 32 digits, `spanID` |
+| `start_ns`, `duration_ns` | `startTimeUnixNano`, `durationNanos` |
+| `name` and `revision`, in `doctor` | The first 513 and 64 characters |
+| The latest spans, in `doctor` | The traces of the answer, newest first, up to 10001 |
+| One trace | `GET /api/v2/traces/<id>`, a 404 for a trace that Tempo does not hold |
+| `trace_id`, `span_id`, `parent_span_id` of a trace | Base64 of the bytes, decoded to hexadecimal |
+| `kind`, `status_code` of a trace | `SPAN_KIND_SERVER`, `STATUS_CODE_ERROR`, without the prefix, `UNSPECIFIED` and `UNSET` when missing |
+| `duration_ns` of a trace | `endTimeUnixNano - startTimeUnixNano`, 0 for a span that ends before it starts |
+
+The three attribute flags replace the default names.
+
+### Where the stores differ
+
+- **A status that is not an integer has no value in a search.** `select` shows the string `"500"` and the double `500.0` as `{"stringValue": "nil"}`, as it shows a missing attribute. `compare` and `revisions` fail with `query_failed`, as for a missing status, and `doctor` counts the span under `status_code`. `imbhd` and ClickHouse read the string `"500"` as 500. Record the status as an integer, as the OpenTelemetry semantic conventions say.
+- **A run ID of `doctor` that Tempo shows as `"nil"` is missing.** `doctor --run-id` asks for the spans of the run or without a run ID, and Tempo then shows a missing run ID as the string `"nil"`. A run ID that is the word `nil` reads as missing on Tempo.
+- **`doctor` past 10000 spans reads other spans.** `imbhd` and ClickHouse read the 10001 latest spans. Tempo answers with the 10001 traces that it found first, so the spans differ and a resent span can take two of the places. The checks still read only spans of the Deployment, and the report is `truncated`.
+- **Errors name Tempo and the URL.** A Tempo error is `Tempo answered <code> at <url>/api/search: ` and the first 200 characters of the body, cleaned as for the other stores.
+
+### What `scripts/verify all` confirms against a real Tempo
+
+The script starts `grafana/tempo:3.1.1` with local storage and `max_traces_per_user: 0`, and the Collector exports every span to it over OTLP/HTTP as well as to ClickHouse. It waits until `{ } | count_over_time()` on `/api/metrics/query` counts as many spans as `imbhd` holds, and runs each journey of `compare`, `revisions`, `doctor`, `trace`, and the MCP server against Tempo. A `tempo-` journey passes as a `clickhouse-` journey does. `tempo_differs` in the script names the two journeys where Tempo gives another result, and what it must give. It confirmed these facts on 2026-12-02, and queries sent by hand with `curl` to the same image showed the rest:
+
+- `GET /api/search` takes `q`, `limit`, `spss`, `start`, and `end` in seconds, and answers `{"traces": [...]}`. Each trace has `traceID`, `spanSet`, and `spanSets`, and each span set has `spans` and `matched`. A span has `spanID`, `name`, `startTimeUnixNano`, `durationNanos`, and `attributes`, which hold `kind`, the attributes of the filter, and the selected attributes, by their names without `span.` or `resource.`.
+- `select` shows an integer attribute as `{"intValue": "503"}`, and the string `"503"` and the double `200.5` as `{"stringValue": "nil"}`. A missing `http.response.status_code`, and a missing attribute that the filter compared with `nil`, also show as `"nil"`. Another missing attribute, such as the run ID or the revision, is left out. A filter `= "503"` still finds the string.
+- The counts are exact. A search of 600 spans returned 600, and spans of another run, another route, and another Deployment were left out.
+- The answer has no sign that it was cut. With more traces than `limit`, it holds `limit` traces, and `completedJobs` equals `totalJobs`. A trace of 101 matching spans with `spss` 100 shows 100 spans and `matched` 101. With more traces than `limit`, the answer holds the traces that Tempo found first, which are not the latest: `doctor-truncated` read 10001 traces among which resent spans repeat, and counted 9990 spans where `imbhd` counts 10000.
+- `limit` takes at most 262144, and 0 is rejected. A search of more than 168 hours is rejected.
+- A search answer leaves out the leading zeros of `traceID`: `000a8df0…` comes back as `a8df0…`. `spanID` keeps them.
+- A route of `GET /a"b\c` with a backslash before the quote and the backslash selects its spans.
+- A new span shows in a search some seconds after Tempo receives it, and up to tens of seconds under load. The polling of `compare` covers it.
+- `GET /api/v2/traces/<id>` answers `{"trace": {"resourceSpans": [...]}}` in OTLP JSON. `traceId`, `spanId`, and `parentSpanId` are base64 of the bytes, `kind` is a name such as `SPAN_KIND_SERVER`, and `status` is `{}` for an unset status or `{"code": "STATUS_CODE_ERROR", "message": "boom"}`. The `exception` event keeps its attributes. A trace that Tempo does not hold answers 404.
+- With the default overrides, Tempo keeps 10000 live traces and counts the spans of the others in `tempo_discarded_spans_total{reason="live_traces_exceeded"}`. The journeys send more than 35000 spans, and 25148 were dropped before the script raised the limit.
+- `{ } | count_over_time()` on `/api/metrics/query` counts every span that the search reads, 15000 of 15000 traces sent at once.
+
+### Limits
+
+- Tempo keeps at most `max_traces_per_user` live traces per tenant, 10000 by default, and drops the spans of other traces with the reason `live_traces_exceeded` in `tempo_discarded_spans_total`. A run that sends more requests in the ingestion window than that loses spans, and `compare` reports `inconclusive`. Raise the limit for a run of that size.
+- A new span shows in a search some seconds after Tempo receives it. `compare` polls until `--timeout`, so give it a timeout of 30 seconds or more.
+- Each search reads every span in the window that matches its filters.
+- The status must be an integer attribute.
 
 ## TLS
 

@@ -15,5 +15,6 @@ pub mod rows;
 pub mod send;
 pub mod store;
 pub mod target;
+pub mod tempo;
 pub mod trace;
 pub mod verdict;

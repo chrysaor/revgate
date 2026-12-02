@@ -4,7 +4,7 @@
 
 `revgate` tells an agent or a CI job whether a new revision of a Kubernetes Deployment is worse than the revision before it: more HTTP 5xx responses, or, when you ask, a slower p95 latency.
 
-You send the same test requests to both revisions. `revgate` reads the OpenTelemetry traces of those requests from [IMBH](https://github.com/moriyoshi/imbh) or from the ClickHouse table of the OpenTelemetry Collector `clickhouse` exporter, and answers with one JSON verdict, the trace IDs of failed requests, and an exit code that a script acts on. It does not pause, resume, or undo a rollout. Your script does that, and [`examples/rollout`](examples/rollout) has one.
+You send the same test requests to both revisions. `revgate` reads the OpenTelemetry traces of those requests from [IMBH](https://github.com/moriyoshi/imbh), from the ClickHouse table of the OpenTelemetry Collector `clickhouse` exporter, or from Grafana Tempo, and answers with one JSON verdict, the trace IDs of failed requests, and an exit code that a script acts on. It does not pause, resume, or undo a rollout. Your script does that, and [`examples/rollout`](examples/rollout) has one.
 
 The default build is a small CLI that reads traces and needs no cluster access. A Kubernetes mode and an MCP server for agents are opt-in features. See [the direction](docs/design.md#direction).
 
@@ -153,7 +153,7 @@ Every command that reads traces takes `--store clickhouse` to [read them from Cl
 
 - It compares HTTP 5xx responses, and the p95 latency with `--max-p95-increase-pct`. 4xx responses and gRPC status codes are not part of the verdict.
 - One command judges at most 32 routes.
-- It reads traces from IMBH or from the table of the ClickHouse exporter, over `http://` or `https://`. It sends a user and a password to ClickHouse only, and no other credential, so a proxy that asks for a token or a client certificate rejects it.
+- It reads traces from IMBH, from the table of the ClickHouse exporter, or from Tempo, over `http://` or `https://`. It sends a user and a password to ClickHouse only, and no other credential, so a proxy that asks for a token or a client certificate rejects it.
 - It counts every span that it finds, so the app must keep every trace of a test run.
 - `send` sends test requests, not load, to one URL. Nothing in revgate changes the rollout. Your script does that.
 - It is not a statistical test. The verdict compares the counts, and `warnings` only reports when chance can decide it. With 100 requests per revision, one failed request moves the rate by one percentage point. Choose `--expected-per-revision` from [How many requests](docs/usage.md#how-many-requests).
