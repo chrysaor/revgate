@@ -94,8 +94,12 @@ fn names_flag(shell: &str, words: &[&str], long: &str) -> bool {
     }
 }
 
+fn set(values: &[&str]) -> BTreeSet<String> {
+    values.iter().map(|value| (*value).to_owned()).collect()
+}
+
 #[test]
-fn the_cli_has_the_commands_and_flags_that_the_scripts_are_checked_against() {
+fn the_cli_has_the_commands_flags_and_values_that_the_scripts_are_checked_against() {
     let names: BTreeSet<String> = subcommands().into_iter().map(|c| c.name).collect();
     for name in [
         "compare",
@@ -116,6 +120,13 @@ fn the_cli_has_the_commands_and_flags_that_the_scripts_are_checked_against() {
     let longs: BTreeSet<String> = compare.flags.iter().map(|f| f.long.clone()).collect();
     assert!(longs.contains("route") && longs.contains("run-id-attribute"));
     assert!(longs.contains("poll-interval"), "{longs:?}");
+    let output = compare.flags.iter().find(|f| f.long == "output").unwrap();
+    assert_eq!(output.values, set(&["auto", "json", "text"]));
+    let completions = subcommands()
+        .into_iter()
+        .find(|c| c.name == "completions")
+        .unwrap();
+    assert_eq!(completions.values, set(&["bash", "fish", "zsh"]));
 }
 
 #[test]
