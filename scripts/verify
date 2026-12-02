@@ -608,6 +608,7 @@ journeys() {
 	compare_deployment=checkout
 	compare_expected=100
 	compare_allowance=5
+	compare_timeout=3s
 
 	tempo_differs() {
 		case "$1" in
@@ -661,7 +662,7 @@ journeys() {
 		mkdir -p "$dir"
 		run_compare "$dir" --namespace demo --deployment "$compare_deployment" \
 			--baseline aaaaaaaaaa --candidate bbbbbbbbbb \
-			--expected-per-revision "$compare_expected" --max-delta-pp "$compare_allowance" --timeout 3s "$@"
+			--expected-per-revision "$compare_expected" --max-delta-pp "$compare_allowance" --timeout "$compare_timeout" "$@"
 		code="$(cat "$dir/exit-code.txt")"
 		if [ "$code" -eq "$want_code" ] && grep --quiet --fixed-strings -- "$want_text" "$dir/stdout.json"; then
 			echo "PASS  $id" | tee -a "$summary"
@@ -683,10 +684,12 @@ journeys() {
 		--run-id journey-pass --route 'GET /checkout'
 	compare_deployment=many
 	compare_expected=10000
+	compare_timeout=30s
 	journey compare-ten-thousand-requests-resolve 0 '"resolution_pp":0.01,' --run-id journey-many --route 'GET /checkout'
 	journey compare-ten-thousand-requests-no-warning 0 '"warnings":[],' --run-id journey-many --route 'GET /checkout'
 	compare_deployment=checkout
 	compare_expected=100
+	compare_timeout=3s
 	compare_allowance=5
 	journey compare-chance-regression 1 '"warnings":["allowance_within_chance"],"evidence"' \
 		--run-id journey-regression --route 'GET /checkout'
