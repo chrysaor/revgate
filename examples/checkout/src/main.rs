@@ -12,6 +12,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
+use std::time::Duration;
 
 use opentelemetry::propagation::{Extractor, TextMapPropagator};
 use opentelemetry::trace::{Span, SpanKind, Status, Tracer, TracerProvider};
@@ -33,6 +34,7 @@ const REVISION_HEADER: &str = "x-revgate-revision";
 struct Config {
     listen: String,
     fail_percent: u64,
+    delay: Duration,
     revision: String,
     namespace: String,
     deployment: String,
@@ -52,6 +54,13 @@ fn parse_fail_percent(value: &str) -> Result<u64, BoxError> {
     }
 }
 
+fn parse_delay_ms(value: &str) -> Result<Duration, BoxError> {
+    match value.parse::<u64>() {
+        Ok(ms) if ms <= 10_000 => Ok(Duration::from_millis(ms)),
+        _ => Err(format!("DELAY_MS must be an integer from 0 to 10000, got {value:?}").into()),
+    }
+}
+
 impl Config {
     fn from_env() -> Result<Self, BoxError> {
         Ok(Self {
@@ -59,6 +68,10 @@ impl Config {
             fail_percent: match env::var("FAIL_PERCENT") {
                 Ok(value) => parse_fail_percent(&value)?,
                 Err(_) => 0,
+            },
+            delay: match env::var("DELAY_MS") {
+                Ok(value) => parse_delay_ms(&value)?,
+                Err(_) => Duration::ZERO,
             },
             revision: required("POD_TEMPLATE_HASH")?,
             namespace: required("K8S_NAMESPACE")?,
@@ -111,6 +124,15 @@ fn status(method: &str, route: Option<Route>, query: Option<&str>, fail_percent:
             Some(_) => 200,
         },
         (_, Some(_)) => 405,
+    }
+}
+
+/// How long a request on `route` waits inside its span before the response: `delay` for
+/// `/checkout`, so a slow revision shows in the duration of its spans, and none for the probe.
+fn wait(route: Option<Route>, delay: Duration) -> Duration {
+    match route {
+        Some(Route::Checkout) => delay,
+        _ => Duration::ZERO,
     }
 }
 
@@ -190,6 +212,7 @@ impl App {
             .with_attributes(attributes)
             .start_with_context(&self.tracer, &parent);
 
+        thread::sleep(wait(route, self.config.delay));
         let response = Response::from_string(format!("{status}\n"))
             .with_status_code(status)
             .with_header(self.revision_header.clone());
@@ -249,10 +272,11 @@ fn run() -> Result<(), BoxError> {
         }
     });
     eprintln!(
-        "checkout {}: revision {} fails {}% of /checkout, listens on {}",
+        "checkout {}: revision {} fails {}% of /checkout, waits {} ms on it, listens on {}",
         env!("CARGO_PKG_VERSION"),
         config.revision,
         config.fail_percent,
+        config.delay.as_millis(),
         config.listen
     );
 
@@ -286,6 +310,29 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_delay_is_whole_milliseconds_up_to_ten_seconds() {
+        assert_eq!(parse_delay_ms("0").ok(), Some(Duration::ZERO));
+        assert_eq!(parse_delay_ms("50").ok(), Some(Duration::from_millis(50)));
+        assert_eq!(parse_delay_ms("10000").ok(), Some(Duration::from_secs(10)));
+        for bad in ["10001", "-1", "1.5", ""] {
+            assert_eq!(
+                parse_delay_ms(bad).err().map(|error| error.to_string()),
+                Some(format!(
+                    "DELAY_MS must be an integer from 0 to 10000, got {bad:?}"
+                ))
+            );
+        }
+    }
+
+    #[test]
+    fn only_checkout_waits_for_the_delay() {
+        let delay = Duration::from_millis(50);
+        assert_eq!(wait(Some(Route::Checkout), delay), delay);
+        assert_eq!(wait(Some(Route::Healthz), delay), Duration::ZERO);
+        assert_eq!(wait(None, delay), Duration::ZERO);
+    }
 
     #[test]
     fn exactly_fail_percent_of_any_hundred_indexes_fail() {

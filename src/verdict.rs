@@ -2,7 +2,8 @@ use std::cmp::Ordering;
 use std::num::NonZeroU64;
 
 use crate::domain::{
-    HttpStatus, MaxDeltaPp, RevisionTally, Route, RouteObservation, ServerSpan, TraceId,
+    Durations, HttpStatus, MaxDeltaPp, MaxP95IncreasePct, RevisionTally, Route, RouteObservation,
+    ServerSpan, TraceId,
 };
 
 pub const MAX_EVIDENCE: usize = 3;
@@ -27,7 +28,14 @@ pub enum Warning {
     /// The 95% interval of the difference holds a difference that passes and one that is a
     /// regression.
     AllowanceWithinChance,
+    /// A revision has fewer than `P95_SPANS` spans without a 5xx, so its p95 may be its
+    /// largest duration and lie below the p95 of the revision.
+    FewSpansForP95,
 }
+
+/// The fewest durations whose largest one bounds the p95 from above with 97.5% confidence:
+/// the smallest `n` with `0.95^n <= 0.025`.
+pub const P95_SPANS: usize = 72;
 
 /// What the counts of a compared run can tell apart.
 #[derive(Debug, Clone, PartialEq)]
@@ -73,48 +81,169 @@ impl Verdict {
     }
 }
 
-/// The kind of a run of several routes: the worst kind of its verdicts, so one regression
-/// makes the run a regression, and otherwise one inconclusive route makes it inconclusive.
-/// No verdict is a pass.
-pub fn worst<'a>(verdicts: impl IntoIterator<Item = &'a Verdict>) -> Kind {
-    verdicts
-        .into_iter()
-        .map(Verdict::kind)
-        .fold(Kind::Pass, Kind::max)
+/// The worst of some kinds, so one regression makes a run a regression, and otherwise one
+/// inconclusive check or route makes it inconclusive. No kind is a pass.
+pub fn worst(kinds: impl IntoIterator<Item = Kind>) -> Kind {
+    kinds.into_iter().fold(Kind::Pass, Kind::max)
 }
 
-/// The verdict of one route and the counts and evidence that it rests on.
+/// The p95 latency of the spans without a 5xx of each revision, in nanoseconds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct P95s {
+    pub baseline_ns: u64,
+    pub candidate_ns: u64,
+}
+
+/// The judgment of the p95 latency of one route.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Latency {
+    Pass(P95s),
+    Regression(P95s),
+    /// A revision has no span without a 5xx, so it has no p95.
+    Inconclusive {
+        baseline_p95_ns: Option<u64>,
+        candidate_p95_ns: Option<u64>,
+    },
+}
+
+impl Latency {
+    pub fn kind(&self) -> Kind {
+        match self {
+            Latency::Pass(_) => Kind::Pass,
+            Latency::Regression(_) => Kind::Regression,
+            Latency::Inconclusive { .. } => Kind::Inconclusive,
+        }
+    }
+}
+
+/// A check that a route can fail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Check {
+    Http5xxRate,
+    P95Latency,
+}
+
+/// The verdict of one route and the counts and evidence that it rests on. `verdict` judges
+/// the 5xx rate, and `latency` judges the p95 latency when a limit is given and the rate is
+/// conclusive.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RouteVerdict {
     pub route: Route,
     pub verdict: Verdict,
+    pub latency: Option<Latency>,
     pub baseline: RevisionTally,
     pub candidate: RevisionTally,
     pub evidence: Vec<Evidence>,
 }
 
-/// Judges each route on its own spans with the same expected count and allowance, in the
-/// order of the routes.
+impl RouteVerdict {
+    /// The worst kind of the checks of the route.
+    pub fn kind(&self) -> Kind {
+        worst(
+            [self.verdict.kind()]
+                .into_iter()
+                .chain(self.latency.map(|l| l.kind())),
+        )
+    }
+
+    /// The checks that regressed, in the order of `Check`.
+    pub fn regressions(&self) -> Vec<Check> {
+        let rate = (self.verdict.kind() == Kind::Regression).then_some(Check::Http5xxRate);
+        let latency = self
+            .latency
+            .filter(|l| l.kind() == Kind::Regression)
+            .map(|_| Check::P95Latency);
+        rate.into_iter().chain(latency).collect()
+    }
+}
+
+/// Judges each route on its own spans with the same expected count and limits, in the order
+/// of the routes. The p95 latency is judged only with a limit, and only on a route whose 5xx
+/// rate is conclusive.
 pub fn judge_routes(
     observations: Vec<RouteObservation>,
     expected_per_revision: NonZeroU64,
     max_delta_pp: MaxDeltaPp,
+    max_p95_increase_pct: Option<MaxP95IncreasePct>,
 ) -> Vec<RouteVerdict> {
     observations
         .into_iter()
-        .map(|RouteObservation { route, observation }| RouteVerdict {
-            verdict: judge(
+        .map(|RouteObservation { route, observation }| {
+            let mut verdict = judge(
                 &observation.baseline,
                 &observation.candidate,
                 expected_per_revision,
                 max_delta_pp,
-            ),
-            route,
-            baseline: observation.baseline,
-            candidate: observation.candidate,
-            evidence: evidence(observation.candidate_failures),
+            );
+            let latency = match &mut verdict {
+                Verdict::Inconclusive { .. } => None,
+                Verdict::Pass { resolution, .. } | Verdict::Regression { resolution, .. } => {
+                    max_p95_increase_pct.map(|limit| {
+                        let (baseline, candidate) = (
+                            &observation.baseline_durations,
+                            &observation.candidate_durations,
+                        );
+                        let latency = judge_latency(baseline, candidate, limit);
+                        let fewest = baseline.as_slice().len().min(candidate.as_slice().len());
+                        if latency.kind() != Kind::Inconclusive && fewest < P95_SPANS {
+                            resolution.warnings.push(Warning::FewSpansForP95);
+                        }
+                        latency
+                    })
+                }
+            };
+            RouteVerdict {
+                verdict,
+                latency,
+                route,
+                baseline: observation.baseline,
+                candidate: observation.candidate,
+                evidence: evidence(observation.candidate_failures),
+            }
         })
         .collect()
+}
+
+/// The p95 by nearest rank: the duration at 1-based rank `ceil(95 n / 100)` of the `n`
+/// durations in ascending order, which is always an observed duration. No durations have no
+/// p95.
+pub fn p95(durations: &Durations) -> Option<u64> {
+    let sorted = durations.as_slice();
+    let rank = (sorted.len() as u128 * 95).div_ceil(100);
+    sorted
+        .get(usize::try_from(rank).ok()?.checked_sub(1)?)
+        .copied()
+}
+
+/// The candidate p95 `c` rose by more than the limit `m / 10^s` percent of the baseline p95
+/// `b` when `c * 10^(s+2) > b * (10^(s+2) + m)`. The verdict compares integers, so an increase
+/// equal to the limit passes, and a baseline p95 of 0 lets only a candidate p95 of 0 pass.
+pub fn judge_latency(
+    baseline: &Durations,
+    candidate: &Durations,
+    limit: MaxP95IncreasePct,
+) -> Latency {
+    let (Some(baseline_ns), Some(candidate_ns)) = (p95(baseline), p95(candidate)) else {
+        return Latency::Inconclusive {
+            baseline_p95_ns: p95(baseline),
+            candidate_p95_ns: p95(candidate),
+        };
+    };
+    let scale = 10u64.pow(limit.fraction_digits() + 2);
+    let candidate_side = widening_mul(u128::from(candidate_ns), scale);
+    let allowed_side = widening_mul(
+        u128::from(scale) + u128::from(limit.mantissa()),
+        baseline_ns,
+    );
+    let p95s = P95s {
+        baseline_ns,
+        candidate_ns,
+    };
+    if candidate_side > allowed_side {
+        Latency::Regression(p95s)
+    } else {
+        Latency::Pass(p95s)
+    }
 }
 
 /// `a * b` as `(high, low)` with `a * b = high * 2^64 + low`. Tuples of this form compare
@@ -378,6 +507,7 @@ mod tests {
             span_id: "0".repeat(16).parse().unwrap(),
             revision: "cand".parse().unwrap(),
             http_status: HttpStatus::try_from(status).unwrap(),
+            duration_ns: None,
         }
     }
 
@@ -770,13 +900,14 @@ mod tests {
         let pass = run(tally("base", 100, 0), tally("cand", 100, 0));
         let regression = run(tally("base", 100, 0), tally("cand", 100, 10));
         let short = run(tally("base", 100, 0), tally("cand", 80, 0));
-        assert_eq!(worst([&pass, &regression, &short]), Kind::Regression);
-        assert_eq!(worst([&short, &regression]), Kind::Regression);
-        assert_eq!(worst([&regression, &pass]), Kind::Regression);
-        assert_eq!(worst([&pass, &short, &pass]), Kind::Inconclusive);
-        assert_eq!(worst([&short, &pass]), Kind::Inconclusive);
-        assert_eq!(worst([&pass, &pass]), Kind::Pass);
-        assert_eq!(worst([] as [&Verdict; 0]), Kind::Pass);
+        let [pass, regression, short] = [pass, regression, short].map(|v| v.kind());
+        assert_eq!(worst([pass, regression, short]), Kind::Regression);
+        assert_eq!(worst([short, regression]), Kind::Regression);
+        assert_eq!(worst([regression, pass]), Kind::Regression);
+        assert_eq!(worst([pass, short, pass]), Kind::Inconclusive);
+        assert_eq!(worst([short, pass]), Kind::Inconclusive);
+        assert_eq!(worst([pass, pass]), Kind::Pass);
+        assert_eq!(worst([]), Kind::Pass);
     }
 
     #[test]
@@ -788,6 +919,8 @@ mod tests {
                     baseline: tally("base", 100, 0),
                     candidate,
                     candidate_failures: failures,
+                    baseline_durations: crate::domain::Durations::default(),
+                    candidate_durations: crate::domain::Durations::default(),
                 },
             };
         let judged = judge_routes(
@@ -801,6 +934,7 @@ mod tests {
             ],
             NonZeroU64::new(100).unwrap(),
             "5".parse().unwrap(),
+            None,
         );
         let got: Vec<(&str, Kind, Vec<char>)> = judged
             .iter()
@@ -848,6 +982,276 @@ mod tests {
                 ("c".repeat(32), 500)
             ]
         );
+    }
+
+    fn durations(values: &[u64]) -> Durations {
+        Durations::from(values.to_vec())
+    }
+
+    fn latency(baseline: &[u64], candidate: &[u64], limit: &str) -> Latency {
+        judge_latency(
+            &durations(baseline),
+            &durations(candidate),
+            limit.parse().unwrap(),
+        )
+    }
+
+    fn p95s(baseline_ns: u64, candidate_ns: u64) -> P95s {
+        P95s {
+            baseline_ns,
+            candidate_ns,
+        }
+    }
+
+    #[test]
+    fn the_p95_is_the_duration_at_the_nearest_rank_of_95_percent() {
+        let first = |n: u64| p95(&durations(&(1..=n).collect::<Vec<_>>()));
+        assert_eq!(first(0), None);
+        assert_eq!(first(1), Some(1));
+        assert_eq!(first(19), Some(19));
+        assert_eq!(first(20), Some(19));
+        assert_eq!(first(21), Some(20));
+        assert_eq!(first(100), Some(95));
+        assert_eq!(first(101), Some(96));
+        assert_eq!(p95(&durations(&[9, 1, 5])), Some(9));
+    }
+
+    #[test]
+    fn an_increase_of_the_p95_equal_to_the_limit_passes_and_one_nanosecond_more_does_not() {
+        let base = [100; 20];
+        assert_eq!(
+            latency(&base, &[150; 20], "50"),
+            Latency::Pass(p95s(100, 150))
+        );
+        assert_eq!(
+            latency(&base, &[151; 20], "50"),
+            Latency::Regression(p95s(100, 151))
+        );
+        assert_eq!(
+            latency(&[1000], &[1125], "12.5"),
+            Latency::Pass(p95s(1000, 1125))
+        );
+        assert_eq!(
+            latency(&[1000], &[1126], "12.5"),
+            Latency::Regression(p95s(1000, 1126))
+        );
+    }
+
+    #[test]
+    fn a_limit_of_0_passes_only_a_p95_that_did_not_rise() {
+        assert_eq!(latency(&[7], &[7], "0"), Latency::Pass(p95s(7, 7)));
+        assert_eq!(latency(&[7], &[6], "0"), Latency::Pass(p95s(7, 6)));
+        assert_eq!(latency(&[7], &[8], "0"), Latency::Regression(p95s(7, 8)));
+    }
+
+    #[test]
+    fn a_baseline_p95_of_0_lets_only_a_candidate_p95_of_0_pass() {
+        assert_eq!(latency(&[0], &[0], "1000"), Latency::Pass(p95s(0, 0)));
+        assert_eq!(latency(&[0], &[1], "1000"), Latency::Regression(p95s(0, 1)));
+    }
+
+    #[test]
+    fn the_largest_durations_and_limits_are_judged_without_overflow() {
+        let top = u64::MAX;
+        assert_eq!(latency(&[top], &[top], "0"), Latency::Pass(p95s(top, top)));
+        assert_eq!(
+            latency(&[1], &[top], "18446744073709551615"),
+            Latency::Regression(p95s(1, top))
+        );
+        let half = 1 << 63;
+        assert_eq!(
+            latency(&[half], &[top], "100"),
+            Latency::Pass(p95s(half, top))
+        );
+        assert_eq!(
+            latency(&[half], &[top], "99.999999999"),
+            Latency::Regression(p95s(half, top))
+        );
+        assert_eq!(
+            latency(&[half], &[top], "18446744073709551615"),
+            Latency::Pass(p95s(half, top))
+        );
+        assert_eq!(
+            latency(&[top - 1], &[top], "0.000000001"),
+            Latency::Pass(p95s(top - 1, top))
+        );
+    }
+
+    #[test]
+    fn a_revision_without_a_span_without_a_5xx_has_no_p95_and_leaves_latency_inconclusive() {
+        assert_eq!(
+            latency(&[], &[5], "20"),
+            Latency::Inconclusive {
+                baseline_p95_ns: None,
+                candidate_p95_ns: Some(5)
+            }
+        );
+        assert_eq!(
+            latency(&[5], &[], "20"),
+            Latency::Inconclusive {
+                baseline_p95_ns: Some(5),
+                candidate_p95_ns: None
+            }
+        );
+    }
+
+    fn observed(
+        route: &str,
+        (bn, b5): (u64, u64),
+        (cn, c5): (u64, u64),
+        baseline_durations: &[u64],
+        candidate_durations: &[u64],
+    ) -> RouteObservation {
+        RouteObservation {
+            route: route.parse().unwrap(),
+            observation: crate::domain::Observation {
+                baseline: tally("base", bn, b5),
+                candidate: tally("cand", cn, c5),
+                candidate_failures: Vec::new(),
+                baseline_durations: durations(baseline_durations),
+                candidate_durations: durations(candidate_durations),
+            },
+        }
+    }
+
+    fn judged(observation: RouteObservation, limit: Option<&str>) -> RouteVerdict {
+        judge_routes(
+            vec![observation],
+            NonZeroU64::new(100).unwrap(),
+            "5".parse().unwrap(),
+            limit.map(|limit| limit.parse().unwrap()),
+        )
+        .remove(0)
+    }
+
+    #[test]
+    fn without_a_limit_latency_is_not_judged_and_the_verdict_is_the_verdict_of_the_rate() {
+        let slow = observed("GET /", (100, 0), (100, 0), &[1; 100], &[9; 100]);
+        let verdict = judged(slow, None);
+        assert_eq!(verdict.latency, None);
+        assert_eq!(verdict.kind(), Kind::Pass);
+        assert_eq!(
+            verdict.verdict,
+            run(tally("base", 100, 0), tally("cand", 100, 0))
+        );
+    }
+
+    #[test]
+    fn a_slow_candidate_without_more_failures_is_a_regression_of_latency_alone() {
+        let slow = observed("GET /", (100, 0), (100, 0), &[10; 100], &[30; 100]);
+        let verdict = judged(slow, Some("20"));
+        assert_eq!(verdict.verdict.kind(), Kind::Pass);
+        assert_eq!(verdict.latency, Some(Latency::Regression(p95s(10, 30))));
+        assert_eq!(verdict.kind(), Kind::Regression);
+        assert_eq!(verdict.regressions(), [Check::P95Latency]);
+    }
+
+    #[test]
+    fn a_route_whose_rate_and_latency_both_rose_names_both_checks() {
+        let both = observed("GET /", (100, 0), (100, 10), &[10; 100], &[30; 90]);
+        let verdict = judged(both, Some("20"));
+        assert_eq!(verdict.kind(), Kind::Regression);
+        assert_eq!(
+            verdict.regressions(),
+            [Check::Http5xxRate, Check::P95Latency]
+        );
+        let rate_only = judged(
+            observed("GET /", (100, 0), (100, 10), &[10; 100], &[10; 90]),
+            Some("20"),
+        );
+        assert_eq!(rate_only.regressions(), [Check::Http5xxRate]);
+        assert_eq!(
+            judged(
+                observed("GET /", (100, 0), (100, 0), &[10; 100], &[10; 100]),
+                Some("20")
+            )
+            .regressions(),
+            []
+        );
+    }
+
+    #[test]
+    fn a_route_with_too_few_spans_for_the_rate_is_inconclusive_and_its_latency_is_not_judged() {
+        let short = observed("GET /", (100, 0), (80, 0), &[10; 100], &[90; 80]);
+        let verdict = judged(short, Some("20"));
+        assert_eq!(verdict.latency, None);
+        assert_eq!(verdict.kind(), Kind::Inconclusive);
+        assert_eq!(verdict.regressions(), []);
+    }
+
+    #[test]
+    fn a_route_whose_latency_is_inconclusive_is_inconclusive_unless_its_rate_regressed() {
+        let all_failed = observed("GET /", (100, 100), (100, 100), &[], &[]);
+        let verdict = judged(all_failed, Some("20"));
+        assert_eq!(verdict.verdict.kind(), Kind::Pass);
+        assert_eq!(verdict.kind(), Kind::Inconclusive);
+        let worse = observed("GET /", (100, 0), (100, 100), &[10; 100], &[]);
+        assert_eq!(judged(worse, Some("20")).kind(), Kind::Regression);
+    }
+
+    fn rate_warnings(verdict: &RouteVerdict) -> Vec<Warning> {
+        match &verdict.verdict {
+            Verdict::Pass { resolution, .. } | Verdict::Regression { resolution, .. } => {
+                resolution.warnings.clone()
+            }
+            Verdict::Inconclusive { .. } => panic!("{verdict:?}"),
+        }
+    }
+
+    #[test]
+    fn fewer_than_72_spans_without_a_5xx_on_either_side_warn_and_leave_the_verdict() {
+        let at = |baseline: usize, candidate: usize| {
+            judged(
+                observed(
+                    "GET /",
+                    (10_000, 10_000 - baseline as u64),
+                    (10_000, 10_000 - candidate as u64),
+                    &vec![10; baseline],
+                    &vec![10; candidate],
+                ),
+                Some("20"),
+            )
+        };
+        assert_eq!(rate_warnings(&at(72, 72)), []);
+        assert_eq!(rate_warnings(&at(71, 72)), [Warning::FewSpansForP95]);
+        assert_eq!(rate_warnings(&at(72, 71)), [Warning::FewSpansForP95]);
+        assert_eq!(at(71, 72).latency, Some(Latency::Pass(p95s(10, 10))));
+        let without_limit = judged(
+            observed("GET /", (100, 0), (100, 0), &[10; 3], &[10; 3]),
+            None,
+        );
+        assert_eq!(rate_warnings(&without_limit), []);
+    }
+
+    #[test]
+    fn the_few_spans_warning_follows_the_warnings_of_the_rate() {
+        let verdict = judge_routes(
+            vec![observed("GET /", (100, 0), (100, 0), &[10; 10], &[10; 10])],
+            NonZeroU64::new(100).unwrap(),
+            "0.5".parse().unwrap(),
+            Some("20".parse().unwrap()),
+        )
+        .remove(0)
+        .verdict
+        .clone();
+        let Verdict::Pass { resolution, .. } = verdict else {
+            panic!()
+        };
+        assert_eq!(
+            resolution.warnings,
+            [
+                Warning::AllowanceBelowResolution,
+                Warning::AllowanceWithinChance,
+                Warning::FewSpansForP95
+            ]
+        );
+    }
+
+    #[test]
+    fn the_p95_rule_needs_72_spans_for_the_largest_one_to_bound_the_p95() {
+        let below = |n: i32| 0.95f64.powi(n) <= 0.025;
+        assert!(!below(P95_SPANS as i32 - 1));
+        assert!(below(P95_SPANS as i32));
     }
 }
 
@@ -1107,6 +1511,7 @@ mod properties {
                 span_id: format!("{span:016x}").parse().unwrap(),
                 revision: "cand".parse().unwrap(),
                 http_status: HttpStatus::try_from(http_status).unwrap(),
+                duration_ns: None,
             });
         proptest::collection::vec(span, 0..12).prop_map(|spans| {
             let mut seen = BTreeSet::new();
@@ -1392,8 +1797,8 @@ mod properties {
             } else {
                 Kind::Pass
             };
-            prop_assert_eq!(worst(&verdicts), want);
-            prop_assert_eq!(worst(&shuffled), want);
+            prop_assert_eq!(worst(verdicts.iter().map(Verdict::kind)), want);
+            prop_assert_eq!(worst(shuffled.iter().map(Verdict::kind)), want);
             prop_assert!(verdicts.iter().all(|v| v.kind() <= want));
         }
 
@@ -1402,6 +1807,183 @@ mod properties {
             (spans, shuffled) in failures().prop_flat_map(|s| (Just(s.clone()), Just(s).prop_shuffle())),
         ) {
             prop_assert_eq!(evidence(spans), evidence(shuffled));
+        }
+    }
+
+    fn limit(allowance: (u64, u32)) -> MaxP95IncreasePct {
+        allowances::text(allowance).parse().unwrap()
+    }
+
+    fn duration_values() -> impl Strategy<Value = Vec<u64>> {
+        prop_oneof![
+            proptest::collection::vec(0u64..50, 0..300),
+            proptest::collection::vec(any::<u64>(), 0..300),
+        ]
+    }
+
+    fn p95_of(values: &[u64]) -> Option<u64> {
+        p95(&Durations::from(values.to_vec()))
+    }
+
+    /// The candidate p95 just at and just past the limit, for a baseline p95 above 0: `at` is
+    /// the largest p95 within `limit` of `baseline`.
+    fn at_the_limit() -> impl Strategy<Value = (u64, u64, (u64, u32))> {
+        (1u64..=1_000_000_000, 0u64..=10_000_000, 0u32..=9).prop_map(
+            |(baseline, mantissa, fraction_digits)| {
+                let scale = 10u128.pow(fraction_digits + 2);
+                let at = u128::from(baseline) * (scale + u128::from(mantissa)) / scale;
+                (
+                    baseline,
+                    u64::try_from(at).unwrap(),
+                    (mantissa, fraction_digits),
+                )
+            },
+        )
+    }
+
+    fn rate_and_durations() -> impl Strategy<Value = RouteObservation> {
+        (
+            any_counts(),
+            any_counts(),
+            duration_values(),
+            duration_values(),
+        )
+            .prop_map(
+                |((bn, b5), (cn, c5), baseline, candidate)| RouteObservation {
+                    route: "GET /".parse().unwrap(),
+                    observation: crate::domain::Observation {
+                        baseline: tally("base", bn, b5),
+                        candidate: tally("cand", cn, c5),
+                        candidate_failures: Vec::new(),
+                        baseline_durations: Durations::from(baseline),
+                        candidate_durations: Durations::from(candidate),
+                    },
+                },
+            )
+    }
+
+    proptest! {
+        #![proptest_config(config())]
+
+        #[test]
+        fn the_p95_is_the_smallest_duration_at_or_above_95_percent_of_the_durations(
+            values in duration_values(),
+        ) {
+            let n = values.len() as u128;
+            match p95_of(&values) {
+                None => prop_assert!(values.is_empty()),
+                Some(p95) => {
+                    let at_most = values.iter().filter(|&&v| v <= p95).count() as u128;
+                    let below = values.iter().filter(|&&v| v < p95).count() as u128;
+                    prop_assert!(values.contains(&p95));
+                    prop_assert!(at_most * 100 >= n * 95);
+                    prop_assert!(below * 100 < n * 95);
+                }
+            }
+        }
+
+        #[test]
+        fn the_p95_does_not_depend_on_the_order_of_the_durations(
+            (values, shuffled) in duration_values().prop_flat_map(|v| (Just(v.clone()), Just(v).prop_shuffle())),
+        ) {
+            prop_assert_eq!(p95_of(&values), p95_of(&shuffled));
+        }
+
+        #[test]
+        fn the_latency_is_a_regression_exactly_when_the_rise_is_above_the_limit(
+            baseline in duration_values(),
+            candidate in duration_values(),
+            allowance in allowances::valid(),
+        ) {
+            let judged = judge_latency(
+                &Durations::from(baseline.clone()),
+                &Durations::from(candidate.clone()),
+                limit(allowance),
+            );
+            match (p95_of(&baseline), p95_of(&candidate)) {
+                (Some(b), Some(c)) => {
+                    let (mantissa, fraction_digits) = allowance;
+                    let scale = Wide::of(10u128.pow(fraction_digits + 2));
+                    let rise = c.checked_sub(b).map(|rise| Wide::of(u128::from(rise)));
+                    let above = rise.is_some_and(|rise| {
+                        rise.times(scale) > Wide::of(u128::from(mantissa)).times(Wide::of(u128::from(b)))
+                    });
+                    let p95s = P95s { baseline_ns: b, candidate_ns: c };
+                    let want = if above { Latency::Regression(p95s) } else { Latency::Pass(p95s) };
+                    prop_assert_eq!(judged, want);
+                }
+                (b, c) => prop_assert_eq!(
+                    judged,
+                    Latency::Inconclusive { baseline_p95_ns: b, candidate_p95_ns: c }
+                ),
+            }
+        }
+
+        #[test]
+        fn a_candidate_p95_at_the_limit_passes_and_one_nanosecond_more_does_not(
+            (baseline, at, allowance) in at_the_limit(),
+        ) {
+            let judged = |candidate: u64| {
+                judge_latency(&Durations::from(vec![baseline]), &Durations::from(vec![candidate]), limit(allowance)).kind()
+            };
+            prop_assert_eq!(judged(at), Kind::Pass);
+            prop_assert_eq!(judged(at + 1), Kind::Regression);
+        }
+
+        #[test]
+        fn a_limit_changes_only_the_latency_and_the_warnings_and_never_improves_a_route(
+            observation in rate_and_durations(),
+            expected in 1u64..=MAX_COUNT,
+            delta in allowances::valid(),
+            allowance in allowances::valid(),
+        ) {
+            let judged = |max_p95_increase_pct| {
+                judge_routes(
+                    vec![observation.clone()],
+                    NonZeroU64::new(expected).unwrap(),
+                    allowances::text(delta).parse().unwrap(),
+                    max_p95_increase_pct,
+                )
+                .remove(0)
+            };
+            let (without, with) = (judged(None), judged(Some(limit(allowance))));
+            prop_assert_eq!(without.latency, None);
+            prop_assert_eq!(
+                &without.verdict,
+                &judge(
+                    &observation.observation.baseline,
+                    &observation.observation.candidate,
+                    NonZeroU64::new(expected).unwrap(),
+                    allowances::text(delta).parse().unwrap(),
+                )
+            );
+            prop_assert_eq!(without.kind(), without.verdict.kind());
+            prop_assert_eq!(with.verdict.kind(), without.verdict.kind());
+            prop_assert_eq!(with.latency.is_some(), without.verdict.kind() != Kind::Inconclusive);
+            prop_assert_eq!(
+                with.kind(),
+                worst([with.verdict.kind()].into_iter().chain(with.latency.map(|l| l.kind())))
+            );
+            prop_assert!(with.kind() >= without.kind());
+            let warnings = |verdict: &Verdict| match verdict {
+                Verdict::Pass { resolution, .. } | Verdict::Regression { resolution, .. } => resolution.warnings.clone(),
+                Verdict::Inconclusive { .. } => Vec::new(),
+            };
+            let mut want = warnings(&without.verdict);
+            let fewest = observation.observation.baseline_durations.as_slice().len()
+                .min(observation.observation.candidate_durations.as_slice().len());
+            if with.latency.is_some_and(|l| l.kind() != Kind::Inconclusive) && fewest < P95_SPANS {
+                want.push(Warning::FewSpansForP95);
+            }
+            prop_assert_eq!(warnings(&with.verdict), want);
+            prop_assert_eq!(
+                with.regressions().contains(&Check::P95Latency),
+                with.latency.is_some_and(|l| l.kind() == Kind::Regression)
+            );
+            prop_assert_eq!(
+                with.regressions().contains(&Check::Http5xxRate),
+                with.verdict.kind() == Kind::Regression
+            );
         }
     }
 }

@@ -340,6 +340,41 @@ The headline counts the routes of the worst status, such as `REGRESSION  the 5xx
 
 `revisions` and `doctor` keep one optional `--route`. `revisions` without `--route` already counts every route, and `doctor` without it checks every route. A list would add a filter and no new answer.
 
+## p95 latency
+
+`--max-p95-increase-pct <pct>` adds a second check to every route: the p95 latency of the candidate may rise by at most `pct` percent of the p95 of the baseline. Without the flag, nothing changes: the SQL reads no duration, and the JSON, the text, and the exit code are byte for byte those of the commit before the flag. `tests/golden.rs` holds those bytes for one and several routes on both stores, and it passes against the binary of that commit too.
+
+```json
+"max_p95_increase_pct": 20.0,
+"latency": {"status": "regression", "baseline_p95_ns": 95000000, "candidate_p95_ns": 114000095, "increase_pct": 20.0001},
+"regressions": ["p95_latency"]
+```
+
+- **Which spans.** The p95 of a revision is over its spans without a 5xx. A failed request that returns at once would pull the p95 down and hide a slow candidate, and the 5xx rate already judges failures.
+- **Which p95.** The nearest rank: the duration at rank `ceil(95 n / 100)` of the sorted durations. It is one of the measured durations, so both stores give the same p95 for the same spans, and no interpolation adds a fraction of a nanosecond.
+- **Exact arithmetic.** The limit is `m / 10^s` percent, held as integers like `--max-delta-pp`. The candidate p95 `c` regressed when `c * 10^(s+2) > b * (10^(s+2) + m)` in `u128`, so an increase equal to the limit passes, as `delta_pp` equal to `--max-delta-pp` does, and a baseline p95 of 0 lets only a candidate p95 of 0 pass. `increase_pct` is for a reader and is `null` when the baseline p95 is 0.
+- **When latency is judged.** Only when the 5xx rate of the route is a `pass` or a `regression`. A route with fewer spans than expected is `inconclusive` for the rate, and its report has no `latency`.
+- **No p95.** A revision whose every span is a 5xx has no p95. Its `latency` is `inconclusive` with the reason `no_spans_without_5xx`, and the route is `inconclusive` unless its rate regressed.
+- **The status of a route** is the worst of its two checks, by the same `verdict::worst` that orders routes: `regression` when either check regressed, otherwise `inconclusive` when the latency is, otherwise `pass`. `regressions` names the checks that regressed, `http_5xx_rate` and `p95_latency`, so a caller knows which one to look at without comparing numbers.
+- **Few spans.** With fewer than 72 spans without a 5xx on a revision, the nearest-rank p95 can be the largest duration, which bounds the p95 of the revision from above with less than 97.5% confidence: 72 is the smallest `n` with `0.95^n <= 0.025`. `warnings` then holds `few_spans_for_p95`. Like the other warnings it never changes the status or the exit code.
+- **The duration of a span** is `duration_ns` on `imbhd` and `Duration` on ClickHouse. A span that ends before it starts has 0 on `imbhd` and a value at or above 2^63 on ClickHouse, and `src/rows.rs` reads such a value as 0, so both stores agree. A row without a duration fails the query with exit code 4.
+
+### The text
+
+The headline names the checks that regressed, such as `the p95 latency of the candidate rose by more than the allowance`, or the revision without a p95. The facts add `p95  95.0 ms to 114.0 ms (+20%)` and `p95 allowed  +20%`. With several routes, the table adds a `p95` column with the increase of each route.
+
+### The schema
+
+| Question | Choice | Rejected |
+| --- | --- | --- |
+| Version | `schema_version` stays 1. Without the flag no field changes, and the new fields appear only for a caller that passes the new flag. | `schema_version` 2, which breaks every caller for a check that only a new caller asks for. |
+| Where the fields go | `latency` and `regressions` next to the rate fields of a route, and `max_p95_increase_pct` next to `max_delta_pp`. | A `checks` array that holds the rate too, which moves `delta_pp` away from where every caller reads it. |
+| An inconclusive compared route | The compared form allows `inconclusive` only with `latency`, and rules in `status_of_the_checks` tie the status to `regressions` and `latency.status`. | A third form for it, which would repeat every rate field. |
+
+### What `scripts/verify all` confirms
+
+On `imbhd` 0.9.0 and on ClickHouse through the Collector, with byte-identical stdout: 100 spans per revision with durations of `(i + 1)` ms and `(i + 1) * 1.2` ms pass `--max-p95-increase-pct 20` at exactly +20%, with p95s of 95 ms and 114 ms; `(i + 1) * 1200001` ns is a regression with a candidate p95 of 114000095 ns and `regressions` `["p95_latency"]`; ten 5xx spans of the shortest durations leave a candidate p95 of 96 ms, the p95 of the other 90; and without the flag the same spans pass with no field about latency.
+
 ## The revisions command
 
 `compare` needs the `pod-template-hash` of both revisions. `revisions` reads them from the same SERVER spans that `compare` counts, so a caller needs no `kubectl` and no cluster credentials, and `revgate` keeps IMBH as its one outside system. A ReplicaSet that served no request of the run does not appear, and that is the revision that `compare` could not judge anyway. Without [the Kubernetes mode](#the-kubernetes-mode), the ReplicaSet revision number and the ready replicas are not part of the output.
@@ -936,16 +971,17 @@ Every candidate built with Rust 1.85. The licenses that `deny.toml` adds for the
 
 `scripts/verify-kind all` runs the test on kind. It creates a cluster from a pinned kind v0.33.0 node image, deploys `imbhd` 0.9.0 and the sample app from `deploy/kind/demo.yaml`, and runs the built CLI on the host against `imbhd` through a NodePort. The checkout Deployment has two replicas and a RollingUpdate with `maxSurge: 1` and `maxUnavailable: 0`.
 
-Every revision differs from the one before only in an environment variable, `FAIL_PERCENT` or `ROLLOUT`, which `kubectl set env` changes. The image and `service.version` stay the same. The test confirms each rollout with `kubectl rollout status`, waits until the Pods of every other revision are deleted, and reads the revision from the `pod-template-hash` label of the ReplicaSet. The sender sends `GET /checkout?i=<n>` with the run ID and a `traceparent`, and records the real status, the `x-revgate-revision` response header, and the trace ID of every request. The test fails when a tally, the status, the exit code, `delta_pp`, or an `evidence` trace ID differs from what the sender recorded.
+Every revision differs from the one before only in an environment variable, `FAIL_PERCENT`, `ROLLOUT`, or `DELAY_MS`, which `kubectl set env` changes. The image and `service.version` stay the same. The test confirms each rollout with `kubectl rollout status`, waits until the Pods of every other revision are deleted, and reads the revision from the `pod-template-hash` label of the ReplicaSet. The sender sends `GET /checkout?i=<n>` with the run ID and a `traceparent`, and records the real status, the `x-revgate-revision` response header, and the trace ID of every request. The test fails when a tally, the status, the exit code, `delta_pp`, or an `evidence` trace ID differs from what the sender recorded.
 
 | Situation | Expected result | How the test makes it |
 | --- | --- | --- |
 | 100 requests each, zero 5xx on both | `pass`, exit code 0 | Two rollouts with `FAIL_PERCENT=0` and different `ROLLOUT` values. |
 | 100 requests each, 5xx rises from 0 to 10 | `regression`, +10 percentage points, candidate failure trace IDs, exit code 1 | The candidate rollout sets `FAIL_PERCENT=10`, so indexes 0 to 9 of 100 answer 500. |
 | Only 80 candidate traces arrive before the timeout | `inconclusive`, expected 100 and observed 80, exit code 3 | The sender sends 80 requests to the candidate, and `--timeout 15s` must hold for the wall time of the command. |
+| 100 requests each, the candidate waits 50 ms on each | `regression` of `p95_latency` with `--max-p95-increase-pct 20`, `delta_pp` 0, exit code 1 | The candidate rollout sets `DELAY_MS=50`, and the sample app sleeps that long inside the span of every `/checkout` request. |
 | Both revisions serve requests at once and a span is sent twice | Counts are per serving revision. The repeated span counts once. | See below. |
 
-The fourth row needs two revisions behind one Service at a known moment. The test sets `minReadySeconds: 3600` and `progressDeadlineSeconds: 3700`, then changes the template. With `maxSurge: 1` and `maxUnavailable: 0`, the controller starts one new Pod and keeps both old Pods until the new Pod has been ready for an hour. The test waits until the new Pod is ready, pauses the rollout with `kubectl rollout pause`, and probes `/healthz` through the Service until both revisions have answered. It then sends 200 requests, and kube-proxy splits them between the revisions. The OpenTelemetry SDK does not resend a span on request, so `scripts/kind-traffic.py resend` reads 20 stored spans of the run from `imbhd` and posts them again with the same trace ID, span ID, resource, and attributes. The test checks that `imbhd` holds 220 rows and that `compare` counts the 200 requests of the sender. A fifth journey checks the attributes of every span that the app stored for the first row.
+The last row needs two revisions behind one Service at a known moment. The test sets `minReadySeconds: 3600` and `progressDeadlineSeconds: 3700`, then changes the template. With `maxSurge: 1` and `maxUnavailable: 0`, the controller starts one new Pod and keeps both old Pods until the new Pod has been ready for an hour. The test waits until the new Pod is ready, pauses the rollout with `kubectl rollout pause`, and probes `/healthz` through the Service until both revisions have answered. It then sends 200 requests, and kube-proxy splits them between the revisions. The OpenTelemetry SDK does not resend a span on request, so `scripts/kind-traffic.py resend` reads 20 stored spans of the run from `imbhd` and posts them again with the same trace ID, span ID, resource, and attributes. The test checks that `imbhd` holds 220 rows and that `compare` counts the 200 requests of the sender. A fifth journey checks the attributes of every span that the app stored for the first row.
 
 A sixth journey, `kind-revisions`, runs `revisions` on the paused rollout. It sends 20 requests of its own run before the template changes, while only the baseline serves, and 40 more while both revisions serve. `revisions` must list the baseline and then the candidate, with the tallies that the sender saw, and in the order of the `deployment.kubernetes.io/revision` annotations of the ReplicaSets that have ready Pods.
 
@@ -961,7 +997,7 @@ The `kind-example-` journeys run `examples/rollout/deployment.sh` as it is writt
 
 The `kind-argo-rollouts-` journeys install Argo Rollouts v1.10.2 and run the Rollout `checkout-canary` of `deploy/kind/argo-rollouts.yaml`, whose analysis step runs `judge.sh` as a Job from an image built from `examples/rollout/argo-rollouts/Dockerfile`. A pass must promote the canary, and a regression and a `query_failed` must abort the Rollout and keep the stable revision.
 
-`tests/` runs these four rows against a fake `imbhd`, and `scripts/verify all` runs the first three against a real `imbhd` with spans that a script sends. `scripts/verify all` also runs `send` against a stand-in app that answers as two revisions and posts the SERVER span of each request to `imbhd`, then judges the run with `compare` and checks the same counts as `kind-send`.
+`tests/` runs these five rows against a fake `imbhd`, and `scripts/verify all` runs the first four against a real `imbhd` with spans that a script sends. `scripts/verify all` also runs `send` against a stand-in app that answers as two revisions and posts the SERVER span of each request to `imbhd`, then judges the run with `compare` and checks the same counts as `kind-send`.
 
 ### What `scripts/verify-kind all` confirmed
 

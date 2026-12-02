@@ -14,12 +14,14 @@ use clap_complete::shells;
 
 use crate::clickhouse::{self, Login, Table};
 use crate::domain::{
-    AttributeName, AttributeNames, DeploymentName, Identifier, MaxDeltaPp, Namespace,
-    REVISION_ATTRIBUTE, RUN_ID_ATTRIBUTE, Revision, Route, Routes, RunId, STATUS_ATTRIBUTE,
-    TraceId,
+    AttributeName, AttributeNames, DeploymentName, Identifier, MaxDeltaPp, MaxP95IncreasePct,
+    Namespace, REVISION_ATTRIBUTE, RUN_ID_ATTRIBUTE, Revision, Route, Routes, RunId,
+    STATUS_ATTRIBUTE, TraceId,
 };
 use crate::report::text::{Rerun, StoreFlag};
-use crate::store::{CaCertificates, DoctorQuery, RevisionQuery, SpanQuery, TraceQuery};
+use crate::store::{
+    CaCertificates, DoctorQuery, DurationColumn, RevisionQuery, SpanQuery, TraceQuery,
+};
 use crate::target::{Header, Plan, Url};
 
 #[derive(Debug, Parser)]
@@ -366,6 +368,11 @@ pub struct CompareArgs {
     /// with at most 9 digits after the point.
     #[arg(long, default_value = "5")]
     pub max_delta_pp: MaxDeltaPp,
+    /// Largest allowed increase of the p95 latency of the spans without a 5xx on each route,
+    /// in percent of the baseline p95, such as `20` or `12.5`, with at most 9 digits after the
+    /// point. Without it, latency is not judged.
+    #[arg(long)]
+    pub max_p95_increase_pct: Option<MaxP95IncreasePct>,
     /// Time limit for the whole command, such as `30s` or `2m`, at most `24h`.
     #[arg(long, default_value = "30s", value_parser = parse_timeout)]
     pub timeout: Duration,
@@ -386,6 +393,10 @@ impl CompareArgs {
             routes: self.routes.clone(),
             baseline: self.baseline.clone(),
             candidate: self.candidate.clone(),
+            durations: match self.max_p95_increase_pct {
+                Some(_) => DurationColumn::Read,
+                None => DurationColumn::Skip,
+            },
         }
     }
 }

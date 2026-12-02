@@ -514,6 +514,9 @@ journeys() {
 	send --deployment routes journey-routes aaaaaaaaaa:100:0 bbbbbbbbbb:100:0 >/dev/null
 	send --deployment routes --route 'POST /cart' journey-routes aaaaaaaaaa:100:0 bbbbbbbbbb:100:10 >/dev/null
 	send --deployment routes --route "GET /o'brien\\N\\" journey-routes aaaaaaaaaa:100:0 bbbbbbbbbb:100:0 >/dev/null
+	send --deployment latency journey-latency aaaaaaaaaa:100:0:ramp-1000000 bbbbbbbbbb:100:0:ramp-1200000 >/dev/null
+	send --deployment latency journey-latency-slow aaaaaaaaaa:100:0:ramp-1000000 bbbbbbbbbb:100:0:ramp-1200001 >/dev/null
+	send --deployment latency journey-latency-failing aaaaaaaaaa:100:0:ramp-1000000 bbbbbbbbbb:100:10:ramp-1000000 >/dev/null
 	if ! synced >"$root/synced.txt"; then
 		cat "$root/synced.txt"
 		exit 1
@@ -607,6 +610,17 @@ journeys() {
 	journey compare-renamed-attributes-from-environment 1 '"candidate":{"revision":"bbbbbbbbbb","observed":100,"http_5xx":10},"delta_pp":10.0' \
 		--run-id journey-renamed --route 'GET /checkout'
 	unset REVGATE_REVISION_ATTRIBUTE REVGATE_RUN_ID_ATTRIBUTE REVGATE_STATUS_ATTRIBUTE
+	compare_deployment=latency
+	journey compare-p95-at-the-limit 0 '"latency":{"status":"pass","baseline_p95_ns":95000000,"candidate_p95_ns":114000000,"increase_pct":20.0},"regressions":[]' \
+		--run-id journey-latency --route 'GET /checkout' --max-p95-increase-pct 20
+	journey compare-p95-above-the-limit 1 '"candidate_p95_ns":114000095,' \
+		--run-id journey-latency-slow --route 'GET /checkout' --max-p95-increase-pct 20
+	journey compare-p95-names-the-latency-check 1 '"regressions":["p95_latency"],"evidence"' \
+		--run-id journey-latency-slow --route 'GET /checkout' --max-p95-increase-pct 20
+	journey compare-p95-without-the-5xx-spans 1 '"candidate_p95_ns":96000000,' \
+		--run-id journey-latency-failing --route 'GET /checkout' --max-p95-increase-pct 20
+	journey compare-p95-without-a-limit-judges-only-the-rate 0 '"delta_pp":0.0,"max_delta_pp":5.0,"resolution_pp"' \
+		--run-id journey-latency-slow --route 'GET /checkout'
 	compare_deployment=routes
 	journey compare-routes-one-regressed 1 '"routes":[{"route":"GET /checkout","status":"pass",' \
 		--run-id journey-routes --route 'GET /checkout' --route 'POST /cart'

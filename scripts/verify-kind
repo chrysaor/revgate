@@ -284,7 +284,7 @@ retire_others() {
 }
 
 roll() {
-	node_kubectl --namespace demo set env deployment/checkout FAIL_PERCENT="$1" ROLLOUT="$2" >/dev/null
+	node_kubectl --namespace demo set env deployment/checkout FAIL_PERCENT="$1" ROLLOUT="$2" DELAY_MS="${3:-0}" >/dev/null
 	node_kubectl --namespace demo rollout status deployment/checkout --timeout=180s >>"$rollouts"
 	rolled="$(current_revision)"
 	if [ -z "$rolled" ]; then
@@ -292,7 +292,7 @@ roll() {
 		exit 1
 	fi
 	retire_others "$rolled"
-	describe_state "FAIL_PERCENT=$1 ROLLOUT=$2 rolled out as $rolled"
+	describe_state "FAIL_PERCENT=$1 ROLLOUT=$2 DELAY_MS=${3:-0} rolled out as $rolled"
 	echo "$rolled"
 }
 
@@ -672,6 +672,19 @@ journeys() {
 	$traffic trace "$imbh_url" "$trace_id" --report "$dir/stdout.json" --exit-code "$dir/exit-code.txt" --status ok \
 		--log "$root/$id/candidate.jsonl" --fail-percent 10 >"$dir/check.txt" && verdict_status=0 || verdict_status=$?
 	record kind-trace "$verdict_status" "$dir"
+
+	id=kind-latency
+	run="$id-$suffix"
+	mkdir -p "$root/$id"
+	baseline="$(roll 0 2)"
+	send_requests "$root/$id" "$run" 100 baseline
+	candidate="$(roll 0 2 50)"
+	send_requests "$root/$id" "$run" 100 candidate
+	run_compare "$root/$id" --run-id "$run" --baseline "$baseline" --candidate "$candidate" \
+		--expected-per-revision 100 --max-delta-pp 5 --max-p95-increase-pct 20 --timeout 60s
+	verdict "$id" --baseline "$baseline" --candidate "$candidate" --status regression --expected-per-revision 100 \
+		--expect baseline=100:0 --expect candidate=100:0 --delta-pp 0 --regressions p95_latency \
+		--candidate-p95-at-least-ns 50000000 "$root/$id/baseline.jsonl" "$root/$id/candidate.jsonl"
 
 	id=kind-inconclusive
 	run="$id-$suffix"

@@ -32,6 +32,7 @@ Each feature file starts with an H1 title and one paragraph that describes the b
 
 - [Compare verdicts](./compare-verdicts.md) covers `pass`, `regression`, `inconclusive`, and evidence.
 - [Compare several routes](./compare-several-routes.md) covers `--route` given more than once, the worst status, and the `routes` array.
+- [Judge the p95 latency](./judge-latency.md) covers `--max-p95-increase-pct`, the p95 of the spans without a 5xx, and `regressions`.
 - [Which spans count](./which-spans-count.md) covers resent spans, other runs, other routes, and CLIENT spans.
 - [Reject bad arguments](./reject-bad-arguments.md) covers exit code 2 and values that must not reach SQL.
 - [List revisions](./list-revisions.md) covers `revisions`, its order, its filters, and `schema revisions`.

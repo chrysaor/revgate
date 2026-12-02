@@ -8,12 +8,14 @@ use serde::Serialize;
 
 use crate::diagnosis::{Check, Diagnosis};
 use crate::domain::{
-    AttributeNames, ClusterView, MaxDeltaPp, ReplicaSetState, RevisionSummary, RevisionTally, RunId,
+    AttributeNames, ClusterView, MaxDeltaPp, MaxP95IncreasePct, ReplicaSetState, RevisionSummary,
+    RevisionTally, RunId,
 };
 use crate::send::SendTally;
 use crate::trace::{SpanKind, SpanStatus, TraceView};
 use crate::verdict::{
-    Evidence, InconclusiveReason, Kind, Resolution, RouteVerdict, Verdict, Warning, worst,
+    Check as VerdictCheck, Evidence, InconclusiveReason, Kind, Latency, P95s, Resolution,
+    RouteVerdict, Verdict, Warning, worst,
 };
 
 pub mod text;
@@ -97,6 +99,7 @@ struct EvidenceOutput {
 enum WarningOutput {
     AllowanceBelowResolution,
     AllowanceWithinChance,
+    FewSpansForP95,
 }
 
 #[derive(Debug, Serialize)]
@@ -112,6 +115,39 @@ struct ResolutionOutput {
     warnings: Vec<WarningOutput>,
 }
 
+#[derive(Debug, Clone, Copy, Serialize)]
+enum LatencyReason {
+    #[serde(rename = "no_spans_without_5xx")]
+    NoSpansWithout5xx,
+}
+
+/// The p95 latency of the spans without a 5xx of each revision, and its judgment.
+#[derive(Debug, Serialize)]
+struct LatencyOutput {
+    status: Status,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<LatencyReason>,
+    baseline_p95_ns: Option<u64>,
+    candidate_p95_ns: Option<u64>,
+    increase_pct: Option<f64>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+enum RegressionOutput {
+    #[serde(rename = "http_5xx_rate")]
+    Http5xxRate,
+    #[serde(rename = "p95_latency")]
+    P95Latency,
+}
+
+/// The latency of a route and the checks it failed, present only when a p95 limit is given and
+/// the 5xx rate of the route is conclusive.
+#[derive(Debug, Serialize)]
+struct LatencyChecks {
+    latency: LatencyOutput,
+    regressions: Vec<RegressionOutput>,
+}
+
 #[derive(Debug, Serialize)]
 pub struct CompareOutput {
     schema_version: u32,
@@ -124,8 +160,12 @@ pub struct CompareOutput {
     #[serde(skip_serializing_if = "Option::is_none")]
     delta_pp: Option<f64>,
     max_delta_pp: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_p95_increase_pct: Option<f64>,
     #[serde(flatten)]
     resolution: Option<ResolutionOutput>,
+    #[serde(flatten)]
+    latency: Option<LatencyChecks>,
     evidence: Vec<EvidenceOutput>,
 }
 
@@ -142,6 +182,8 @@ pub struct RouteOutput {
     delta_pp: Option<f64>,
     #[serde(flatten)]
     resolution: Option<ResolutionOutput>,
+    #[serde(flatten)]
+    latency: Option<LatencyChecks>,
     evidence: Vec<EvidenceOutput>,
     #[serde(skip)]
     kind: Kind,
@@ -155,6 +197,8 @@ pub struct RoutesOutput {
     status: Status,
     expected_per_revision: u64,
     max_delta_pp: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_p95_increase_pct: Option<f64>,
     routes: Vec<RouteOutput>,
 }
 
@@ -320,6 +364,7 @@ fn resolution_output(resolution: &Resolution) -> ResolutionOutput {
             .map(|warning| match warning {
                 Warning::AllowanceBelowResolution => WarningOutput::AllowanceBelowResolution,
                 Warning::AllowanceWithinChance => WarningOutput::AllowanceWithinChance,
+                Warning::FewSpansForP95 => WarningOutput::FewSpansForP95,
             })
             .collect(),
     }
@@ -350,9 +395,58 @@ fn verdict_parts(verdict: &Verdict) -> (Option<Reason>, Option<f64>, Option<&Res
     }
 }
 
-/// The report of `compare` for one route. Its status and exit code come from the kind of
-/// verdict alone: the warnings of a compared verdict are fields of the report and change
-/// neither.
+/// The increase of the candidate p95 over the baseline p95, in percent of the baseline p95.
+/// A baseline p95 of 0 has none.
+fn increase_pct(p95s: P95s) -> Option<f64> {
+    let (b, c) = (p95s.baseline_ns, p95s.candidate_ns);
+    let percent = |rise: u64| rise as f64 * 100.0 / b as f64;
+    (b > 0).then(|| match c.checked_sub(b) {
+        Some(rise) => percent(rise),
+        None => -percent(b - c),
+    })
+}
+
+fn latency_output(latency: Latency) -> LatencyOutput {
+    let judged = |status, p95s: P95s| LatencyOutput {
+        status,
+        reason: None,
+        baseline_p95_ns: Some(p95s.baseline_ns),
+        candidate_p95_ns: Some(p95s.candidate_ns),
+        increase_pct: increase_pct(p95s),
+    };
+    match latency {
+        Latency::Pass(p95s) => judged(Status::Pass, p95s),
+        Latency::Regression(p95s) => judged(Status::Regression, p95s),
+        Latency::Inconclusive {
+            baseline_p95_ns,
+            candidate_p95_ns,
+        } => LatencyOutput {
+            status: Status::Inconclusive,
+            reason: Some(LatencyReason::NoSpansWithout5xx),
+            baseline_p95_ns,
+            candidate_p95_ns,
+            increase_pct: None,
+        },
+    }
+}
+
+fn latency_checks(judged: &RouteVerdict) -> Option<LatencyChecks> {
+    judged.latency.map(|latency| LatencyChecks {
+        latency: latency_output(latency),
+        regressions: judged
+            .regressions()
+            .into_iter()
+            .map(|check| match check {
+                VerdictCheck::Http5xxRate => RegressionOutput::Http5xxRate,
+                VerdictCheck::P95Latency => RegressionOutput::P95Latency,
+            })
+            .collect(),
+    })
+}
+
+/// The report of `compare` for one route whose latency is not judged. Its status and exit code
+/// come from the kind of verdict alone: the warnings of a compared verdict are fields of the
+/// report and change neither.
 pub fn verdict(
     verdict: &Verdict,
     baseline: &RevisionTally,
@@ -362,6 +456,26 @@ pub fn verdict(
     max_delta_pp: MaxDeltaPp,
 ) -> Report {
     let status = kind_status(verdict.kind());
+    one_route(
+        status,
+        verdict,
+        None,
+        (baseline, candidate, evidence),
+        expected_per_revision,
+        (max_delta_pp, None),
+    )
+}
+
+/// The report of one route: the rate verdict, the latency checks when they were made, and the
+/// counts and evidence. `status` is the worst kind of the checks.
+fn one_route(
+    status: Status,
+    verdict: &Verdict,
+    latency: Option<LatencyChecks>,
+    (baseline, candidate, evidence): (&RevisionTally, &RevisionTally, &[Evidence]),
+    expected_per_revision: NonZeroU64,
+    (max_delta_pp, max_p95_increase_pct): (MaxDeltaPp, Option<MaxP95IncreasePct>),
+) -> Report {
     let (reason, delta_pp, resolution) = verdict_parts(verdict);
     Report {
         status,
@@ -374,14 +488,16 @@ pub fn verdict(
             candidate: tally_output(candidate),
             delta_pp,
             max_delta_pp: max_delta_pp.nearest_f64(),
+            max_p95_increase_pct: max_p95_increase_pct.map(MaxP95IncreasePct::nearest_f64),
             resolution: resolution.map(resolution_output),
+            latency,
             evidence: evidence_output(evidence),
         }),
     }
 }
 
 fn route_output(judged: &RouteVerdict) -> RouteOutput {
-    let kind = judged.verdict.kind();
+    let kind = judged.kind();
     let (reason, delta_pp, resolution) = verdict_parts(&judged.verdict);
     RouteOutput {
         route: judged.route.as_str().to_owned(),
@@ -391,30 +507,33 @@ fn route_output(judged: &RouteVerdict) -> RouteOutput {
         candidate: tally_output(&judged.candidate),
         delta_pp,
         resolution: resolution.map(resolution_output),
+        latency: latency_checks(judged),
         evidence: evidence_output(&judged.evidence),
         kind,
     }
 }
 
-/// The report of `compare`. One route gives the report of its verdict, as `verdict` does.
-/// Several routes give the worst status of their verdicts, whose exit code is the exit code
-/// of the run, and the verdict of each route in the order given.
+/// The report of `compare`. One route gives the report of its verdict alone. Several routes
+/// give the worst status of their verdicts, whose exit code is the exit code of the run, and
+/// the verdict of each route in the order given. The status of a route is the worst kind of
+/// its checks: the 5xx rate, and the p95 latency when `max_p95_increase_pct` is given.
 pub fn compare(
     judged: &[RouteVerdict],
     expected_per_revision: NonZeroU64,
     max_delta_pp: MaxDeltaPp,
+    max_p95_increase_pct: Option<MaxP95IncreasePct>,
 ) -> Report {
     if let [one] = judged {
-        return verdict(
+        return one_route(
+            kind_status(one.kind()),
             &one.verdict,
-            &one.baseline,
-            &one.candidate,
-            &one.evidence,
+            latency_checks(one),
+            (&one.baseline, &one.candidate, &one.evidence),
             expected_per_revision,
-            max_delta_pp,
+            (max_delta_pp, max_p95_increase_pct),
         );
     }
-    let status = kind_status(worst(judged.iter().map(|j| &j.verdict)));
+    let status = kind_status(worst(judged.iter().map(RouteVerdict::kind)));
     Report {
         status,
         output: Output::Routes(RoutesOutput {
@@ -422,6 +541,7 @@ pub fn compare(
             status,
             expected_per_revision: expected_per_revision.get(),
             max_delta_pp: max_delta_pp.nearest_f64(),
+            max_p95_increase_pct: max_p95_increase_pct.map(MaxP95IncreasePct::nearest_f64),
             routes: judged.iter().map(route_output).collect(),
         }),
     }
@@ -894,6 +1014,7 @@ mod properties {
         match warning {
             Warning::AllowanceBelowResolution => "allowance_below_resolution",
             Warning::AllowanceWithinChance => "allowance_within_chance",
+            Warning::FewSpansForP95 => "few_spans_for_p95",
         }
     }
 
@@ -984,6 +1105,7 @@ mod properties {
                         span_id: span_id.parse().unwrap(),
                         revision: "cand".parse().unwrap(),
                         http_status: HttpStatus::try_from(http_status).unwrap(),
+                        duration_ns: None,
                     })
                     .collect()
             },
@@ -1013,6 +1135,7 @@ mod properties {
                     |(route, (verdict, baseline, candidate, failures))| RouteVerdict {
                         route: route.clone(),
                         verdict,
+                        latency: None,
                         baseline,
                         candidate,
                         evidence: evidence(failures),
@@ -1022,12 +1145,76 @@ mod properties {
         })
     }
 
+    fn latency() -> impl Strategy<Value = Latency> {
+        let p95s = (any::<u64>(), any::<u64>()).prop_map(|(baseline_ns, candidate_ns)| P95s {
+            baseline_ns,
+            candidate_ns,
+        });
+        prop_oneof![
+            p95s.clone().prop_map(Latency::Pass),
+            p95s.prop_map(Latency::Regression),
+            (proptest::option::of(any::<u64>()), any::<bool>()).prop_map(|(p95, baseline)| {
+                if baseline {
+                    Latency::Inconclusive {
+                        baseline_p95_ns: None,
+                        candidate_p95_ns: p95,
+                    }
+                } else {
+                    Latency::Inconclusive {
+                        baseline_p95_ns: p95,
+                        candidate_p95_ns: None,
+                    }
+                }
+            }),
+        ]
+    }
+
+    fn with_latency(judged: Vec<RouteVerdict>) -> impl Strategy<Value = Vec<RouteVerdict>> {
+        let count = judged.len();
+        (
+            Just(judged),
+            proptest::collection::vec((latency(), any::<bool>()), count),
+        )
+            .prop_map(|(judged, latencies)| {
+                judged
+                    .into_iter()
+                    .zip(latencies)
+                    .map(|(mut judged, (latency, few))| {
+                        if let Verdict::Pass { resolution, .. }
+                        | Verdict::Regression { resolution, .. } = &mut judged.verdict
+                        {
+                            if few && latency.kind() != Kind::Inconclusive {
+                                resolution.warnings.push(Warning::FewSpansForP95);
+                            }
+                            judged.latency = Some(latency);
+                        }
+                        judged
+                    })
+                    .collect()
+            })
+    }
+
     fn status_name(kind: Kind) -> &'static str {
         match kind {
             Kind::Pass => "pass",
             Kind::Inconclusive => "inconclusive",
             Kind::Regression => "regression",
         }
+    }
+
+    #[test]
+    fn the_increase_of_the_p95_is_signed_and_absent_for_a_baseline_of_0() {
+        let increase = |baseline_ns, candidate_ns| {
+            increase_pct(P95s {
+                baseline_ns,
+                candidate_ns,
+            })
+        };
+        assert_eq!(increase(100, 150), Some(50.0));
+        assert_eq!(increase(200, 150), Some(-25.0));
+        assert_eq!(increase(200, 200), Some(0.0));
+        assert_eq!(increase(u64::MAX, 0), Some(-100.0));
+        assert_eq!(increase(0, 5), None);
     }
 
     proptest! {
@@ -1041,7 +1228,7 @@ mod properties {
         ) {
             let expected = NonZeroU64::new(expected).unwrap();
             let allowance: MaxDeltaPp = allowances::text(allowance).parse().unwrap();
-            let report = compare(&judged, expected, allowance);
+            let report = compare(&judged, expected, allowance, None);
             let want = judged.iter().map(|j| j.verdict.kind()).max().unwrap();
             check(&report, status_name(want))?;
             let output = serde_json::to_value(&report.output).unwrap();
@@ -1069,6 +1256,47 @@ mod properties {
                     fields.insert("route".to_owned(), Value::from(judged.route.as_str()));
                     prop_assert_eq!(route, &alone);
                 }
+            }
+        }
+
+        #[test]
+        fn a_report_with_a_p95_limit_matches_the_schema_and_has_the_worst_status_of_the_checks(
+            judged in route_verdicts().prop_flat_map(with_latency),
+            expected in 1u64..,
+            allowance in allowances::valid(),
+            limit in allowances::valid(),
+        ) {
+            let expected = NonZeroU64::new(expected).unwrap();
+            let allowance: MaxDeltaPp = allowances::text(allowance).parse().unwrap();
+            let limit: MaxP95IncreasePct = allowances::text(limit).parse().unwrap();
+            let report = compare(&judged, expected, allowance, Some(limit));
+            let kinds: Vec<Kind> = judged
+                .iter()
+                .map(|j| j.verdict.kind().max(j.latency.map_or(Kind::Pass, |l| l.kind())))
+                .collect();
+            check(&report, status_name(kinds.iter().copied().max().unwrap()))?;
+            let output = serde_json::to_value(&report.output).unwrap();
+            prop_assert_eq!(&output["max_p95_increase_pct"], &Value::from(limit.nearest_f64()));
+            let routes = match output.get("routes") {
+                Some(routes) => routes.as_array().unwrap().clone(),
+                None => vec![output.clone()],
+            };
+            for ((route, judged), kind) in routes.iter().zip(&judged).zip(kinds) {
+                prop_assert_eq!(&route["status"], status_name(kind));
+                let Some(latency) = judged.latency else {
+                    prop_assert!(route.get("latency").is_none(), "{route}");
+                    prop_assert!(route.get("regressions").is_none(), "{route}");
+                    continue;
+                };
+                prop_assert_eq!(&route["latency"]["status"], status_name(latency.kind()));
+                let mut want = Vec::new();
+                if judged.verdict.kind() == Kind::Regression {
+                    want.push("http_5xx_rate");
+                }
+                if latency.kind() == Kind::Regression {
+                    want.push("p95_latency");
+                }
+                prop_assert_eq!(&route["regressions"], &Value::from(want));
             }
         }
 

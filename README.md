@@ -101,6 +101,10 @@ With 100 requests per revision and no failure, the interval is -2.7 to +2.7 poin
 
 The columns are `--max-delta-pp`. A test in `src/verdict.rs` computes the table with the same code as `compare` and fails when this one differs. A candidate whose rate does rise needs more requests than the table gives, because its interval moves toward the allowance. [The design](docs/design.md#resolution-and-chance) explains the choice of the interval.
 
+## Latency
+
+`--max-p95-increase-pct 20` also judges the p95 latency of each route: the candidate p95 may be at most 20% above the baseline p95. The p95 is over the spans without a 5xx, by nearest rank, and the comparison is exact, so an increase of exactly 20% passes. The report adds `max_p95_increase_pct`, a `latency` object with both p95s in nanoseconds, and `regressions`, the checks that regressed: `http_5xx_rate`, `p95_latency`, or both. A route is a regression when either check is. A revision whose every span failed has no p95, and its route is `inconclusive` unless its 5xx rate regressed. With fewer than 72 spans without a 5xx on a revision, `warnings` holds `few_spans_for_p95`. Without the flag, revgate reads no duration and its output does not change. [The design](docs/design.md#p95-latency) explains the choices.
+
 ## Install
 
 ```sh
@@ -296,10 +300,10 @@ TLS is the default feature `tls`. `cargo install revgate --locked --no-default-f
 
 | Exit code | Status | Meaning |
 | --- | --- | --- |
-| 0 | `pass` | The 5xx rate rose by no more than `--max-delta-pp` percentage points, with or without a warning. |
-| 1 | `regression` | The 5xx rate rose by more than `--max-delta-pp` percentage points, with or without a warning. |
+| 0 | `pass` | The 5xx rate rose by no more than `--max-delta-pp` percentage points, and the p95 by no more than `--max-p95-increase-pct` when given, with or without a warning. |
+| 1 | `regression` | The 5xx rate rose by more than `--max-delta-pp` percentage points, or the p95 by more than `--max-p95-increase-pct`, with or without a warning. |
 | 2 | none | A required argument is missing or malformed. |
-| 3 | `inconclusive` | A revision has fewer spans than `--expected-per-revision`. More spans than that are all counted. |
+| 3 | `inconclusive` | A revision has fewer spans than `--expected-per-revision`, or with `--max-p95-increase-pct` has no span without a 5xx. More spans than expected are all counted. |
 | 4 | `query_failed` | The request to the trace store failed or the response could not be read. |
 | 5 | none | revgate could not encode or write its report. |
 
@@ -501,7 +505,7 @@ Print the JSON Schema of the output with `revgate schema doctor`. The same schem
 
 ## Limits
 
-- It compares HTTP 5xx responses only. Latency, 4xx responses, and gRPC status codes are not part of the verdict.
+- It compares HTTP 5xx responses, and the p95 latency with `--max-p95-increase-pct`. 4xx responses and gRPC status codes are not part of the verdict.
 - One command judges at most 32 routes.
 - It reads traces from IMBH or from the table of the ClickHouse exporter, over `http://` or `https://`. It sends a user and a password to ClickHouse only, and no other credential, so a proxy that asks for a token or a client certificate rejects it.
 - It counts every span that it finds, so the app must keep every trace of a test run.

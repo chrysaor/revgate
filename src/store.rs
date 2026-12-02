@@ -62,6 +62,15 @@ pub struct SpanQuery {
     pub routes: Routes,
     pub baseline: Revision,
     pub candidate: Revision,
+    pub durations: DurationColumn,
+}
+
+/// Whether the query of `compare` selects the duration of each span, which it does only when
+/// a p95 latency limit is given.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DurationColumn {
+    Skip,
+    Read,
 }
 
 /// Selects the SERVER spans of one Deployment, of one test run and one route when they are
