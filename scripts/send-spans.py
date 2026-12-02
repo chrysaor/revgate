@@ -35,9 +35,9 @@ def encode_span(trace_id, span_id, parent_span_id, name, kind, attrs, start, end
         body += ld(9, kv(key, value))
     return body
 
-def span(seed, name, kind, attrs, now):
+def span(seed, name, kind, attrs, now, duration=1_000_000):
     digest = hashlib.sha256(seed.encode()).digest()
-    return encode_span(digest[:16], digest[16:24], b"", name, kind, attrs, now, now + 1_000_000), digest[:16].hex()
+    return encode_span(digest[:16], digest[16:24], b"", name, kind, attrs, now, now + duration), digest[:16].hex()
 
 def request(resource_attrs, spans, scope="probe"):
     resource = b"".join(ld(1, kv(k, v)) for k, v in resource_attrs.items())
@@ -94,12 +94,13 @@ def main():
             if mode == "renamed":
                 attrs = renamed(attrs)
             name = "GET" if i == 0 and mode == "no-route" else QUOTED_ROUTE if mode == "quoted-route" else route
-            body, trace_id = span(f"{seed}/{revision}/{i}", name, SERVER, attrs, now + i)
+            duration = (i + 1) * int(mode[len("ramp-"):]) if mode.startswith("ramp-") else 1_000_000
+            body, trace_id = span(f"{seed}/{revision}/{i}", name, SERVER, attrs, now + i, duration)
             spans.append(body)
             if i < 20:
                 if mode == "conflict" and i == 0:
                     attrs = dict(attrs, **{"http.response.status_code": 700 - status})
-                resent.append(span(f"{seed}/{revision}/{i}", name, SERVER, attrs, now + i)[0])
+                resent.append(span(f"{seed}/{revision}/{i}", name, SERVER, attrs, now + i, duration)[0])
             if status == 500:
                 failed.append(trace_id)
         noise_attrs = renamed if mode == "renamed" else dict

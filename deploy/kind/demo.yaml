@@ -89,6 +89,8 @@ spec:
               value: "0"
             - name: ROLLOUT
               value: "1"
+            - name: DELAY_MS
+              value: "0"
             - name: POD_TEMPLATE_HASH
               valueFrom:
                 fieldRef:

@@ -8,8 +8,8 @@ use crate::diagnosis::ObservedSpans;
 use crate::domain::{AttributeName, AttributeNames, RoutedSpan, Routes, TimedSpan};
 use crate::rows::{self, Event, ObservedRow, RouteRow, TimedRow, TraceRow};
 use crate::store::{
-    self, CaCertificates, DOCTOR_ROW_LIMIT, DoctorQuery, QueryError, RevisionQuery, SpanQuery,
-    TraceQuery, TraceStore,
+    self, CaCertificates, DOCTOR_ROW_LIMIT, DoctorQuery, DurationColumn, QueryError, RevisionQuery,
+    SpanQuery, TraceQuery, TraceStore,
 };
 use crate::trace::TraceSpan;
 
@@ -46,7 +46,7 @@ impl SpanQuery {
         let revision = revision_column(attributes);
         format!(
             "SELECT hex(trace_id) AS trace_id, hex(span_id) AS span_id, name AS route, \
-             {revision} AS revision, {status} AS http_status \
+             {revision} AS revision, {status} AS http_status{duration} \
              FROM spans \
              WHERE kind = 'SERVER' \
              AND name IN ({routes}) \
@@ -55,6 +55,10 @@ impl SpanQuery {
              AND {run_id_column} = {run_id} \
              AND {revision} IN ({baseline}, {candidate})",
             status = status_column(attributes),
+            duration = match self.durations {
+                DurationColumn::Skip => "",
+                DurationColumn::Read => ", duration_ns",
+            },
             run_id_column = run_id_column(attributes),
             routes = self
                 .routes
@@ -172,9 +176,16 @@ fn decode_rows<R: DeserializeOwned>(body: &str) -> Result<Vec<R>, QueryError> {
 pub fn parse_spans(
     status: &AttributeName,
     routes: &Routes,
+    durations: DurationColumn,
     body: &str,
 ) -> Result<Vec<RoutedSpan>, QueryError> {
-    rows::spans(STORE, status, routes, decode_rows::<RouteRow>(body)?)
+    rows::spans(
+        STORE,
+        status,
+        routes,
+        durations,
+        decode_rows::<RouteRow>(body)?,
+    )
 }
 
 /// Parses a `/api/query` response body of `RevisionQuery::imbh_sql` with `rows::timed_spans`.
@@ -246,7 +257,12 @@ impl TraceStore for Client {
 
     fn spans(&self, query: &SpanQuery, timeout: Duration) -> Result<Vec<RoutedSpan>, QueryError> {
         let body = self.post(&query.imbh_sql(&self.attributes), timeout)?;
-        parse_spans(&self.attributes.status, &query.routes, &body)
+        parse_spans(
+            &self.attributes.status,
+            &query.routes,
+            query.durations,
+            &body,
+        )
     }
 
     fn timed_spans(
@@ -306,8 +322,87 @@ mod tests {
         super::parse_spans(
             status,
             &Routes::new(vec!["GET /".parse().unwrap()]).unwrap(),
+            DurationColumn::Skip,
             body,
         )
+    }
+
+    fn parse_durations(body: &str) -> Result<Vec<Option<u64>>, QueryError> {
+        super::parse_spans(
+            &status_attribute(),
+            &Routes::new(vec!["GET /".parse().unwrap()]).unwrap(),
+            DurationColumn::Read,
+            body,
+        )
+        .map(|spans| spans.into_iter().map(|r| r.span.duration_ns).collect())
+    }
+
+    fn timed_row(duration_ns: Option<Value>) -> String {
+        let mut row = row(&"a".repeat(32), &"1".repeat(16), "rev", Value::from(200.0));
+        if let Some(duration_ns) = duration_ns {
+            row["duration_ns"] = duration_ns;
+        }
+        Value::Array(vec![row]).to_string()
+    }
+
+    #[test]
+    fn a_duration_is_read_only_when_the_query_reads_durations() {
+        let body = timed_row(Some(Value::from(5_000_000u64)));
+        assert_eq!(parse_durations(&body).unwrap(), [Some(5_000_000)]);
+        let spans = parse_spans(&status_attribute(), &body).unwrap();
+        assert_eq!(spans[0].span.duration_ns, None);
+    }
+
+    #[test]
+    fn a_duration_of_2_to_the_63_nanoseconds_or_more_reads_as_0() {
+        for (stored, read) in [
+            (0, 0),
+            ((1u64 << 63) - 1, (1u64 << 63) - 1),
+            (1u64 << 63, 0),
+            (u64::MAX - 4, 0),
+            (u64::MAX, 0),
+        ] {
+            let body = timed_row(Some(Value::from(stored)));
+            assert_eq!(parse_durations(&body).unwrap(), [Some(read)], "{stored}");
+        }
+    }
+
+    #[test]
+    fn a_missing_or_malformed_duration_fails_a_query_that_reads_durations() {
+        for duration_ns in [
+            None,
+            Some(Value::Null),
+            Some(Value::from(-5)),
+            Some(Value::from(1.5)),
+            Some(Value::from("5")),
+        ] {
+            let body = timed_row(duration_ns.clone());
+            let error = parse_durations(&body).unwrap_err().to_string();
+            assert!(error.starts_with("IMBH "), "{duration_ns:?}: {error}");
+        }
+        assert_eq!(
+            parse_durations(&timed_row(None)).unwrap_err().to_string(),
+            "IMBH row 0: duration_ns is missing"
+        );
+    }
+
+    #[test]
+    fn rows_of_one_span_that_differ_in_duration_are_a_conflict_that_names_both() {
+        let row = |duration: u64| {
+            let mut row = row(&"a".repeat(32), &"1".repeat(16), "rev", Value::from(200.0));
+            row["duration_ns"] = Value::from(duration);
+            row
+        };
+        let body = Value::Array(vec![row(7), row(7), row(9)]).to_string();
+        assert_eq!(
+            parse_durations(&body).unwrap_err().to_string(),
+            format!(
+                "IMBH row 2: trace_id {} span_id {} has revision rev, status 200, and duration 9 ns, \
+                 and an earlier row of the same span has revision rev, status 200, and duration 7 ns",
+                "a".repeat(32),
+                "1".repeat(16)
+            )
+        );
     }
 
     fn one_row(http_status: Value) -> String {
@@ -549,20 +644,31 @@ mod properties {
             .prop_filter_map("a route given twice", |routes| Routes::new(routes).ok())
     }
 
-    fn span_query() -> impl Strategy<Value = SpanQuery> {
-        (token(), token(), token(), routes(), token(), token()).prop_map(
-            |(namespace, deployment, run_id, routes, baseline, candidate)| SpanQuery {
-                namespace,
-                deployment,
-                run_id,
-                routes,
-                baseline,
-                candidate,
-            },
-        )
+    fn durations() -> impl Strategy<Value = DurationColumn> {
+        prop_oneof![Just(DurationColumn::Skip), Just(DurationColumn::Read)]
     }
 
-    fn reference_query(routes: usize) -> SpanQuery {
+    fn span_query() -> impl Strategy<Value = SpanQuery> {
+        (
+            (token(), token(), token(), routes(), token(), token()),
+            durations(),
+        )
+            .prop_map(
+                |((namespace, deployment, run_id, routes, baseline, candidate), durations)| {
+                    SpanQuery {
+                        namespace,
+                        deployment,
+                        run_id,
+                        routes,
+                        baseline,
+                        candidate,
+                        durations,
+                    }
+                },
+            )
+    }
+
+    fn reference_query(routes: usize, durations: DurationColumn) -> SpanQuery {
         SpanQuery {
             namespace: "demo".parse().unwrap(),
             deployment: "checkout".parse().unwrap(),
@@ -575,7 +681,32 @@ mod properties {
             .unwrap(),
             baseline: "aaaaaaaaaa".parse().unwrap(),
             candidate: "bbbbbbbbbb".parse().unwrap(),
+            durations,
         }
+    }
+
+    #[test]
+    fn the_compare_sql_selects_the_duration_only_when_the_query_reads_durations() {
+        let sql = |durations| reference_query(1, durations).imbh_sql(&AttributeNames::default());
+        let without = sql(DurationColumn::Skip);
+        assert_eq!(
+            without,
+            "SELECT hex(trace_id) AS trace_id, hex(span_id) AS span_id, name AS route, \
+             json_get_str(resource, 'k8s.pod.label.pod-template-hash') AS revision, \
+             json_get_num(attributes, 'http.response.status_code') AS http_status \
+             FROM spans WHERE kind = 'SERVER' AND name IN ('GET /0') \
+             AND json_get_str(resource, 'k8s.namespace.name') = 'demo' \
+             AND json_get_str(resource, 'k8s.deployment.name') = 'checkout' \
+             AND json_get_str(attributes, 'revgate.run_id') = 'smoke-42' \
+             AND json_get_str(resource, 'k8s.pod.label.pod-template-hash') IN ('aaaaaaaaaa', 'bbbbbbbbbb')"
+        );
+        assert_eq!(
+            sql(DurationColumn::Read),
+            without.replace(
+                " AS http_status FROM spans ",
+                " AS http_status, duration_ns FROM spans "
+            )
+        );
     }
 
     /// The routes of the rows of `Span`: a plain one, and one with a quote, a backslash, and
@@ -587,7 +718,12 @@ mod properties {
     }
 
     pub(super) fn parse_routed(body: &str) -> Result<Vec<RoutedSpan>, QueryError> {
-        parse_spans(&status_attribute(), &span_routes(), body)
+        parse_spans(
+            &status_attribute(),
+            &span_routes(),
+            DurationColumn::Skip,
+            body,
+        )
     }
 
     pub(super) fn parse_plain(body: &str) -> Result<Vec<ServerSpan>, QueryError> {
@@ -798,7 +934,7 @@ mod properties {
             let (skeleton, literals) = split_literals(&query.imbh_sql(&names)).unwrap();
             let routes = query.routes.as_slice();
             let (reference, _) = split_literals(
-                &reference_query(routes.len()).imbh_sql(&AttributeNames::default()),
+                &reference_query(routes.len(), query.durations).imbh_sql(&AttributeNames::default()),
             )
             .unwrap();
             prop_assert_eq!(skeleton, reference);

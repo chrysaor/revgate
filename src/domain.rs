@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::fmt;
+use std::marker::PhantomData;
 use std::num::NonZeroU64;
 use std::str::FromStr;
 
@@ -258,17 +259,45 @@ impl FromStr for SpanId {
     }
 }
 
-/// An allowed increase in 5xx rate, in percentage points, held exactly as
-/// `mantissa / 10^fraction_digits`. It is written as digits, optionally followed by a point
-/// and 1 to 9 digits, and the digits without the point must fit in a `u64`.
+/// The unit of an allowance, and the name of the allowance in an error.
+pub trait AllowanceUnit {
+    const NAME: &'static str;
+}
+
+/// Percentage points of the 5xx rate, the unit of `--max-delta-pp`.
 #[derive(Debug, Clone, Copy)]
-pub struct MaxDeltaPp {
+pub enum Points {}
+
+impl AllowanceUnit for Points {
+    const NAME: &'static str = "max delta";
+}
+
+/// Percent of the baseline p95 latency, the unit of `--max-p95-increase-pct`.
+#[derive(Debug, Clone, Copy)]
+pub enum Percent {}
+
+impl AllowanceUnit for Percent {
+    const NAME: &'static str = "max p95 increase";
+}
+
+/// An allowed increase held exactly as `mantissa / 10^fraction_digits` of its unit. It is
+/// written as digits, optionally followed by a point and 1 to 9 digits, and the digits without
+/// the point must fit in a `u64`.
+#[derive(Debug, Clone, Copy)]
+pub struct Allowance<U> {
     mantissa: u64,
     fraction_digits: u32,
     nearest_f64: f64,
+    unit: PhantomData<U>,
 }
 
-impl MaxDeltaPp {
+/// An allowed increase in 5xx rate, in percentage points.
+pub type MaxDeltaPp = Allowance<Points>;
+
+/// An allowed increase of the p95 latency, in percent of the baseline p95.
+pub type MaxP95IncreasePct = Allowance<Percent>;
+
+impl<U> Allowance<U> {
     const MAX_FRACTION_DIGITS: usize = 9;
 
     pub fn mantissa(self) -> u64 {
@@ -285,14 +314,15 @@ impl MaxDeltaPp {
     }
 }
 
-impl FromStr for MaxDeltaPp {
+impl<U: AllowanceUnit> FromStr for Allowance<U> {
     type Err = String;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         let invalid = || {
             format!(
-                "max delta must be digits with an optional point and 1 to {} more digits, \
+                "{} must be digits with an optional point and 1 to {} more digits, \
                  such as 5 or 0.25, at most {} without the point, got {value:?}",
+                U::NAME,
                 Self::MAX_FRACTION_DIGITS,
                 u64::MAX
             )
@@ -316,6 +346,7 @@ impl FromStr for MaxDeltaPp {
                 .map_err(|_| invalid())?,
             fraction_digits: fraction.len() as u32,
             nearest_f64: value.parse().map_err(|_| invalid())?,
+            unit: PhantomData,
         })
     }
 }
@@ -347,12 +378,15 @@ impl TryFrom<u16> for HttpStatus {
     }
 }
 
+/// A SERVER span: its IDs, revision, and status, and its duration in nanoseconds when the
+/// query read it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerSpan {
     pub trace_id: TraceId,
     pub span_id: SpanId,
     pub revision: Revision,
     pub http_status: HttpStatus,
+    pub duration_ns: Option<u64>,
 }
 
 impl ServerSpan {
@@ -385,12 +419,43 @@ impl RevisionTally {
     }
 }
 
+/// The durations in nanoseconds of the spans of one revision that did not answer with a
+/// 5xx, in ascending order.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Durations(Vec<u64>);
+
+impl From<Vec<u64>> for Durations {
+    fn from(mut durations: Vec<u64>) -> Self {
+        durations.sort_unstable();
+        Self(durations)
+    }
+}
+
+impl Durations {
+    /// The durations of the spans of `revision` without a 5xx that carry a duration.
+    pub fn of(revision: &Revision, spans: &[ServerSpan]) -> Self {
+        Self::from(
+            spans
+                .iter()
+                .filter(|s| &s.revision == revision && !s.is_5xx())
+                .filter_map(|s| s.duration_ns)
+                .collect::<Vec<u64>>(),
+        )
+    }
+
+    pub fn as_slice(&self) -> &[u64] {
+        &self.0
+    }
+}
+
 /// The deduplicated SERVER spans of one run, tallied per revision.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Observation {
     pub baseline: RevisionTally,
     pub candidate: RevisionTally,
     pub candidate_failures: Vec<ServerSpan>,
+    pub baseline_durations: Durations,
+    pub candidate_durations: Durations,
 }
 
 impl Observation {
@@ -403,6 +468,8 @@ impl Observation {
                 .filter(|s| &s.revision == candidate && s.is_5xx())
                 .cloned()
                 .collect(),
+            baseline_durations: Durations::of(baseline, spans),
+            candidate_durations: Durations::of(candidate, spans),
         }
     }
 
@@ -687,6 +754,7 @@ mod tests {
                 span_id: "0000000000000001".parse().unwrap(),
                 revision: revision.parse().unwrap(),
                 http_status: HttpStatus::try_from(status).unwrap(),
+                duration_ns: None,
             },
         };
         let spans = [
@@ -802,6 +870,20 @@ mod tests {
     }
 
     #[test]
+    fn a_max_p95_increase_takes_the_digits_of_a_max_delta_and_names_its_own_flag() {
+        let limit = "20.5".parse::<MaxP95IncreasePct>().unwrap();
+        assert_eq!((limit.mantissa(), limit.fraction_digits()), (205, 1));
+        assert_eq!(limit.nearest_f64(), 20.5);
+        let error = "-20".parse::<MaxP95IncreasePct>().unwrap_err();
+        assert!(
+            error.starts_with("max p95 increase must be digits"),
+            "{error}"
+        );
+        let error = "-5".parse::<MaxDeltaPp>().unwrap_err();
+        assert!(error.starts_with("max delta must be digits"), "{error}");
+    }
+
+    #[test]
     fn a_max_delta_in_any_other_form_is_rejected() {
         for value in [
             "",
@@ -866,6 +948,7 @@ mod tests {
                 span_id: format!("{trace:016x}").parse().unwrap(),
                 revision: revision.parse().unwrap(),
                 http_status: HttpStatus::try_from(http_status).unwrap(),
+                duration_ns: None,
             },
             start_time: StartTime::from_unix_nanos(start),
         }
@@ -1273,6 +1356,7 @@ mod properties {
                 span_id: "b".repeat(16).parse().unwrap(),
                 revision: "rev".parse().unwrap(),
                 http_status: HttpStatus::try_from(code).unwrap(),
+                duration_ns: None,
             };
             prop_assert_eq!(span.is_5xx(), (500..600).contains(&code));
             prop_assert_eq!(span.http_status.is_5xx(), (500..600).contains(&code));
@@ -1290,18 +1374,20 @@ mod properties {
 
         #[test]
         fn an_observation_counts_the_spans_of_each_revision(
-            spans in proptest::collection::vec((0u8..3, 100u16..600), 0..60),
+            spans in proptest::collection::vec((0u8..3, 100u16..600, any::<u64>()), 0..60),
+            with_durations in any::<bool>(),
             expected in 1u64..40,
         ) {
             let revisions = ["base", "cand", "other"].map(|r| r.parse::<Revision>().unwrap());
             let spans: Vec<ServerSpan> = spans
                 .iter()
                 .enumerate()
-                .map(|(i, &(revision, http_status))| ServerSpan {
+                .map(|(i, &(revision, http_status, duration_ns))| ServerSpan {
                     trace_id: format!("{i:032x}").parse().unwrap(),
                     span_id: format!("{i:016x}").parse().unwrap(),
                     revision: revisions[usize::from(revision)].clone(),
                     http_status: HttpStatus::try_from(http_status).unwrap(),
+                    duration_ns: with_durations.then_some(duration_ns),
                 })
                 .collect();
             let [baseline, candidate, _] = &revisions;
@@ -1318,6 +1404,18 @@ mod properties {
                 .cloned()
                 .collect();
             prop_assert_eq!(&observation.candidate_failures, &failures);
+            for (durations, revision) in [
+                (&observation.baseline_durations, baseline),
+                (&observation.candidate_durations, candidate),
+            ] {
+                let mut want: Vec<u64> = spans
+                    .iter()
+                    .filter(|s| &s.revision == revision && !s.is_5xx())
+                    .filter_map(|s| s.duration_ns)
+                    .collect();
+                want.sort_unstable();
+                prop_assert_eq!(durations.as_slice(), want.as_slice());
+            }
             let expected = NonZeroU64::new(expected).unwrap();
             prop_assert_eq!(
                 observation.is_sufficient(expected),
@@ -1520,6 +1618,7 @@ mod properties {
                         span_id: format!("{i:016x}").parse().unwrap(),
                         revision: revisions[usize::from(revision)].clone(),
                         http_status: HttpStatus::try_from(http_status).unwrap(),
+                        duration_ns: None,
                     },
                     start_time: StartTime::from_unix_nanos(start),
                 })

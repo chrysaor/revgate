@@ -11,9 +11,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::{
     CheckOutcome, CheckOutput, ClusterRevisionsOutput, CompareOutput, DoctorOutput, EvidenceOutput,
-    FailureOutput, NotFoundOutput, Output, Report, ResolutionOutput, RevisionOutput,
-    RevisionsOutput, RouteOutput, RoutesOutput, SendOutput, SpanOutput, Status, TallyOutput,
-    TraceOutput, WarningOutput,
+    FailureOutput, LatencyChecks, NotFoundOutput, Output, RegressionOutput, Report,
+    ResolutionOutput, RevisionOutput, RevisionsOutput, RouteOutput, RoutesOutput, SendOutput,
+    SpanOutput, Status, TallyOutput, TraceOutput, WarningOutput,
 };
 use crate::domain::{DeploymentName, Namespace, Route, RunId};
 use crate::trace::clean;
@@ -310,6 +310,9 @@ fn warning_text(warning: WarningOutput) -> &'static str {
         WarningOutput::AllowanceWithinChance => {
             "the allowance is inside the interval: chance alone can decide the verdict at these counts"
         }
+        WarningOutput::FewSpansForP95 => {
+            "fewer than 72 requests without a 5xx on a revision: its p95 may be below the true p95"
+        }
     }
 }
 
@@ -359,6 +362,8 @@ struct Judged<'a> {
     candidate: &'a TallyOutput,
     delta_pp: Option<f64>,
     resolution: Option<&'a ResolutionOutput>,
+    max_p95_increase_pct: Option<f64>,
+    latency: Option<&'a LatencyChecks>,
     evidence: &'a [EvidenceOutput],
 }
 
@@ -373,20 +378,61 @@ fn compare(page: &mut Page, output: &CompareOutput) {
             candidate: &output.candidate,
             delta_pp: output.delta_pp,
             resolution: output.resolution.as_ref(),
+            max_p95_increase_pct: output.max_p95_increase_pct,
+            latency: output.latency.as_ref(),
             evidence: &output.evidence,
         },
     );
 }
 
-fn judged(page: &mut Page, output: &Judged<'_>) {
-    let summary = match (output.status, output.delta_pp) {
+/// A p95, or `none` when the revision has no span without a 5xx.
+fn p95(ns: Option<u64>) -> String {
+    ns.map_or_else(|| "none".to_owned(), duration)
+}
+
+/// The headline of a route whose latency was judged.
+fn latency_summary(status: Status, checks: &LatencyChecks) -> String {
+    match (status, checks.regressions.as_slice()) {
+        (Status::Regression, [RegressionOutput::P95Latency]) => {
+            "the p95 latency of the candidate rose by more than the allowance".to_owned()
+        }
+        (Status::Regression, [_, _]) => {
+            "the 5xx rate and the p95 latency of the candidate rose by more than their allowances"
+                .to_owned()
+        }
         (Status::Regression, _) => {
             "the 5xx rate of the candidate rose by more than the allowance".to_owned()
         }
-        (Status::Pass, Some(delta)) if delta > 0.0 => {
+        (Status::Inconclusive, _) => {
+            let missing: Vec<&str> = [
+                ("baseline", checks.latency.baseline_p95_ns),
+                ("candidate", checks.latency.candidate_p95_ns),
+            ]
+            .into_iter()
+            .filter(|(_, p95)| p95.is_none())
+            .map(|(role, _)| role)
+            .collect();
+            if let [one] = missing.as_slice() {
+                format!("the {one} has no request without a 5xx, so it has no p95")
+            } else {
+                "neither revision has a request without a 5xx, so neither has a p95".to_owned()
+            }
+        }
+        _ => "the 5xx rate and the p95 latency of the candidate stayed within their allowances"
+            .to_owned(),
+    }
+}
+
+fn judged(page: &mut Page, output: &Judged<'_>) {
+    let summary = match (output.status, output.delta_pp, output.latency) {
+        (status, _, Some(checks)) => latency_summary(status, checks),
+        (Status::Regression, _, _) => {
+            "the 5xx rate of the candidate rose by more than the allowance".to_owned()
+        }
+        (Status::Pass, Some(delta), _) if delta > 0.0 => {
             "the 5xx rate of the candidate rose within the allowance".to_owned()
         }
-        (Status::Pass, _) => "the 5xx rate of the candidate did not rise".to_owned(),
+        (Status::Pass, _, _) => "the 5xx rate of the candidate did not rise".to_owned(),
         _ => {
             let short: Vec<String> = [
                 ("baseline", output.baseline),
@@ -449,6 +495,19 @@ fn judged(page: &mut Page, output: &Judged<'_>) {
             )),
         ]);
     }
+    if let (Some(checks), Some(limit)) = (output.latency, output.max_p95_increase_pct) {
+        let latency = &checks.latency;
+        let mut shown = format!(
+            "{} to {}",
+            p95(latency.baseline_p95_ns),
+            p95(latency.candidate_p95_ns)
+        );
+        if let Some(increase) = latency.increase_pct {
+            shown.push_str(&format!(" ({}%)", difference(increase, limit)));
+        }
+        facts.push(vec![left("p95"), left(shown)]);
+        facts.push(vec![left("p95 allowed"), left(format!("+{limit}%"))]);
+    }
     facts.push(vec![
         left("expected"),
         left(format!(
@@ -491,28 +550,56 @@ fn routes(page: &mut Page, output: &RoutesOutput) {
         .iter()
         .filter(|route| route.status == output.status)
         .count();
-    let summary = match output.status {
-        Status::Regression => format!(
+    let judged_latency = output.max_p95_increase_pct.is_some();
+    let summary = match (output.status, judged_latency) {
+        (Status::Regression, false) => format!(
             "the 5xx rate of the candidate rose by more than the allowance on {worst} of {total} routes"
         ),
-        Status::Inconclusive => format!("fewer spans than expected on {worst} of {total} routes"),
-        _ => format!(
+        (Status::Regression, true) => format!(
+            "a check of the candidate rose by more than its allowance on {worst} of {total} routes"
+        ),
+        (Status::Inconclusive, false) => {
+            format!("fewer spans than expected on {worst} of {total} routes")
+        }
+        (Status::Inconclusive, true) => {
+            format!("fewer spans than expected or no p95 on {worst} of {total} routes")
+        }
+        (_, false) => format!(
             "the 5xx rate of the candidate stayed within the allowance on all {total} routes"
+        ),
+        (_, true) => format!(
+            "the 5xx rate and the p95 latency of the candidate stayed within their allowances on all {total} routes"
         ),
     };
     page.headline(output.status, &summary);
     page.blank();
     let order = worst_first(output);
-    let mut rows = vec![vec![left("status"), left("difference"), left("route")]];
+    let mut header = vec![left("status"), left("difference")];
+    if judged_latency {
+        header.push(left("p95"));
+    }
+    header.push(left("route"));
+    let mut rows = vec![header];
     rows.extend(order.iter().map(|route| {
-        vec![
+        let mut row = vec![
             tone_cell(Tone::of(route.status), status_word(route.status)),
             left(route.delta_pp.map_or_else(
                 || "-".to_owned(),
                 |delta| format!("{} pp", difference(delta, output.max_delta_pp)),
             )),
-            left(route.route.as_str()),
-        ]
+        ];
+        if let Some(limit) = output.max_p95_increase_pct {
+            let increase = route
+                .latency
+                .as_ref()
+                .and_then(|checks| checks.latency.increase_pct);
+            row.push(left(increase.map_or_else(
+                || "-".to_owned(),
+                |increase| format!("{}%", difference(increase, limit)),
+            )));
+        }
+        row.push(left(route.route.as_str()));
+        row
     }));
     page.table("  ", rows);
     for route in order {
@@ -529,6 +616,8 @@ fn routes(page: &mut Page, output: &RoutesOutput) {
                 candidate: &route.candidate,
                 delta_pp: route.delta_pp,
                 resolution: route.resolution.as_ref(),
+                max_p95_increase_pct: output.max_p95_increase_pct,
+                latency: route.latency.as_ref(),
                 evidence: &route.evidence,
             },
         );
@@ -1158,7 +1247,7 @@ mod tests {
     use crate::send::{RevisionAnswers, SendTally};
     use crate::trace::{Exception, SpanKind, SpanStatus, TraceSpan, TraceView};
     use crate::verdict::{
-        Evidence, InconclusiveReason, Resolution, RouteVerdict, Verdict, Warning,
+        Evidence, InconclusiveReason, Latency, P95s, Resolution, RouteVerdict, Verdict, Warning,
     };
 
     const OLDER: &str = "64b8d95f77";
@@ -1287,6 +1376,7 @@ mod tests {
         RouteVerdict {
             route: route.parse().unwrap(),
             verdict,
+            latency: None,
             baseline: tally(OLDER, 200, 2),
             candidate,
             evidence: Vec::new(),
@@ -1325,6 +1415,7 @@ mod tests {
             &[pass, short, regressed],
             NonZeroU64::new(100).unwrap(),
             "1".parse().unwrap(),
+            None,
         );
         let rerun = Rerun {
             route: None,
@@ -1386,6 +1477,192 @@ mod tests {
         );
     }
 
+    fn with_p95(route: &str, verdict: Verdict, latency: Latency) -> RouteVerdict {
+        RouteVerdict {
+            latency: Some(latency),
+            ..route_verdict(route, verdict, tally(NEWER, 200, 2))
+        }
+    }
+
+    fn p95s(baseline_ns: u64, candidate_ns: u64) -> P95s {
+        P95s {
+            baseline_ns,
+            candidate_ns,
+        }
+    }
+
+    fn rate_pass() -> Verdict {
+        Verdict::Pass {
+            delta_pp: 0.0,
+            resolution: resolution(&[]),
+        }
+    }
+
+    fn with_limit(judged: &[RouteVerdict]) -> Report {
+        report::compare(
+            judged,
+            NonZeroU64::new(100).unwrap(),
+            "1".parse().unwrap(),
+            Some("20".parse().unwrap()),
+        )
+    }
+
+    #[test]
+    fn a_slow_candidate_shows_both_p95s_the_increase_and_the_limit() {
+        let report = with_limit(&[with_p95(
+            "GET /checkout",
+            rate_pass(),
+            Latency::Regression(p95s(120_000_000, 150_000_000)),
+        )]);
+        assert_eq!(
+            render(&report, &rerun(), false),
+            lines(&[
+                "REGRESSION  the p95 latency of the candidate rose by more than the allowance",
+                "",
+                "  revision    requests  5xx   rate",
+                "  64b8d95f77       200    2  1.00%  baseline",
+                "  75bc9649b6       200    2  1.00%  candidate",
+                "",
+                "  difference   0 pp",
+                "  allowed      1 pp",
+                "  resolution   0.5 pp per failed request",
+                "  interval     +2.25 to +9.75 pp (95%)",
+                "  p95          120.0 ms to 150.0 ms (+25%)",
+                "  p95 allowed  +20%",
+                "  expected     100 spans per revision",
+            ])
+        );
+    }
+
+    #[test]
+    fn the_headline_names_each_check_that_regressed_or_the_missing_p95() {
+        let headline = |verdict: Verdict, latency: Latency| {
+            let report = with_limit(&[with_p95("GET /checkout", verdict, latency)]);
+            render(&report, &rerun(), false)
+                .lines()
+                .next()
+                .unwrap()
+                .to_owned()
+        };
+        let both = headline(
+            Verdict::Regression {
+                delta_pp: 6.0,
+                resolution: resolution(&[]),
+            },
+            Latency::Regression(p95s(100, 200)),
+        );
+        assert_eq!(
+            both,
+            "REGRESSION  the 5xx rate and the p95 latency of the candidate rose by more than their allowances"
+        );
+        let unknown = headline(
+            rate_pass(),
+            Latency::Inconclusive {
+                baseline_p95_ns: Some(100),
+                candidate_p95_ns: None,
+            },
+        );
+        assert_eq!(
+            unknown,
+            "INCONCLUSIVE  the candidate has no request without a 5xx, so it has no p95"
+        );
+        let rate_only = headline(
+            Verdict::Regression {
+                delta_pp: 6.0,
+                resolution: resolution(&[]),
+            },
+            Latency::Pass(p95s(100, 110)),
+        );
+        assert_eq!(
+            rate_only,
+            "REGRESSION  the 5xx rate of the candidate rose by more than the allowance"
+        );
+        let within = headline(rate_pass(), Latency::Pass(p95s(100, 120)));
+        assert_eq!(
+            within,
+            "PASS  the 5xx rate and the p95 latency of the candidate stayed within their allowances"
+        );
+    }
+
+    #[test]
+    fn a_missing_p95_or_a_baseline_p95_of_0_shows_no_percent() {
+        let report = with_limit(&[with_p95(
+            "GET /checkout",
+            rate_pass(),
+            Latency::Inconclusive {
+                baseline_p95_ns: None,
+                candidate_p95_ns: None,
+            },
+        )]);
+        let text = render(&report, &rerun(), false);
+        assert!(text.contains("\n  p95          none to none\n"), "{text}");
+        let report = with_limit(&[with_p95(
+            "GET /checkout",
+            rate_pass(),
+            Latency::Regression(p95s(0, 5)),
+        )]);
+        let text = render(&report, &rerun(), false);
+        assert!(text.contains("\n  p95          0 ns to 5 ns\n"), "{text}");
+    }
+
+    #[test]
+    fn several_routes_with_a_p95_limit_count_every_check_and_show_each_increase() {
+        let report = with_limit(&[
+            with_p95("GET /", rate_pass(), Latency::Pass(p95s(100, 110))),
+            with_p95(
+                "POST /cart",
+                rate_pass(),
+                Latency::Regression(p95s(100, 150)),
+            ),
+        ]);
+        let rerun = Rerun {
+            route: None,
+            ..rerun()
+        };
+        let text = render(&report, &rerun, false);
+        let head: Vec<&str> = text.lines().take(5).collect();
+        assert_eq!(
+            head,
+            [
+                "REGRESSION  a check of the candidate rose by more than its allowance on 1 of 2 routes",
+                "",
+                "  status      difference  p95   route",
+                "  REGRESSION  0 pp        +50%  POST /cart",
+                "  PASS        0 pp        +10%  GET /",
+            ]
+        );
+        let all_pass = with_limit(&[
+            with_p95("GET /", rate_pass(), Latency::Pass(p95s(100, 110))),
+            with_p95(
+                "POST /cart",
+                rate_pass(),
+                Latency::Inconclusive {
+                    baseline_p95_ns: None,
+                    candidate_p95_ns: Some(1),
+                },
+            ),
+        ]);
+        let first = render(&all_pass, &rerun, false);
+        assert_eq!(
+            first.lines().next().unwrap(),
+            "INCONCLUSIVE  fewer spans than expected or no p95 on 1 of 2 routes"
+        );
+        let pass = with_limit(&[with_p95(
+            "GET /",
+            rate_pass(),
+            Latency::Pass(p95s(100, 110)),
+        )]);
+        let pass_routes = with_limit(&[
+            with_p95("GET /", rate_pass(), Latency::Pass(p95s(100, 110))),
+            with_p95("GET /b", rate_pass(), Latency::Pass(p95s(100, 100))),
+        ]);
+        assert!(render(&pass, &rerun, false).starts_with("PASS"));
+        assert_eq!(
+            render(&pass_routes, &rerun, false).lines().next().unwrap(),
+            "PASS  the 5xx rate and the p95 latency of the candidate stayed within their allowances on all 2 routes"
+        );
+    }
+
     #[test]
     fn the_headline_of_several_routes_counts_the_short_ones_or_says_all_passed() {
         let short = |route: &str| {
@@ -1408,8 +1685,12 @@ mod tests {
             )
         };
         let headline = |judged: &[RouteVerdict]| {
-            let report =
-                report::compare(judged, NonZeroU64::new(100).unwrap(), "1".parse().unwrap());
+            let report = report::compare(
+                judged,
+                NonZeroU64::new(100).unwrap(),
+                "1".parse().unwrap(),
+                None,
+            );
             render(&report, &rerun(), false)
                 .lines()
                 .next()

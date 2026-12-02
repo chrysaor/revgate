@@ -56,9 +56,15 @@ fn compare(args: &CompareArgs) -> Report {
         args.poll_interval,
     ) {
         Ok(observations) => report::compare(
-            &judge_routes(observations, args.expected_per_revision, args.max_delta_pp),
+            &judge_routes(
+                observations,
+                args.expected_per_revision,
+                args.max_delta_pp,
+                args.max_p95_increase_pct,
+            ),
             args.expected_per_revision,
             args.max_delta_pp,
+            args.max_p95_increase_pct,
         ),
         Err(error) => {
             eprintln!("revgate: {error}");

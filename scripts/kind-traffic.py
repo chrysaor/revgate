@@ -163,6 +163,17 @@ def check(args):
         trace_id = item.get("trace_id")
         checks.expect(failed.get(trace_id) == item.get("http_status"),
                       f"evidence trace {trace_id} with status {item.get('http_status')} is a candidate failure that the sender saw")
+    if args.regressions is not None:
+        want = [name for name in args.regressions.split(",") if name]
+        checks.expect(report.get("regressions") == want, f"regressions is {report.get('regressions')}, want {want}")
+    if args.candidate_p95_at_least_ns is not None:
+        latency = report.get("latency") or {}
+        candidate_p95 = latency.get("candidate_p95_ns") or 0
+        baseline_p95 = latency.get("baseline_p95_ns")
+        checks.expect(candidate_p95 >= args.candidate_p95_at_least_ns,
+                      f"candidate p95 is {candidate_p95} ns, the delay makes it at least {args.candidate_p95_at_least_ns} ns")
+        checks.expect(isinstance(baseline_p95, int) and baseline_p95 < args.candidate_p95_at_least_ns,
+                      f"baseline p95 is {baseline_p95} ns, want below {args.candidate_p95_at_least_ns} ns without the delay")
     if args.within_ms is not None:
         elapsed = int(open(args.elapsed_ms).read())
         checks.expect(elapsed <= args.within_ms, f"compare took {elapsed} ms, the timeout is {args.within_ms} ms")
@@ -635,6 +646,8 @@ def main():
     p.add_argument("--delta-pp", type=float)
     p.add_argument("--within-ms", type=int)
     p.add_argument("--elapsed-ms")
+    p.add_argument("--regressions")
+    p.add_argument("--candidate-p95-at-least-ns", type=int)
     p.add_argument("logs", nargs="+")
     p.set_defaults(func=check)
 

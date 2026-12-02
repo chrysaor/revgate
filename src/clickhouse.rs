@@ -15,7 +15,8 @@ use crate::diagnosis::ObservedSpans;
 use crate::domain::{AttributeName, AttributeNames, Identifier, RoutedSpan, Routes, TimedSpan};
 use crate::rows::{self, Event, ObservedRow, RouteRow, TimedRow, TraceRow};
 use crate::store::{
-    self, CaCertificates, DoctorQuery, QueryError, RevisionQuery, SpanQuery, TraceQuery, TraceStore,
+    self, CaCertificates, DoctorQuery, DurationColumn, QueryError, RevisionQuery, SpanQuery,
+    TraceQuery, TraceStore,
 };
 use crate::trace::TraceSpan;
 
@@ -105,7 +106,11 @@ pub fn array_param_value(values: &[String]) -> String {
 
 const COMPARE_SQL: &str = "SELECT TraceId AS trace_id, SpanId AS span_id, SpanName AS route, \
      ResourceAttributes[{revision_attribute:String}] AS revision, \
-     SpanAttributes[{status_attribute:String}] AS http_status \
+     SpanAttributes[{status_attribute:String}] AS http_status";
+
+const DURATION_COLUMN: &str = ", Duration AS duration_ns";
+
+const COMPARE_FILTER: &str = " \
      FROM {database:Identifier}.{table:Identifier} \
      WHERE SpanKind = 'Server' \
      AND SpanName IN {routes:Array(String)} \
@@ -156,7 +161,11 @@ const DOCTOR_ORDER: &str = " ORDER BY Timestamp DESC LIMIT 10001";
 impl SpanQuery {
     /// The statement of this query for ClickHouse.
     pub fn clickhouse_sql(&self, table: &Table, attributes: &AttributeNames) -> Statement {
-        Statement::new(table, &[COMPARE_SQL])
+        let duration = match self.durations {
+            DurationColumn::Skip => "",
+            DurationColumn::Read => DURATION_COLUMN,
+        };
+        Statement::new(table, &[COMPARE_SQL, duration, COMPARE_FILTER])
             .with("revision_attribute", attributes.revision.as_str())
             .with("run_id_attribute", attributes.run_id.as_str())
             .with("status_attribute", attributes.status.as_str())
@@ -256,9 +265,16 @@ fn decode_rows<R: DeserializeOwned>(body: &str) -> Result<Vec<R>, QueryError> {
 pub fn parse_spans(
     status: &AttributeName,
     routes: &Routes,
+    durations: DurationColumn,
     body: &str,
 ) -> Result<Vec<RoutedSpan>, QueryError> {
-    rows::spans(STORE, status, routes, decode_rows::<RouteRow>(body)?)
+    rows::spans(
+        STORE,
+        status,
+        routes,
+        durations,
+        decode_rows::<RouteRow>(body)?,
+    )
 }
 
 /// Parses a `FORMAT JSON` answer of `RevisionQuery::clickhouse_sql` with `rows::timed_spans`.
@@ -441,7 +457,12 @@ impl TraceStore for Client {
 
     fn spans(&self, query: &SpanQuery, timeout: Duration) -> Result<Vec<RoutedSpan>, QueryError> {
         let body = self.post(query.clickhouse_sql(&self.table, &self.attributes), timeout)?;
-        parse_spans(&self.attributes.status, &query.routes, &body)
+        parse_spans(
+            &self.attributes.status,
+            &query.routes,
+            query.durations,
+            &body,
+        )
     }
 
     fn timed_spans(
@@ -640,7 +661,13 @@ mod tests {
             "trace_id": "A".repeat(32), "span_id": "1".repeat(16), "route": "POST /",
             "revision": "rev", "http_status": "503"
         }]));
-        let spans = parse_spans(&AttributeNames::default().status, &routes(), &body).unwrap();
+        let spans = parse_spans(
+            &AttributeNames::default().status,
+            &routes(),
+            DurationColumn::Skip,
+            &body,
+        )
+        .unwrap();
         assert_eq!(spans.len(), 1);
         assert_eq!(spans[0].route.as_str(), "POST /");
         assert_eq!(spans[0].span.trace_id.as_str(), "a".repeat(32));
@@ -666,6 +693,7 @@ mod tests {
             routes: routes(),
             baseline: "aaaaaaaaaa".parse().unwrap(),
             candidate: "bbbbbbbbbb".parse().unwrap(),
+            durations: DurationColumn::Skip,
         };
         let statement = query.clickhouse_sql(&table(), &AttributeNames::default());
         assert!(statement.sql.contains("SpanName AS route"));
@@ -688,9 +716,14 @@ mod tests {
     #[test]
     fn an_answer_that_is_not_an_object_with_data_is_an_error_that_names_clickhouse() {
         for body in ["[]", "{}", "not json", "{\"data\": {}}"] {
-            let error = parse_spans(&AttributeNames::default().status, &routes(), body)
-                .unwrap_err()
-                .to_string();
+            let error = parse_spans(
+                &AttributeNames::default().status,
+                &routes(),
+                DurationColumn::Skip,
+                body,
+            )
+            .unwrap_err()
+            .to_string();
             assert!(
                 error.starts_with("ClickHouse response is not a JSON answer of span rows: "),
                 "{error}"
@@ -833,17 +866,28 @@ mod properties {
             .prop_filter_map("a route given twice", |routes| Routes::new(routes).ok())
     }
 
+    fn durations() -> impl Strategy<Value = DurationColumn> {
+        prop_oneof![Just(DurationColumn::Skip), Just(DurationColumn::Read)]
+    }
+
     fn span_query() -> impl Strategy<Value = SpanQuery> {
-        (token(), token(), token(), routes(), token(), token()).prop_map(
-            |(namespace, deployment, run_id, routes, baseline, candidate)| SpanQuery {
-                namespace,
-                deployment,
-                run_id,
-                routes,
-                baseline,
-                candidate,
-            },
+        (
+            (token(), token(), token(), routes(), token(), token()),
+            durations(),
         )
+            .prop_map(
+                |((namespace, deployment, run_id, routes, baseline, candidate), durations)| {
+                    SpanQuery {
+                        namespace,
+                        deployment,
+                        run_id,
+                        routes,
+                        baseline,
+                        candidate,
+                        durations,
+                    }
+                },
+            )
     }
 
     /// Reads an array literal of quoted strings as ClickHouse reads an `Array(String)`
@@ -996,6 +1040,7 @@ mod properties {
         fn the_sql_of_compare_is_one_text_for_every_value(
             a in span_query(), b in span_query(), (t, n) in store(),
         ) {
+            let b = SpanQuery { durations: a.durations, ..b };
             let (one, other) = (a.clickhouse_sql(&t, &n), b.clickhouse_sql(&t, &n));
             prop_assert_eq!(&one.sql, &other.sql);
             prop_assert_eq!(
@@ -1100,10 +1145,10 @@ mod properties {
         }
 
         #[test]
-        fn parse_trace_spans_never_panics_on_any_text(body in any::<String>()) {
+        fn parse_trace_spans_never_panics_on_any_text(body in any::<String>(), durations in durations()) {
             let _ = parse_trace_spans(&AttributeNames::default().status, &body);
             let routes = Routes::new(vec!["GET /".parse().unwrap()]).unwrap();
-            let _ = parse_spans(&AttributeNames::default().status, &routes, &body);
+            let _ = parse_spans(&AttributeNames::default().status, &routes, durations, &body);
             let _ = parse_timed_spans(&AttributeNames::default().status, &body);
             let _ = parse_observed_spans(&body);
         }

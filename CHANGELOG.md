@@ -4,6 +4,11 @@ This file lists the notable changes in each release. The format follows [Keep a 
 
 ## Unreleased
 
+### Added
+
+- `compare --max-p95-increase-pct <pct>` also judges the p95 latency of each route over its spans without a 5xx, by nearest rank and with exact integer arithmetic, so an increase equal to the limit passes. The report adds `max_p95_increase_pct`, a `latency` object with `status`, both p95s in nanoseconds, and `increase_pct`, and `regressions`, which names `http_5xx_rate`, `p95_latency`, or both. A route is a `regression` when either check regressed, otherwise `inconclusive` when a revision has no span without a 5xx, with the reason `no_spans_without_5xx`. The warning `few_spans_for_p95` marks a revision with fewer than 72 spans without a 5xx. The text adds both p95s, the limit, and a `p95` column for several routes. Without the flag, the SQL reads no duration and the JSON, the text, and the exit code do not change, which a golden test holds against the previous binary. `schema/compare.v1.json` describes the fields, and `schema_version` stays 1.
+- `scripts/verify all` proves the p95 on `imbhd` and ClickHouse: an increase of exactly 20% passes `--max-p95-increase-pct 20`, one more nanosecond per step is a regression, and the spans with a 5xx do not count.
+
 ## 0.4.0 - 2026-12-02
 
 ### Added

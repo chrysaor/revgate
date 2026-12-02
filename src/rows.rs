@@ -12,7 +12,7 @@ use crate::domain::{
     AttributeName, HttpStatus, Revision, RoutedSpan, Routes, ServerSpan, SpanId, StartTime,
     TimedSpan, TraceId,
 };
-use crate::store::{DOCTOR_ROW_LIMIT, QueryError};
+use crate::store::{DOCTOR_ROW_LIMIT, DurationColumn, QueryError};
 use crate::trace::{Exception, SpanKind, SpanStatus, TraceSpan};
 
 #[derive(Deserialize)]
@@ -44,12 +44,24 @@ pub struct Row {
     http_status: Option<f64>,
 }
 
-/// A row of the query of `compare`: the span and its name.
+/// A row of the query of `compare`: the span, its name, and its duration in nanoseconds when
+/// the query selects it.
 #[derive(Deserialize)]
 pub struct RouteRow {
     #[serde(flatten)]
     row: Row,
     route: String,
+    #[serde(default)]
+    duration_ns: Option<u64>,
+}
+
+/// The duration of a span: a whole number of nanoseconds below 2^63. imbhd stores the duration
+/// of a span that ends before it starts as 0, and ClickHouse stores it as the difference
+/// wrapped to a `UInt64` at or above 2^63, so a duration at or above 2^63 reads as 0 and both
+/// stores give the same duration for the same span.
+fn duration(value: Option<u64>) -> Result<u64, String> {
+    let value = value.ok_or("duration_ns is missing")?;
+    Ok(if value >> 63 == 0 { value } else { 0 })
 }
 
 /// A row of the query of `revisions`: the span and its start in nanoseconds since the Unix
@@ -124,6 +136,7 @@ fn parse_row(status: &AttributeName, row: Row) -> Result<ServerSpan, String> {
         span_id: row.span_id.parse::<SpanId>()?,
         revision: row.revision.parse::<Revision>()?,
         http_status: required_status(status, row.http_status)?,
+        duration_ns: None,
     })
 }
 
@@ -132,9 +145,13 @@ fn parse_row(status: &AttributeName, row: Row) -> Result<ServerSpan, String> {
 fn parse_route_row(
     status: &AttributeName,
     routes: &Routes,
+    durations: DurationColumn,
     row: RouteRow,
 ) -> Result<RoutedSpan, String> {
-    let span = parse_row(status, row.row)?;
+    let mut span = parse_row(status, row.row)?;
+    if durations == DurationColumn::Read {
+        span.duration_ns = Some(duration(row.duration_ns)?);
+    }
     let route = routes
         .find(&row.route)
         .ok_or("route is not one of the --route values")?;
@@ -151,12 +168,21 @@ fn parse_timed_row(status: &AttributeName, timed: TimedRow) -> Result<TimedSpan,
     })
 }
 
-fn describe_span(span: &ServerSpan) -> String {
-    format!(
-        "revision {} and status {}",
-        span.revision,
-        span.http_status.code()
-    )
+/// Joins the parts of a description: "a and b" for two parts, "a, b, and c" for more.
+fn listed(parts: &[String]) -> String {
+    match parts.split_last() {
+        Some((last, init)) if init.len() > 1 => format!("{}, and {last}", init.join(", ")),
+        _ => parts.join(" and "),
+    }
+}
+
+fn span_parts(span: &ServerSpan) -> Vec<String> {
+    let mut parts = vec![
+        format!("revision {}", span.revision),
+        format!("status {}", span.http_status.code()),
+    ];
+    parts.extend(span.duration_ns.map(|ns| format!("duration {ns} ns")));
+    parts
 }
 
 fn describe_timed_span(timed: &TimedSpan) -> String {
@@ -208,30 +234,29 @@ fn distinct<R, T: PartialEq>(
 fn describe_routed_span(routes: &Routes) -> impl Fn(&RoutedSpan) -> String {
     let several = routes.as_slice().len() > 1;
     move |routed| {
-        if several {
-            format!(
-                "route '{}', revision {}, and status {}",
-                routed.route.as_str(),
-                routed.span.revision,
-                routed.span.http_status.code()
-            )
-        } else {
-            describe_span(&routed.span)
-        }
+        let route = several.then(|| format!("route '{}'", routed.route.as_str()));
+        listed(
+            &route
+                .into_iter()
+                .chain(span_parts(&routed.span))
+                .collect::<Vec<_>>(),
+        )
     }
 }
 
 /// One span per `(trace_id, span_id)` of the rows of `compare`, ordered by those IDs. Rows
-/// that repeat a span with the same route, revision, and status give one span. Rows that
-/// share the IDs and differ are an error, and so is a row whose name is not one of `routes`.
+/// that repeat a span with the same route, revision, status, and duration give one span. Rows
+/// that share the IDs and differ are an error, and so is a row whose name is not one of
+/// `routes`.
 pub fn spans(
     store: &str,
     status: &AttributeName,
     routes: &Routes,
+    durations: DurationColumn,
     rows: Vec<RouteRow>,
 ) -> Result<Vec<RoutedSpan>, QueryError> {
     let ids = |routed: &RoutedSpan| (routed.span.trace_id.clone(), routed.span.span_id.clone());
-    let parse = |row| parse_route_row(status, routes, row);
+    let parse = |row| parse_route_row(status, routes, durations, row);
     distinct(store, rows, parse, ids, describe_routed_span(routes))
 }
 

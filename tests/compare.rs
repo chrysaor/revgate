@@ -2264,3 +2264,109 @@ next
         );
     }
 }
+
+fn timed(revision: &str, durations: impl Fn(usize) -> (u16, u64)) -> Vec<Value> {
+    (0..100)
+        .map(|i| {
+            let (status, duration_ns) = durations(i);
+            let mut row = row(revision, i, json!(status));
+            row["duration_ns"] = json!(duration_ns);
+            row
+        })
+        .collect()
+}
+
+fn latency_run(
+    baseline: Vec<Value>,
+    candidate: Vec<Value>,
+    max_delta_pp: &str,
+) -> (Output, FakeImbh) {
+    let imbh = FakeImbh::serving(baseline.into_iter().chain(candidate).collect());
+    let mut args = with(base_args(Some(&imbh.url)), "--max-delta-pp", max_delta_pp);
+    args.extend(["--max-p95-increase-pct".to_owned(), "20".to_owned()]);
+    (run_with_env(&args, &[]), imbh)
+}
+
+#[test]
+fn a_p95_that_rose_by_exactly_the_limit_passes_and_one_nanosecond_more_is_a_regression() {
+    let baseline = || timed(BASELINE, |i| (200, (i as u64 + 1) * 1_000_000));
+    let at_limit = timed(CANDIDATE, |i| (200, (i as u64 + 1) * 1_200_000));
+    let (output, imbh) = latency_run(baseline(), at_limit, "5");
+    assert_eq!(output.status.code(), Some(0));
+    assert!(
+        imbh.first_sql().contains("duration_ns"),
+        "{}",
+        imbh.first_sql()
+    );
+    let report = json_stdout(&output);
+    assert_eq!(report["status"], "pass");
+    assert_eq!(report["max_p95_increase_pct"], json!(20.0));
+    assert_eq!(
+        report["latency"],
+        json!({
+            "status": "pass",
+            "baseline_p95_ns": 95_000_000u64,
+            "candidate_p95_ns": 114_000_000u64,
+            "increase_pct": 20.0,
+        })
+    );
+    assert_eq!(report["regressions"], json!([]));
+
+    let above = timed(CANDIDATE, |i| (200, (i as u64 + 1) * 1_200_000 + 1));
+    let (output, _) = latency_run(baseline(), above, "5");
+    assert_eq!(output.status.code(), Some(1));
+    let report = json_stdout(&output);
+    assert_eq!(report["status"], "regression");
+    assert_eq!(report["latency"]["status"], "regression");
+    assert_eq!(report["latency"]["candidate_p95_ns"], json!(114_000_001u64));
+    assert_eq!(report["regressions"], json!(["p95_latency"]));
+}
+
+#[test]
+fn the_p95_leaves_out_the_spans_with_a_5xx() {
+    let baseline = timed(BASELINE, |_| (200, 100_000_000));
+    let candidate = timed(CANDIDATE, |i| {
+        if i >= 90 {
+            (503, 60_000_000_000)
+        } else {
+            (200, 100_000_000)
+        }
+    });
+    let (output, _) = latency_run(baseline, candidate, "20");
+    assert_eq!(output.status.code(), Some(0));
+    let report = json_stdout(&output);
+    assert_eq!(report["latency"]["candidate_p95_ns"], json!(100_000_000u64));
+    assert_eq!(report["regressions"], json!([]));
+}
+
+#[test]
+fn a_candidate_whose_every_request_failed_has_no_p95_and_the_rate_still_decides() {
+    let baseline = timed(BASELINE, |_| (200, 100_000_000));
+    let candidate = timed(CANDIDATE, |_| (500, 100_000_000));
+    let (output, _) = latency_run(baseline, candidate, "5");
+    assert_eq!(output.status.code(), Some(1));
+    let report = json_stdout(&output);
+    assert_eq!(report["status"], "regression");
+    assert_eq!(
+        report["latency"],
+        json!({
+            "status": "inconclusive",
+            "reason": "no_spans_without_5xx",
+            "baseline_p95_ns": 100_000_000u64,
+            "candidate_p95_ns": null,
+            "increase_pct": null,
+        })
+    );
+    assert_eq!(report["regressions"], json!(["http_5xx_rate"]));
+
+    let all_failed_but_allowed = timed(CANDIDATE, |_| (500, 100_000_000));
+    let (output, _) = latency_run(
+        timed(BASELINE, |_| (200, 100_000_000)),
+        all_failed_but_allowed,
+        "100",
+    );
+    assert_eq!(output.status.code(), Some(3));
+    let report = json_stdout(&output);
+    assert_eq!(report["status"], "inconclusive");
+    assert_eq!(report["regressions"], json!([]));
+}

@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/chrysaor/revgate/blob/main/schema/compare.v1.json",
   "title": "revgate compare output",
-  "description": "The single JSON object that `revgate compare` writes to stdout. Exit codes: 0 pass, 1 regression, 3 inconclusive, 4 query_failed. Exit code 5 means that revgate could not write this object. A warning never changes the status or the exit code. With one --route, the object is the verdict of that route. With several, it holds the verdict of each route in `routes`, and its status is the worst status of the routes.",
+  "description": "The single JSON object that `revgate compare` writes to stdout. Exit codes: 0 pass, 1 regression, 3 inconclusive, 4 query_failed. Exit code 5 means that revgate could not write this object. A warning never changes the status or the exit code. With one --route, the object is the verdict of that route. With several, it holds the verdict of each route in `routes`, and its status is the worst status of the routes. With --max-p95-increase-pct, a compared route also judges its p95 latency, and its status is the worst status of its two checks; without it, no field about latency appears.",
   "type": "object",
   "required": ["schema_version", "status"],
   "properties": {
@@ -29,17 +29,26 @@
       "additionalProperties": false,
       "properties": {
         "schema_version": { "const": 1 },
-        "status": { "enum": ["pass", "regression"] },
+        "status": { "enum": ["pass", "regression", "inconclusive"] },
         "expected_per_revision": { "$ref": "#/$defs/expected_per_revision" },
         "baseline": { "$ref": "#/$defs/tally" },
         "candidate": { "$ref": "#/$defs/tally" },
         "delta_pp": { "$ref": "#/$defs/delta_pp" },
         "max_delta_pp": { "$ref": "#/$defs/max_delta_pp" },
+        "max_p95_increase_pct": { "$ref": "#/$defs/max_p95_increase_pct" },
         "resolution_pp": { "$ref": "#/$defs/resolution_pp" },
         "interval_pp": { "$ref": "#/$defs/interval_pp" },
+        "latency": { "$ref": "#/$defs/latency" },
+        "regressions": { "$ref": "#/$defs/regressions" },
         "warnings": { "$ref": "#/$defs/warnings" },
         "evidence": { "$ref": "#/$defs/evidence" }
-      }
+      },
+      "dependentRequired": {
+        "max_p95_increase_pct": ["latency"],
+        "latency": ["max_p95_increase_pct", "regressions"],
+        "regressions": ["latency"]
+      },
+      "$ref": "#/$defs/status_of_the_checks"
     },
     {
       "description": "At least one revision reported fewer spans than expected before the timeout.",
@@ -63,6 +72,7 @@
         "baseline": { "$ref": "#/$defs/tally" },
         "candidate": { "$ref": "#/$defs/tally" },
         "max_delta_pp": { "$ref": "#/$defs/max_delta_pp" },
+        "max_p95_increase_pct": { "$ref": "#/$defs/max_p95_increase_pct" },
         "evidence": { "$ref": "#/$defs/evidence" }
       }
     },
@@ -90,6 +100,7 @@
         },
         "expected_per_revision": { "$ref": "#/$defs/expected_per_revision" },
         "max_delta_pp": { "$ref": "#/$defs/max_delta_pp" },
+        "max_p95_increase_pct": { "$ref": "#/$defs/max_p95_increase_pct" },
         "routes": {
           "description": "The verdict of each route, in the order of the --route values.",
           "type": "array",
@@ -114,15 +125,22 @@
                 "additionalProperties": false,
                 "properties": {
                   "route": { "$ref": "#/$defs/route" },
-                  "status": { "enum": ["pass", "regression"] },
+                  "status": { "enum": ["pass", "regression", "inconclusive"] },
                   "baseline": { "$ref": "#/$defs/tally" },
                   "candidate": { "$ref": "#/$defs/tally" },
                   "delta_pp": { "$ref": "#/$defs/delta_pp" },
                   "resolution_pp": { "$ref": "#/$defs/resolution_pp" },
                   "interval_pp": { "$ref": "#/$defs/interval_pp" },
+                  "latency": { "$ref": "#/$defs/latency" },
+                  "regressions": { "$ref": "#/$defs/regressions" },
                   "warnings": { "$ref": "#/$defs/warnings" },
                   "evidence": { "$ref": "#/$defs/evidence" }
-                }
+                },
+                "dependentRequired": {
+                  "latency": ["regressions"],
+                  "regressions": ["latency"]
+                },
+                "$ref": "#/$defs/status_of_the_checks"
               },
               {
                 "description": "At least one revision of the route reported fewer spans than expected before the timeout.",
@@ -192,11 +210,83 @@
       }
     },
     "warnings": {
-      "description": "Reasons to doubt the verdict at these counts, in this order. allowance_below_resolution: max_delta_pp is smaller than resolution_pp, so one failed request decides the verdict. allowance_within_chance: interval_pp holds a difference at most max_delta_pp and one above it, so chance alone can decide the verdict. A warning never changes the status or the exit code.",
+      "description": "Reasons to doubt the verdict at these counts, in this order. allowance_below_resolution: max_delta_pp is smaller than resolution_pp, so one failed request decides the verdict. allowance_within_chance: interval_pp holds a difference at most max_delta_pp and one above it, so chance alone can decide the verdict. few_spans_for_p95: a revision has fewer than 72 spans without a 5xx, so its p95 may be its largest duration and lie below the p95 of the revision. A warning never changes the status or the exit code.",
+      "type": "array",
+      "maxItems": 3,
+      "uniqueItems": true,
+      "items": { "enum": ["allowance_below_resolution", "allowance_within_chance", "few_spans_for_p95"] }
+    },
+    "max_p95_increase_pct": {
+      "description": "Largest allowed increase of the p95 latency, in percent of the baseline p95, as given to --max-p95-increase-pct.",
+      "type": "number",
+      "minimum": 0
+    },
+    "latency": {
+      "description": "The p95 latency of the spans without a 5xx of each revision, by nearest rank, and its judgment against max_p95_increase_pct. An increase equal to the limit passes.",
+      "type": "object",
+      "required": ["status", "baseline_p95_ns", "candidate_p95_ns", "increase_pct"],
+      "additionalProperties": false,
+      "properties": {
+        "status": { "enum": ["pass", "regression", "inconclusive"] },
+        "reason": {
+          "description": "Why the latency was not judged: no_spans_without_5xx means that a revision has no span without a 5xx, so it has no p95.",
+          "enum": ["no_spans_without_5xx"]
+        },
+        "baseline_p95_ns": { "type": ["integer", "null"], "minimum": 0 },
+        "candidate_p95_ns": { "type": ["integer", "null"], "minimum": 0 },
+        "increase_pct": {
+          "description": "The candidate p95 minus the baseline p95, in percent of the baseline p95. Null when a revision has no p95 or the baseline p95 is 0.",
+          "type": ["number", "null"]
+        }
+      },
+      "if": { "properties": { "status": { "const": "inconclusive" } } },
+      "then": { "required": ["reason"] },
+      "else": {
+        "not": { "required": ["reason"] },
+        "properties": { "baseline_p95_ns": { "type": "integer" }, "candidate_p95_ns": { "type": "integer" } }
+      }
+    },
+    "regressions": {
+      "description": "The checks of the route that regressed, in this order: http_5xx_rate and p95_latency.",
       "type": "array",
       "maxItems": 2,
       "uniqueItems": true,
-      "items": { "enum": ["allowance_below_resolution", "allowance_within_chance"] }
+      "items": { "enum": ["http_5xx_rate", "p95_latency"] }
+    },
+    "status_of_the_checks": {
+      "description": "Without latency, a compared verdict is a pass or a regression. With it, the status is regression when a check regressed, otherwise inconclusive when the latency is inconclusive, otherwise pass.",
+      "allOf": [
+        {
+          "if": { "not": { "required": ["latency"] } },
+          "then": { "properties": { "status": { "enum": ["pass", "regression"] } } }
+        },
+        {
+          "if": { "required": ["regressions"], "properties": { "regressions": { "minItems": 1 } } },
+          "then": { "properties": { "status": { "const": "regression" } } }
+        },
+        {
+          "if": {
+            "required": ["regressions", "latency"],
+            "properties": { "regressions": { "maxItems": 0 }, "latency": { "properties": { "status": { "const": "inconclusive" } } } }
+          },
+          "then": { "properties": { "status": { "const": "inconclusive" } } }
+        },
+        {
+          "if": {
+            "required": ["regressions", "latency"],
+            "properties": { "regressions": { "maxItems": 0 }, "latency": { "properties": { "status": { "const": "pass" } } } }
+          },
+          "then": { "properties": { "status": { "const": "pass" } } }
+        },
+        {
+          "if": { "required": ["latency"], "properties": { "latency": { "properties": { "status": { "const": "regression" } } } } },
+          "then": { "required": ["regressions"], "properties": { "regressions": { "contains": { "const": "p95_latency" } } } }
+        },
+        {
+          "if": { "required": ["regressions"], "properties": { "regressions": { "contains": { "const": "p95_latency" } } } },
+          "then": { "properties": { "latency": { "properties": { "status": { "const": "regression" } } } } }
+        }
+      ]
     },
     "expected_per_revision": {
       "description": "Spans each revision had to report for a conclusive comparison.",
