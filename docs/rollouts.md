@@ -82,7 +82,7 @@ The script reads both hashes with `kubectl` before it sends a request, because i
 
 ## GitHub Actions
 
-[The action](../README.md#compare-in-github-actions) does step 5 in a workflow and nothing else. It installs a pinned release, runs `compare`, and sets `status`, `exit-code`, `delta-pp`, and `report` as outputs. The workflow does the other steps, as `deployment.sh` does them around `judge.sh`: it holds the two revisions, sends the test requests, and resumes, undoes, or leaves the rollout paused by the `status` output.
+[The action](usage.md#compare-in-github-actions) does step 5 in a workflow and nothing else. It installs a pinned release, runs `compare`, and sets `status`, `exit-code`, `delta-pp`, and `report` as outputs. The workflow does the other steps, as `deployment.sh` does them around `judge.sh`: it holds the two revisions, sends the test requests, and resumes, undoes, or leaves the rollout paused by the `status` output.
 
 - Run the step with `continue-on-error: true`, because it fails on every status but `pass`, and branch on `steps.<id>.outputs.status`, not on the outcome alone. A step that the action never reached, such as one that a missing input stopped, has an empty `status`, which must lead to no resume and no undo, as exit code 3 of `deployment.sh` does.
 - Give `expected-per-revision` the smaller count of answered requests of the two revisions, as step 5 says, from the report of `send` or of the sender that the workflow runs.
