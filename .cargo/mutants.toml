@@ -1,6 +1,6 @@
 features = ["kubernetes", "mcp"]
 exclude_re = [
-    "^src/store\\.rs:[0-9]+:[0-9]+: replace < with <= in poll$",
+    "^src/store\\.rs:[0-9]+:[0-9]+: replace < with <= in poll_until$",
     "^src/store\\.rs:[0-9]+:[0-9]+: replace CaCertificates::read -> Result<Self, String> with Ok\\(Default::default\\(\\)\\)$",
     "^src/store\\.rs:[0-9]+:[0-9]+: replace CaCertificates::trust -> AgentConfig with Default::default\\(\\)$",
     "^src/target\\.rs:[0-9]+:[0-9]+: replace \\| with \\^ in trace_context$",

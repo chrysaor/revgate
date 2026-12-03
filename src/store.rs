@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 
 use crate::diagnosis::ObservedSpans;
 use crate::domain::{
-    DeploymentName, Namespace, Revision, Route, RouteObservation, RoutedSpan, Routes, RunId,
-    TimedSpan, TraceId,
+    CountedRequests, DeploymentName, Namespace, Revision, Route, RouteObservation, RoutedSpan,
+    Routes, RunId, TimedSpan, TraceId,
 };
 use crate::trace::TraceSpan;
 
@@ -263,13 +263,7 @@ fn answer(
     Ok(text)
 }
 
-fn observe(
-    store: &dyn TraceStore,
-    query: &SpanQuery,
-    expected: NonZeroU64,
-    deadline: Instant,
-    attempt: u32,
-) -> Result<Vec<RouteObservation>, QueryError> {
+fn remaining(deadline: Instant) -> Result<Duration, QueryError> {
     let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
         return Err(QueryError {
@@ -277,10 +271,25 @@ fn observe(
             timed_out: true,
         });
     }
-    let spans = store.spans(query, remaining)?;
-    let observations =
-        RouteObservation::of_routes(&query.routes, &query.baseline, &query.candidate, &spans);
-    match observations.as_slice() {
+    Ok(remaining)
+}
+
+fn observe(
+    store: &dyn TraceStore,
+    query: &SpanQuery,
+    deadline: Instant,
+) -> Result<Vec<RouteObservation>, QueryError> {
+    let spans = store.spans(query, remaining(deadline)?)?;
+    Ok(RouteObservation::of_routes(
+        &query.routes,
+        &query.baseline,
+        &query.candidate,
+        &spans,
+    ))
+}
+
+fn progress(attempt: u32, observations: &[RouteObservation], expected: NonZeroU64, unit: &str) {
+    match observations {
         [one] => eprintln!(
             "revgate: query {attempt}: baseline {} observed {}/{expected}, candidate {} observed {}/{expected}",
             one.observation.baseline.revision,
@@ -289,20 +298,52 @@ fn observe(
             one.observation.candidate.observed,
         ),
         all => eprintln!(
-            "revgate: query {attempt}: {} of {} routes have {expected} spans of each revision",
+            "revgate: query {attempt}: {} of {} routes have {expected} {unit} of each revision",
             all.iter()
                 .filter(|o| o.observation.is_sufficient(expected))
                 .count(),
             all.len(),
         ),
     }
-    Ok(observations)
+}
+
+fn sufficient(observations: &[RouteObservation], expected: NonZeroU64) -> bool {
+    observations
+        .iter()
+        .all(|o| o.observation.is_sufficient(expected))
 }
 
 /// The part of `--timeout` that a command leaves for the process to start, write
 /// its report, and exit: a tenth of the timeout, at most 250 ms.
 pub fn closing_reserve(timeout: Duration) -> Duration {
     (timeout / 10).min(MAX_CLOSING_RESERVE)
+}
+
+/// Observes until `done` holds or the polling time runs out, and returns the last
+/// observation. Polling time is `timeout` minus the closing reserve. Once one observation has
+/// succeeded, a later one cut off by the polling time ends polling instead of failing it.
+fn poll_until<T>(
+    mut observe: impl FnMut(Instant, u32) -> Result<T, QueryError>,
+    done: impl Fn(&T) -> bool,
+    timeout: Duration,
+    interval: Duration,
+) -> Result<T, QueryError> {
+    let deadline = Instant::now() + timeout - closing_reserve(timeout);
+    let mut attempt = 1;
+    let mut observation = observe(deadline, attempt)?;
+    while !done(&observation) && Instant::now() + interval < deadline {
+        thread::sleep(interval);
+        attempt += 1;
+        match observe(deadline, attempt) {
+            Ok(next) => observation = next,
+            Err(error) if error.timed_out => {
+                eprintln!("revgate: query {attempt}: {error}; judging the last result");
+                break;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(observation)
 }
 
 /// Queries until both revisions of every route reach `expected` spans or the polling time
@@ -316,27 +357,52 @@ pub fn poll(
     timeout: Duration,
     interval: Duration,
 ) -> Result<Vec<RouteObservation>, QueryError> {
-    let deadline = Instant::now() + timeout - closing_reserve(timeout);
-    let mut attempt = 1;
-    let mut observation = observe(store, query, expected, deadline, attempt)?;
-    let sufficient = |observations: &[RouteObservation]| {
-        observations
-            .iter()
-            .all(|o| o.observation.is_sufficient(expected))
-    };
-    while !sufficient(&observation) && Instant::now() + interval < deadline {
-        thread::sleep(interval);
-        attempt += 1;
-        match observe(store, query, expected, deadline, attempt) {
-            Ok(next) => observation = next,
-            Err(error) if error.timed_out => {
-                eprintln!("revgate: query {attempt}: {error}; judging the last result");
-                break;
+    poll_until(
+        |deadline, attempt| {
+            let observations = observe(store, query, deadline)?;
+            progress(attempt, &observations, expected, "spans");
+            Ok(observations)
+        },
+        |observations| sufficient(observations, expected),
+        timeout,
+        interval,
+    )
+}
+
+/// Polls as `poll` does, with the request counts of `count` in place of the span counts of
+/// each route. The spans still give the failures and the durations. Polling also waits until
+/// the counts are settled, so that a count that reached `expected` before the metrics of the
+/// whole run arrived is not judged.
+pub fn poll_counted(
+    store: &dyn TraceStore,
+    count: impl Fn(&SpanQuery, Duration) -> Result<Vec<CountedRequests>, QueryError>,
+    query: &SpanQuery,
+    expected: NonZeroU64,
+    timeout: Duration,
+    interval: Duration,
+) -> Result<Vec<RouteObservation>, QueryError> {
+    poll_until(
+        |deadline, attempt| {
+            let observations = observe(store, query, deadline)?;
+            let counts = count(query, remaining(deadline)?)?;
+            let counted: Vec<RouteObservation> = observations
+                .into_iter()
+                .map(|o| o.counted(&counts))
+                .collect();
+            let settled = CountedRequests::all_settled(&counts);
+            progress(attempt, &counted, expected, "requests");
+            if !settled {
+                eprintln!(
+                    "revgate: query {attempt}: the metrics have not reached the end of the run yet"
+                );
             }
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(observation)
+            Ok((counted, settled))
+        },
+        |(observations, settled)| *settled && sufficient(observations, expected),
+        timeout,
+        interval,
+    )
+    .map(|(observations, _)| observations)
 }
 
 /// Queries once for `revisions` and returns the distinct spans. The query is cut off at

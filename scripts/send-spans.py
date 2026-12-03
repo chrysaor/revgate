@@ -44,6 +44,33 @@ def request(resource_attrs, spans, scope="probe"):
     scope_spans = ld(1, ld(1, scope.encode())) + b"".join(ld(2, s) for s in spans)
     return ld(1, ld(1, resource) + ld(2, scope_spans))
 
+def fixed64(field, n):
+    return varint(field << 3 | 1) + struct.pack("<Q", n)
+
+def packed_fixed64(field, values):
+    return ld(field, b"".join(struct.pack("<Q", v) for v in values))
+
+def packed_double(field, values):
+    return ld(field, b"".join(struct.pack("<d", v) for v in values))
+
+def histogram_point(attrs, start, at, count):
+    body = fixed64(2, start) + fixed64(3, at) + fixed64(4, count) + f64(5, struct.unpack("<Q", struct.pack("<d", count * 0.001))[0])
+    body += packed_fixed64(6, [count, 0]) + packed_double(7, [1.0])
+    return body + b"".join(ld(9, kv(k, v)) for k, v in attrs.items())
+
+def histogram(name, points):
+    return ld(1, name.encode()) + ld(3, b"s") + ld(9, b"".join(ld(1, p) for p in points) + vi(2, 2))
+
+def metrics_request(resource_attrs, metrics):
+    resource = b"".join(ld(1, kv(k, v)) for k, v in resource_attrs.items())
+    scope_metrics = ld(1, ld(1, b"probe")) + b"".join(ld(2, m) for m in metrics)
+    return ld(1, ld(1, resource) + ld(2, scope_metrics))
+
+def post_metrics(url, body):
+    req = urllib.request.Request(url + "/v1/metrics", data=body, headers={"Content-Type": "application/x-protobuf"})
+    with urllib.request.urlopen(req) as response:
+        return response.status
+
 def post(urls, body):
     statuses = []
     for url in urls.split(","):
@@ -82,8 +109,11 @@ def main():
         if mode == "renamed":
             resource["app.revision"] = resource.pop("k8s.pod.label.pod-template-hash")
         spans, failed, resent = [], [], []
+        keep_one_in = int(mode[len("sampled-"):]) if mode.startswith("sampled-") else 1
         for i in range(count):
             status = 500 if i < failures else 200
+            if status == 200 and i % keep_one_in:
+                continue
             first = {"not-a-number": "five hundred", "nan-status": "NaN"}
             recorded = str(status) if mode == "text" else first[mode] if mode in first and i == 0 else status
             attrs = {"revgate.run_id": run_id, "http.response.status_code": recorded, "http.request.method": "GET"}
@@ -109,6 +139,19 @@ def main():
             span(f"{deployment}/{run_id}/{revision}/other-route", "GET /health", SERVER, noise_attrs({"revgate.run_id": run_id, "http.response.status_code": 500}), now)[0],
             span(f"{deployment}/{run_id}/{revision}/other-run", "GET /checkout", SERVER, noise_attrs({"revgate.run_id": run_id + "-other", "http.response.status_code": 500}), now)[0],
         ]
+        if keep_one_in > 1:
+            millisecond = 1_000_000
+            started, before, after = now - 2 * millisecond, now - millisecond, now + 5 * millisecond
+            series = lambda route_name, status: {"http.request.method": "GET", "http.route": route_name, "http.response.status_code": status}
+            points = [
+                histogram_point(series("/checkout", 200), started, before, 1000),
+                histogram_point(series("/checkout", 200), started, after, 1000 + count - failures),
+                histogram_point(series("/checkout", 500), started, after, failures),
+                histogram_point(series("/health", 500), started, before, 0),
+                histogram_point(series("/health", 500), started, after, 50),
+                histogram_point(series("/checkout", 500), after - 2 * millisecond, after, 30),
+            ]
+            print(revision, "metrics", post_metrics(url.split(",")[0], metrics_request(resource, [histogram("http.server.request.duration", points)])))
         print(revision, "sent", post(url, request(resource, spans + noise)), "resend", post(url, request(resource, resent)), "failed", sorted(failed)[:3])
 
 def renamed(attrs):

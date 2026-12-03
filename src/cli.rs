@@ -138,6 +138,17 @@ impl OutputFormat {
     }
 }
 
+/// Where `compare` counts the requests of each revision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum RateFrom {
+    /// The spans of the run, one request each.
+    Spans,
+    /// The cumulative histogram `http.server.request.duration` of HTTP request metrics, in the
+    /// window of the spans of the run. The spans still give the evidence and the latency. Needs
+    /// `--store imbh`.
+    Metrics,
+}
+
 /// How the report reaches stdout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Rendering {
@@ -442,6 +453,10 @@ pub struct CompareArgs {
     /// Time limit for the whole command, such as `30s` or `2m`, at most `24h`.
     #[arg(long, default_value = "30s", value_parser = parse_timeout)]
     pub timeout: Duration,
+    /// Where the requests of each revision are counted: `spans`, or `metrics` when a sampler
+    /// keeps only some of the spans.
+    #[arg(long, env = "REVGATE_RATE_FROM", value_enum, default_value_t = RateFrom::Spans)]
+    pub rate_from: RateFrom,
     #[arg(long, default_value = "500ms", value_parser = parse_timeout, hide = true)]
     pub poll_interval: Duration,
     #[command(flatten)]
@@ -749,6 +764,22 @@ const KUBERNETES: bool = cfg!(feature = "kubernetes");
 const NO_KUBERNETES: &str = "--cluster and REVGATE_CLUSTER need the Kubernetes mode: this build of revgate has no Kubernetes support";
 
 impl Command {
+    /// Checks that `--rate-from metrics` reads `imbhd`, the only store with metrics that
+    /// revgate reads.
+    fn check_rate_from(&self) -> Result<(), clap::Error> {
+        match self {
+            Self::Compare(args)
+                if args.rate_from == RateFrom::Metrics && args.store.store != StoreKind::Imbh =>
+            {
+                Err(Cli::command().error(
+                    ErrorKind::ArgumentConflict,
+                    "--rate-from metrics needs --store imbh",
+                ))
+            }
+            _ => Ok(()),
+        }
+    }
+
     fn store_mut(&mut self) -> Option<&mut StoreArgs> {
         match self {
             Self::Compare(args) => Some(&mut args.store),
@@ -941,6 +972,7 @@ impl Cli {
                 }
             }
         }
+        cli.command.check_rate_from()?;
         let kubernetes = match &cli.command {
             Command::Revisions(args) => Some(&args.kubernetes),
             Command::Compare(args) => Some(&args.kubernetes),
@@ -1031,6 +1063,9 @@ impl Cli {
         if let Some(own) = cli.command.store_mut() {
             *own = store.clone();
         }
+        cli.command
+            .check_rate_from()
+            .map_err(|error| error.render().to_string())?;
         Ok(cli.command)
     }
 }

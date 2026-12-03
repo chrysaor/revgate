@@ -266,6 +266,18 @@ Print the JSON Schema of the output with `revgate schema compare`. The same sche
 
 `--max-p95-increase-pct 20` also judges the p95 latency of each route: the candidate p95 may be at most 20% above the baseline p95. The p95 is over the spans without a 5xx, by nearest rank, and the comparison is exact, so an increase of exactly 20% passes. The report adds `max_p95_increase_pct`, a `latency` object with both p95s in nanoseconds, and `regressions`, the checks that regressed: `http_5xx_rate`, `p95_latency`, or both. A route is a regression when either check is. A revision whose every span failed has no p95, and its route is `inconclusive` unless its 5xx rate regressed. With fewer than 72 spans without a 5xx on a revision, `warnings` holds `few_spans_for_p95`. Without the flag, revgate reads no duration and its output does not change. [The design](design.md#p95-latency) explains the choices.
 
+## Count the requests from metrics
+
+A collector that samples traces drops most successful spans, so a run with enough requests can still be `inconclusive`. With `imbhd`, `--rate-from metrics` counts the requests and the 5xx of each revision from the histogram `http.server.request.duration` that an OpenTelemetry SDK records for each HTTP server, and keeps the spans for the evidence and the p95:
+
+```sh
+revgate compare --namespace shop --deployment checkout --run-id "$RUN_ID" \
+  --route 'GET /checkout' --baseline 64b8d95f77 --candidate 75bc9649b6 \
+  --expected-per-revision 100 --rate-from metrics
+```
+
+The metrics need the same resource attributes as the spans, the revision, `k8s.namespace.name`, and `k8s.deployment.name`, and the attributes `http.request.method`, `http.route`, and the status. The spans of the run still set the window, so the run needs at least one span of each revision. Set `OTEL_METRIC_EXPORT_INTERVAL` to a few seconds in the app, because `compare` waits for a metric export after the last request. Metrics count every request in the window, also those of another client. The report adds `"rate_from": "metrics"`. [The design](design.md#requests-from-metrics) explains the window.
+
 ## How many requests
 
 The verdict compares the counts as they are. It does not ask whether chance alone could explain them, so with too few requests a flaky test request decides it. `compare` reports two numbers that show how much the counts can tell, and warns when they cannot tell the allowance apart:

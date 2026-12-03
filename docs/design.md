@@ -378,6 +378,25 @@ The headline names the checks that regressed, such as `the p95 latency of the ca
 
 On `imbhd` 0.9.0 and on ClickHouse through the Collector, with byte-identical stdout: 100 spans per revision with durations of `(i + 1)` ms and `(i + 1) * 1.2` ms pass `--max-p95-increase-pct 20` at exactly +20%, with p95s of 95 ms and 114 ms; `(i + 1) * 1200001` ns is a regression with a candidate p95 of 114000095 ns and `regressions` `["p95_latency"]`; ten 5xx spans of the shortest durations leave a candidate p95 of 96 ms, the p95 of the other 90; and without the flag the same spans pass with no field about latency.
 
+## Requests from metrics
+
+A collector that samples traces keeps only some of the successful spans, so the spans no longer count the requests of a revision. `compare --rate-from metrics`, with `--store imbh`, counts them from HTTP request metrics instead: the cumulative histogram `http.server.request.duration` of the OpenTelemetry semantic conventions, whose count is the number of requests of a series. The spans still give the evidence and the p95, and they still mark the run.
+
+- **The window.** Metrics carry no run ID. The window of a revision runs from the start of its first span of the run to the end of its last one, on the routes given. A request of the run happened inside it.
+- **A series** is one Pod, one route, one status, and one start time. Its requests in the window are its count at its first point at or after the end of the window, or at its last point while it has none, minus its count at its last point before the start of the window, or 0 when it has none. A series that starts after the end of the window is left out, and so is a series whose last point is before the start of the window, such as one of an earlier run or of a Pod that is gone: it counted no request of the run, and it would never reach the end of the window. The route is the method and `http.route` of the series, joined by a space, as a span names it.
+- **Settled.** A report waits until every series has a point at or after the end of the window, so a count that reached `--expected-per-revision` before the last export of the run is not judged. An SDK exports every 60 seconds by default, so set `OTEL_METRIC_EXPORT_INTERVAL` well below `--timeout`. At the timeout the last counts are judged as they are.
+- **Requests outside the run.** Metrics count every request of a series in the window, also those of another client. The verdict is the verdict of the traffic of both revisions while the run lasted.
+- **The report** adds `"rate_from": "metrics"`, and the text adds the line `rate from` and counts `requests` in place of `spans`. Without the flag the JSON, the text, and the exit code do not change, and `schema_version` stays 1.
+- **Only `imbhd`.** ClickHouse and Tempo hold no metrics that revgate reads, so `--rate-from metrics` with another store is an argument error. Judging live traffic over a time window without a run is issue #68.
+
+### What `scripts/verify all` confirms
+
+On `imbhd` 0.9.0, on 2026-12-03:
+
+- `POST /v1/metrics` accepts OTLP protobuf and refuses JSON with `protobuf decode failed`.
+- A histogram lands in `metrics_histogram` with the columns `time`, `start_time`, `metric`, `service`, `attributes` and `resource` as JSON text, `temporality` as the text `CUMULATIVE`, and `count`. `sum(count)` arrives as a JSON string, such as `"100"`.
+- A run whose sampler kept one in ten successful spans, 10 and 19 spans of 100 requests, is `inconclusive` from the spans and a `regression` with 100 requests and 10 5xx from the metrics. A `GET /health` series and a series that started after the window do not count.
+
 ## The revisions command
 
 `compare` needs the `pod-template-hash` of both revisions. `revisions` reads them from the same SERVER spans that `compare` counts, so a caller needs no `kubectl` and no cluster credentials, and `revgate` keeps IMBH as its one outside system. A ReplicaSet that served no request of the run does not appear, and that is the revision that `compare` could not judge anyway. Without [the Kubernetes mode](#the-kubernetes-mode), the ReplicaSet revision number and the ready replicas are not part of the output.

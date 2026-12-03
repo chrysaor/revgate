@@ -519,6 +519,62 @@ impl RouteObservation {
     }
 }
 
+/// The requests of one route, revision, and status that HTTP request metrics counted in the
+/// window of a run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CountedRequests {
+    pub route: Route,
+    pub revision: Revision,
+    pub http_status: HttpStatus,
+    pub requests: u64,
+    /// Whether every series of the count has a point at or after the end of the window, so
+    /// that the count holds every request of the run.
+    pub settled: bool,
+}
+
+impl CountedRequests {
+    pub fn all_settled(counts: &[Self]) -> bool {
+        counts.iter().all(|count| count.settled)
+    }
+
+    fn tally(revision: &Revision, route: &Route, counts: &[Self]) -> RevisionTally {
+        let mine = counts
+            .iter()
+            .filter(|c| &c.route == route && &c.revision == revision);
+        let (observed, http_5xx) = mine.fold((0, 0), |(n, f), c| {
+            (
+                n + c.requests,
+                f + if c.http_status.is_5xx() {
+                    c.requests
+                } else {
+                    0
+                },
+            )
+        });
+        RevisionTally {
+            revision: revision.clone(),
+            observed,
+            http_5xx,
+        }
+    }
+}
+
+impl RouteObservation {
+    /// The observation with the request counts of both revisions taken from `counts` in
+    /// place of the span counts. The failures and the durations stay those of the spans.
+    pub fn counted(self, counts: &[CountedRequests]) -> Self {
+        let Self { route, observation } = self;
+        Self {
+            observation: Observation {
+                baseline: CountedRequests::tally(&observation.baseline.revision, &route, counts),
+                candidate: CountedRequests::tally(&observation.candidate.revision, &route, counts),
+                ..observation
+            },
+            route,
+        }
+    }
+}
+
 /// When a span started, in nanoseconds since the Unix epoch in UTC.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct StartTime(i64);
@@ -903,6 +959,81 @@ mod tests {
                 ("GET /c", 0, 0, 0, 0)
             ]
         );
+    }
+
+    #[test]
+    fn counted_requests_replace_the_tallies_and_keep_the_evidence_of_the_spans() {
+        let failing = RoutedSpan {
+            route: "GET /a".parse().unwrap(),
+            span: ServerSpan {
+                trace_id: TraceId::from(9),
+                span_id: "0000000000000001".parse().unwrap(),
+                revision: "cand".parse().unwrap(),
+                http_status: HttpStatus::try_from(503).unwrap(),
+                duration_ns: Some(7),
+            },
+        };
+        let count = |route: &str, revision: &str, status: u16, requests: u64| CountedRequests {
+            route: route.parse().unwrap(),
+            revision: revision.parse().unwrap(),
+            http_status: HttpStatus::try_from(status).unwrap(),
+            requests,
+            settled: true,
+        };
+        let counts = [
+            count("GET /a", "base", 200, 90),
+            count("GET /a", "base", 500, 0),
+            count("GET /a", "base", 404, 10),
+            count("GET /a", "cand", 200, 88),
+            count("GET /a", "cand", 503, 7),
+            count("GET /a", "cand", 500, 5),
+            count("GET /b", "cand", 500, 40),
+        ];
+        let observed = RouteObservation::of_routes(
+            &routes(&["GET /a", "GET /c"]).unwrap(),
+            &"base".parse().unwrap(),
+            &"cand".parse().unwrap(),
+            std::slice::from_ref(&failing),
+        );
+
+        let counted: Vec<RouteObservation> =
+            observed.into_iter().map(|o| o.counted(&counts)).collect();
+
+        let tallies: Vec<(&str, u64, u64, u64, u64)> = counted
+            .iter()
+            .map(|o| {
+                (
+                    o.route.as_str(),
+                    o.observation.baseline.observed,
+                    o.observation.baseline.http_5xx,
+                    o.observation.candidate.observed,
+                    o.observation.candidate.http_5xx,
+                )
+            })
+            .collect();
+        assert_eq!(
+            tallies,
+            [("GET /a", 100, 0, 100, 12), ("GET /c", 0, 0, 0, 0)]
+        );
+        let first = &counted.first().unwrap().observation;
+        assert_eq!(first.candidate_failures, [failing.span]);
+        assert_eq!(first.baseline.revision.as_str(), "base");
+        assert_eq!(first.candidate.revision.as_str(), "cand");
+    }
+
+    #[test]
+    fn counts_are_settled_only_when_every_series_reached_the_end_of_the_window() {
+        let count = |settled: bool| CountedRequests {
+            route: "GET /a".parse().unwrap(),
+            revision: "base".parse().unwrap(),
+            http_status: HttpStatus::try_from(200).unwrap(),
+            requests: 1,
+            settled,
+        };
+        assert!(CountedRequests::all_settled(&[]));
+        assert!(CountedRequests::all_settled(&[count(true), count(true)]));
+        assert!(!CountedRequests::all_settled(&[count(true), count(false)]));
+        assert!(!CountedRequests::all_settled(&[count(false), count(true)]));
     }
 
     #[test]

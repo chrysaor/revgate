@@ -707,6 +707,33 @@ mod server {
     }
 
     #[test]
+    fn the_metrics_of_a_compare_need_a_server_on_imbhd() {
+        let clickhouse = FakeImbh::serving(Vec::new());
+        let vars = [("REVGATE_CLICKHOUSE_USER", "revgate_reader")];
+        let mut session = Session::start(
+            &[
+                "--store",
+                "clickhouse",
+                "--clickhouse-url",
+                clickhouse.url.as_str(),
+            ],
+            &vars,
+        );
+        let mut arguments = compare_arguments("10s");
+        arguments["rate_from"] = json!("metrics");
+
+        let result = modern_call(&mut session, json!(1), "compare", arguments);
+
+        assert_eq!(result["isError"], true, "{result}");
+        let text = result["content"][0]["text"].as_str().unwrap();
+        assert!(
+            text.contains("--rate-from metrics needs --store imbh"),
+            "{text}"
+        );
+        assert_eq!(clickhouse.request_count(), 0);
+    }
+
+    #[test]
     fn a_bad_store_flag_stops_the_server_with_exit_2_before_it_reads_a_message() {
         let mut command = Command::new(env!("CARGO_BIN_EXE_revgate"));
         let output = with_env(

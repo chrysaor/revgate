@@ -5,8 +5,10 @@ use std::time::Duration;
 use serde::de::DeserializeOwned;
 
 use crate::diagnosis::ObservedSpans;
-use crate::domain::{AttributeName, AttributeNames, RoutedSpan, Routes, TimedSpan};
-use crate::rows::{self, Event, ObservedRow, RouteRow, TimedRow, TraceRow};
+use crate::domain::{
+    AttributeName, AttributeNames, CountedRequests, RoutedSpan, Routes, TimedSpan,
+};
+use crate::rows::{self, CountRow, Event, ObservedRow, RouteRow, TimedRow, TraceRow};
 use crate::store::{
     self, CaCertificates, DOCTOR_ROW_LIMIT, DoctorQuery, DurationColumn, QueryError, RevisionQuery,
     SpanQuery, TraceQuery, TraceStore,
@@ -72,6 +74,73 @@ impl SpanQuery {
             run_id = sql_literal(self.run_id.as_str()),
             baseline = sql_literal(self.baseline.as_str()),
             candidate = sql_literal(self.candidate.as_str()),
+        )
+    }
+}
+
+/// The histogram of HTTP server requests in the OpenTelemetry semantic conventions. Its
+/// count is the number of requests of a series.
+pub const REQUEST_METRIC: &str = "http.server.request.duration";
+
+impl SpanQuery {
+    /// The SQL that counts the requests of each route, revision, and status from the
+    /// cumulative histogram `REQUEST_METRIC` in the window of the run. The window of a revision
+    /// runs from the start of its first span of the run to the end of its last one. A series is
+    /// one Pod, route, status, and start time. Its requests are its count at its first point at
+    /// or after the end of the window, or at its last point while it has none, minus its count
+    /// at its last point before the start of the window, or 0 when it has none. A series that
+    /// starts after the window, or whose last point is before it, is left out. `settled` is 1
+    /// when every series has a point at or after the end of the window.
+    pub fn imbh_count_sql(&self, attributes: &AttributeNames) -> String {
+        let revision = revision_column(attributes);
+        let routes = self
+            .routes
+            .as_slice()
+            .iter()
+            .map(|route| sql_literal(route.as_str()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let scope = format!(
+            "json_get_str(resource, 'k8s.namespace.name') = {namespace} \
+             AND json_get_str(resource, 'k8s.deployment.name') = {deployment}",
+            namespace = sql_literal(self.namespace.as_str()),
+            deployment = sql_literal(self.deployment.as_str()),
+        );
+        let revisions = format!(
+            "{revision} IN ({baseline}, {candidate})",
+            baseline = sql_literal(self.baseline.as_str()),
+            candidate = sql_literal(self.candidate.as_str()),
+        );
+        format!(
+            "WITH run AS (SELECT {revision} AS revision, \
+             min(arrow_cast(start_time, 'Int64')) AS window_start, \
+             max(arrow_cast(start_time, 'Int64') + duration_ns) AS window_end \
+             FROM spans WHERE kind = 'SERVER' AND name IN ({routes}) \
+             AND {scope} \
+             AND {run_id_column} = {run_id} \
+             AND {revisions} \
+             GROUP BY {revision}), \
+             points AS (SELECT {revision} AS revision, \
+             concat(json_get_str(attributes, 'http.request.method'), ' ', json_get_str(attributes, 'http.route')) AS route, \
+             {status} AS http_status, resource, attributes, \
+             arrow_cast(start_time, 'Int64') AS series_start, arrow_cast(\"time\", 'Int64') AS at, \"count\" AS n \
+             FROM metrics_histogram WHERE metric = {metric} AND temporality = 'CUMULATIVE' \
+             AND {scope} \
+             AND {revisions}), \
+             series AS (SELECT p.route, p.revision, p.http_status, \
+             coalesce(min(CASE WHEN p.at >= r.window_end THEN p.n END), max(p.n)) \
+             - coalesce(max(CASE WHEN p.at < r.window_start THEN p.n END), 0) AS requests, \
+             max(CASE WHEN p.at >= r.window_end THEN 1 ELSE 0 END) AS settled \
+             FROM points p JOIN run r ON p.revision = r.revision \
+             WHERE p.route IN ({routes}) AND p.series_start <= r.window_end \
+             GROUP BY p.route, p.revision, p.http_status, p.resource, p.attributes, p.series_start \
+             HAVING max(p.at) >= min(r.window_start)) \
+             SELECT route, revision, http_status, sum(requests) AS requests, min(settled) AS settled \
+             FROM series GROUP BY route, revision, http_status",
+            status = status_column(attributes),
+            run_id_column = run_id_column(attributes),
+            run_id = sql_literal(self.run_id.as_str()),
+            metric = sql_literal(REQUEST_METRIC),
         )
     }
 }
@@ -188,6 +257,15 @@ pub fn parse_spans(
     )
 }
 
+/// Parses a `/api/query` response body of `SpanQuery::imbh_count_sql` with `rows::counts`.
+pub fn parse_counts(
+    status: &AttributeName,
+    routes: &Routes,
+    body: &str,
+) -> Result<Vec<CountedRequests>, QueryError> {
+    rows::counts(STORE, status, routes, decode_rows::<CountRow>(body)?)
+}
+
 /// Parses a `/api/query` response body of `RevisionQuery::imbh_sql` with `rows::timed_spans`.
 pub fn parse_timed_spans(status: &AttributeName, body: &str) -> Result<Vec<TimedSpan>, QueryError> {
     rows::timed_spans(STORE, status, decode_rows::<TimedRow>(body)?)
@@ -238,6 +316,16 @@ impl Client {
             endpoint: format!("{}/api/query", base_url.trim_end_matches('/')),
             attributes,
         }
+    }
+
+    /// The request counts of `query` from HTTP request metrics, cut off at `timeout`.
+    pub fn request_counts(
+        &self,
+        query: &SpanQuery,
+        timeout: Duration,
+    ) -> Result<Vec<CountedRequests>, QueryError> {
+        let body = self.post(&query.imbh_count_sql(&self.attributes), timeout)?;
+        parse_counts(&self.attributes.status, &query.routes, &body)
     }
 
     fn post(&self, sql: &str, timeout: Duration) -> Result<String, QueryError> {
@@ -709,6 +797,40 @@ mod properties {
         );
     }
 
+    #[test]
+    fn the_count_sql_takes_the_window_from_the_spans_of_the_run_and_counts_the_histogram() {
+        assert_eq!(
+            reference_query(2, DurationColumn::Read).imbh_count_sql(&AttributeNames::default()),
+            "WITH run AS (SELECT json_get_str(resource, 'k8s.pod.label.pod-template-hash') AS revision, \
+             min(arrow_cast(start_time, 'Int64')) AS window_start, \
+             max(arrow_cast(start_time, 'Int64') + duration_ns) AS window_end \
+             FROM spans WHERE kind = 'SERVER' AND name IN ('GET /0', 'GET /1') \
+             AND json_get_str(resource, 'k8s.namespace.name') = 'demo' \
+             AND json_get_str(resource, 'k8s.deployment.name') = 'checkout' \
+             AND json_get_str(attributes, 'revgate.run_id') = 'smoke-42' \
+             AND json_get_str(resource, 'k8s.pod.label.pod-template-hash') IN ('aaaaaaaaaa', 'bbbbbbbbbb') \
+             GROUP BY json_get_str(resource, 'k8s.pod.label.pod-template-hash')), \
+             points AS (SELECT json_get_str(resource, 'k8s.pod.label.pod-template-hash') AS revision, \
+             concat(json_get_str(attributes, 'http.request.method'), ' ', json_get_str(attributes, 'http.route')) AS route, \
+             json_get_num(attributes, 'http.response.status_code') AS http_status, resource, attributes, \
+             arrow_cast(start_time, 'Int64') AS series_start, arrow_cast(\"time\", 'Int64') AS at, \"count\" AS n \
+             FROM metrics_histogram WHERE metric = 'http.server.request.duration' AND temporality = 'CUMULATIVE' \
+             AND json_get_str(resource, 'k8s.namespace.name') = 'demo' \
+             AND json_get_str(resource, 'k8s.deployment.name') = 'checkout' \
+             AND json_get_str(resource, 'k8s.pod.label.pod-template-hash') IN ('aaaaaaaaaa', 'bbbbbbbbbb')), \
+             series AS (SELECT p.route, p.revision, p.http_status, \
+             coalesce(min(CASE WHEN p.at >= r.window_end THEN p.n END), max(p.n)) \
+             - coalesce(max(CASE WHEN p.at < r.window_start THEN p.n END), 0) AS requests, \
+             max(CASE WHEN p.at >= r.window_end THEN 1 ELSE 0 END) AS settled \
+             FROM points p JOIN run r ON p.revision = r.revision \
+             WHERE p.route IN ('GET /0', 'GET /1') AND p.series_start <= r.window_end \
+             GROUP BY p.route, p.revision, p.http_status, p.resource, p.attributes, p.series_start \
+             HAVING max(p.at) >= min(r.window_start)) \
+             SELECT route, revision, http_status, sum(requests) AS requests, min(settled) AS settled \
+             FROM series GROUP BY route, revision, http_status"
+        );
+    }
+
     /// The routes of the rows of `Span`: a plain one, and one with a quote, a backslash, and
     /// the text that ClickHouse reads as null.
     const ROUTES: [&str; 2] = ["GET /a", "GET /o'b\\N"];
@@ -724,6 +846,84 @@ mod properties {
             DurationColumn::Skip,
             body,
         )
+    }
+
+    pub(super) fn parse_counted(body: &str) -> Result<Vec<CountedRequests>, QueryError> {
+        parse_counts(&status_attribute(), &span_routes(), body)
+    }
+
+    #[test]
+    fn a_count_row_reads_its_requests_as_a_number_or_as_a_numeric_text() {
+        let body = serde_json::json!([
+            {"route": "GET /a", "revision": "base", "http_status": 200.0, "requests": "100", "settled": 1},
+            {"route": "GET /o'b\\N", "revision": "cand", "http_status": 503.0, "requests": 7, "settled": 0},
+        ])
+        .to_string();
+        assert_eq!(
+            parse_counted(&body).unwrap(),
+            [
+                CountedRequests {
+                    route: "GET /a".parse().unwrap(),
+                    revision: "base".parse().unwrap(),
+                    http_status: 200.try_into().unwrap(),
+                    requests: 100,
+                    settled: true,
+                },
+                CountedRequests {
+                    route: "GET /o'b\\N".parse().unwrap(),
+                    revision: "cand".parse().unwrap(),
+                    http_status: 503.try_into().unwrap(),
+                    requests: 7,
+                    settled: false,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_count_row_that_cannot_be_counted_is_an_error_that_names_the_row() {
+        let error = |row: Value| {
+            let good = serde_json::json!(
+                {"route": "GET /a", "revision": "base", "http_status": 200.0, "requests": 1, "settled": 1}
+            );
+            let mut bad = good.clone();
+            for (key, value) in row.as_object().unwrap() {
+                bad[key] = value.clone();
+            }
+            parse_counted(&Value::Array(vec![good, bad]).to_string())
+                .err()
+                .map(|e| e.to_string())
+        };
+        for (row, message) in [
+            (
+                serde_json::json!({"requests": "-3"}),
+                "IMBH row 1: requests is not a whole number at or above 0",
+            ),
+            (
+                serde_json::json!({"requests": -3}),
+                "IMBH row 1: requests is not a whole number at or above 0",
+            ),
+            (
+                serde_json::json!({"requests": 1.5}),
+                "IMBH row 1: requests is not a whole number at or above 0",
+            ),
+            (
+                serde_json::json!({"requests": null}),
+                "IMBH row 1: requests is not a whole number at or above 0",
+            ),
+            (
+                serde_json::json!({"route": "GET /b"}),
+                "IMBH row 1: route is not one of the --route values",
+            ),
+            (
+                serde_json::json!({"http_status": null}),
+                "IMBH row 1: http.response.status_code is missing, or is neither a number nor a numeric string",
+            ),
+            (serde_json::json!({"revision": ""}), "IMBH row 1: "),
+        ] {
+            let found = error(row.clone()).unwrap_or_default();
+            assert!(found.starts_with(message), "{row}: {found}");
+        }
     }
 
     pub(super) fn parse_plain(body: &str) -> Result<Vec<ServerSpan>, QueryError> {
@@ -953,6 +1153,45 @@ mod properties {
                 query.candidate.as_str(),
             ]);
             prop_assert_eq!(literals, expected.into_iter().map(str::to_owned).collect::<Vec<_>>());
+        }
+
+        #[test]
+        fn the_count_sql_outside_its_literals_does_not_depend_on_the_arguments(
+            query in span_query(),
+            names in attribute_names(),
+        ) {
+            let (skeleton, literals) = split_literals(&query.imbh_count_sql(&names)).unwrap();
+            let routes: Vec<&str> = query.routes.as_slice().iter().map(Route::as_str).collect();
+            let (reference, _) = split_literals(
+                &reference_query(routes.len(), query.durations).imbh_count_sql(&AttributeNames::default()),
+            )
+            .unwrap();
+            prop_assert_eq!(skeleton, reference);
+            let revision = names.revision.as_str();
+            let int64 = "Int64";
+            let scope = [
+                "k8s.namespace.name",
+                query.namespace.as_str(),
+                "k8s.deployment.name",
+                query.deployment.as_str(),
+            ];
+            let mut expected = vec![revision, int64, int64, "SERVER"];
+            expected.extend(&routes);
+            expected.extend(scope);
+            expected.extend([names.run_id.as_str(), query.run_id.as_str()]);
+            expected.extend([revision, query.baseline.as_str(), query.candidate.as_str(), revision]);
+            expected.extend([revision, "http.request.method", " ", "http.route", names.status.as_str()]);
+            expected.extend([int64, int64, "http.server.request.duration", "CUMULATIVE"]);
+            expected.extend(scope);
+            expected.extend([revision, query.baseline.as_str(), query.candidate.as_str()]);
+            expected.extend(&routes);
+            prop_assert_eq!(literals, expected.into_iter().map(str::to_owned).collect::<Vec<_>>());
+        }
+
+        #[test]
+        fn parse_counts_never_panics_on_any_json(value in any_row()) {
+            let _ = parse_counted(&value.to_string());
+            let _ = parse_counted(&Value::Array(vec![value]).to_string());
         }
 
         #[test]

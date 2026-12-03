@@ -15,6 +15,8 @@ This file lists the notable changes in each release. The format follows [Keep a 
 - `examples/rollout/gate-rbac.yaml` is the narrowest Role that `gate` needs: `get` and `update` on `deployments` and `list` on `replicasets`. `SECURITY.md` has a section on what `gate` changes.
 - `scripts/verify-kind` adds `kind-gate-rbac`, `kind-gate-dry-run`, `kind-gate-undo`, and `kind-gate-resume`, which run `gate` with the token of that Role on a held rollout of the sample app.
 
+- `compare --rate-from metrics`, or `REVGATE_RATE_FROM=metrics`, with `--store imbh`, counts the requests and the 5xx of each revision from the cumulative histogram `http.server.request.duration` in the window of the spans of the run, so a collector that samples traces no longer makes the run `inconclusive`. The spans still give the evidence and the p95. The report adds `"rate_from": "metrics"`, the text adds `rate from`, and `schema_version` stays 1. Another store is an argument error. `scripts/verify all` proves it on `imbhd` with a run that kept one in ten successful spans.
+
 ### Changed
 
 - `--baseline` and `--candidate` of `compare` go together: one without the other is an argument error. Without `--cluster`, both stay required. The MCP tool `compare` still requires both and never uses the Kubernetes mode.

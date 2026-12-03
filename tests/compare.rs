@@ -2482,3 +2482,213 @@ fn without_kubernetes_support_gate_is_an_argument_error_before_any_request() {
     assert_eq!(imbh.request_count(), 0);
     assert_eq!(app.request_count(), 0);
 }
+
+mod metrics {
+    use super::*;
+
+    fn stderr(output: &Output) -> String {
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    }
+
+    fn sampled_spans() -> Vec<Value> {
+        let mut spans: Vec<Value> = (0..100)
+            .filter(|i| i % 10 == 0)
+            .map(|i| row(BASELINE, i, json!(200.0)))
+            .collect();
+        spans.extend(
+            (0..100)
+                .filter(|i| *i < 10 || i % 10 == 0)
+                .map(|i| row(CANDIDATE, i, json!(if i < 10 { 500.0 } else { 200.0 }))),
+        );
+        spans
+    }
+
+    fn count(revision: &str, status: f64, requests: Value, settled: u8) -> Value {
+        json!({
+            "route": ROUTE, "revision": revision, "http_status": status,
+            "requests": requests, "settled": settled,
+        })
+    }
+
+    fn counts(settled: u8) -> Vec<Value> {
+        vec![
+            count(BASELINE, 200.0, json!("100"), settled),
+            count(BASELINE, 500.0, json!("0"), settled),
+            count(CANDIDATE, 200.0, json!("90"), settled),
+            count(CANDIDATE, 500.0, json!("10"), settled),
+        ]
+    }
+
+    fn store(answers: Vec<Vec<Value>>) -> FakeImbh {
+        let bodies: Vec<String> = answers
+            .into_iter()
+            .map(|rows| Value::Array(rows).to_string())
+            .collect();
+        FakeImbh::start(move |index| (200, bodies[index % bodies.len()].clone()))
+    }
+
+    fn metrics_args(url: &str) -> Vec<String> {
+        let mut args = base_args(Some(url));
+        args.extend(["--rate-from".to_owned(), "metrics".to_owned()]);
+        args
+    }
+
+    #[test]
+    fn the_metrics_count_the_requests_and_the_sampled_spans_give_the_evidence() {
+        let imbh = store(vec![sampled_spans(), counts(1)]);
+
+        let output = run(&metrics_args(&imbh.url));
+
+        assert_eq!(output.status.code(), Some(1), "stderr: {}", stderr(&output));
+        let report = json_stdout(&output);
+        assert_eq!(report["status"], "regression");
+        assert_eq!(report["rate_from"], "metrics");
+        assert_eq!(report["baseline"], tally(BASELINE, 100, 0));
+        assert_eq!(report["candidate"], tally(CANDIDATE, 100, 10));
+        assert_eq!(report["delta_pp"], 10.0);
+        let evidence: BTreeSet<String> = report["evidence"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["trace_id"].as_str().unwrap().to_owned())
+            .collect();
+        let failing: BTreeSet<String> = (0..10).map(|i| trace_id(CANDIDATE, i)).collect();
+        assert!(
+            evidence.is_subset(&failing) && !evidence.is_empty(),
+            "{evidence:?}"
+        );
+        let requests = imbh.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(!requests[0].body.contains("metrics_histogram"));
+        assert!(requests[1].body.contains("metrics_histogram"));
+    }
+
+    #[test]
+    fn the_spans_alone_are_too_few_to_judge_the_same_run() {
+        let imbh = store(vec![sampled_spans()]);
+
+        let output = run(&with(base_args(Some(&imbh.url)), "--timeout", "1s"));
+
+        assert_eq!(output.status.code(), Some(3), "stderr: {}", stderr(&output));
+        let report = json_stdout(&output);
+        assert_eq!(report["baseline"], tally(BASELINE, 10, 0));
+        assert_eq!(report["candidate"], tally(CANDIDATE, 19, 10));
+        assert!(report.get("rate_from").is_none());
+        assert!(
+            imbh.requests
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|r| !r.body.contains("metrics_histogram"))
+        );
+    }
+
+    #[test]
+    fn counts_that_have_not_reached_the_end_of_the_run_are_polled_again() {
+        let imbh = store(vec![sampled_spans(), counts(0), sampled_spans(), counts(1)]);
+
+        let output = run(&metrics_args(&imbh.url));
+
+        assert_eq!(output.status.code(), Some(1), "stderr: {}", stderr(&output));
+        assert_eq!(imbh.request_count(), 4);
+        assert!(
+            stderr(&output)
+                .contains("revgate: query 1: the metrics have not reached the end of the run yet"),
+            "{}",
+            stderr(&output)
+        );
+    }
+
+    #[test]
+    fn counts_that_never_settle_are_judged_at_the_timeout() {
+        let imbh = store(vec![sampled_spans(), counts(0)]);
+
+        let output = run(&with(metrics_args(&imbh.url), "--timeout", "1s"));
+
+        assert_eq!(output.status.code(), Some(1), "stderr: {}", stderr(&output));
+        assert!(imbh.request_count() > 2);
+    }
+
+    #[test]
+    fn a_count_that_cannot_be_parsed_is_query_failed() {
+        let imbh = store(vec![
+            sampled_spans(),
+            vec![count(BASELINE, 200.0, json!("-1"), 1)],
+        ]);
+
+        let output = run(&metrics_args(&imbh.url));
+
+        assert_eq!(output.status.code(), Some(4), "stderr: {}", stderr(&output));
+        assert_eq!(
+            json_stdout(&output)["error"],
+            "IMBH row 0: requests is not a whole number at or above 0"
+        );
+    }
+
+    #[test]
+    fn the_metrics_need_imbhd() {
+        for store in ["clickhouse", "tempo"] {
+            let mut args = metrics_args("http://127.0.0.1:9");
+            args.extend(["--store".to_owned(), store.to_owned()]);
+
+            let output = run(&args);
+
+            assert_eq!(output.status.code(), Some(2), "{store}");
+            assert!(
+                stderr(&output).contains("--rate-from metrics needs --store imbh"),
+                "{}",
+                stderr(&output)
+            );
+        }
+    }
+
+    #[test]
+    fn a_report_of_several_routes_says_that_the_metrics_counted_the_requests() {
+        let mut spans = sampled_spans();
+        spans.extend(sampled_spans().into_iter().map(|mut span| {
+            span["route"] = json!("GET /cart");
+            span["span_id"] = json!(format!("F{}", &span["span_id"].as_str().unwrap()[1..]));
+            span
+        }));
+        let mut counted = counts(1);
+        counted.extend(counts(1).into_iter().map(|mut count| {
+            count["route"] = json!("GET /cart");
+            count
+        }));
+        let imbh = store(vec![spans, counted]);
+        let mut args = metrics_args(&imbh.url);
+        args.extend(["--route".to_owned(), "GET /cart".to_owned()]);
+
+        let json = run(&args);
+        let text = run(&with(args, "--output", "text"));
+
+        assert_eq!(json.status.code(), Some(1), "stderr: {}", stderr(&json));
+        let report = json_stdout(&json);
+        assert_eq!(report["rate_from"], "metrics");
+        assert_eq!(report["routes"][1]["candidate"], tally(CANDIDATE, 100, 10));
+        let text = String::from_utf8(text.stdout).unwrap();
+        assert_eq!(
+            text.lines()
+                .filter(|line| line.trim_start().starts_with("rate from"))
+                .count(),
+            1,
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn the_text_says_that_the_metrics_counted_the_requests() {
+        let imbh = store(vec![sampled_spans(), counts(1)]);
+
+        let output = run(&with(metrics_args(&imbh.url), "--output", "text"));
+
+        assert_eq!(output.status.code(), Some(1));
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            text.lines()
+                .any(|line| line.trim_start().starts_with("rate from")
+                    && line.contains("HTTP request metrics")),
+            "{text}"
+        );
+    }
+}

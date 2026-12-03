@@ -9,8 +9,8 @@ use serde::{Deserialize, Deserializer};
 
 use crate::diagnosis::{ObservedSpan, ObservedSpans};
 use crate::domain::{
-    AttributeName, HttpStatus, Revision, RoutedSpan, Routes, ServerSpan, SpanId, StartTime,
-    TimedSpan, TraceId,
+    AttributeName, CountedRequests, HttpStatus, Revision, RoutedSpan, Routes, ServerSpan, SpanId,
+    StartTime, TimedSpan, TraceId,
 };
 use crate::store::{DOCTOR_ROW_LIMIT, DurationColumn, QueryError};
 use crate::trace::{Exception, SpanKind, SpanStatus, TraceSpan};
@@ -62,6 +62,60 @@ pub struct RouteRow {
 fn duration(value: Option<u64>) -> Result<u64, String> {
     let value = value.ok_or("duration_ns is missing")?;
     Ok(if value >> 63 == 0 { value } else { 0 })
+}
+
+/// A row of the request counts of `compare --rate-from metrics`: the requests of one route,
+/// revision, and status in the window of the run, and whether every series of it reached the
+/// end of the window. imbhd answers with the sum of a `UInt64` column as a JSON text.
+#[derive(Deserialize)]
+pub struct CountRow {
+    route: String,
+    revision: String,
+    #[serde(default, deserialize_with = "status_value")]
+    http_status: Option<f64>,
+    #[serde(default)]
+    requests: serde_json::Value,
+    settled: u8,
+}
+
+fn requests(value: &serde_json::Value) -> Result<u64, String> {
+    value
+        .as_u64()
+        .or_else(|| value.as_str().and_then(|text| text.parse().ok()))
+        .ok_or_else(|| "requests is not a whole number at or above 0".to_owned())
+}
+
+fn parse_count_row(
+    status: &AttributeName,
+    routes: &Routes,
+    row: CountRow,
+) -> Result<CountedRequests, String> {
+    Ok(CountedRequests {
+        route: routes
+            .find(&row.route)
+            .ok_or("route is not one of the --route values")?
+            .clone(),
+        revision: row.revision.parse::<Revision>()?,
+        http_status: required_status(status, row.http_status)?,
+        requests: requests(&row.requests)?,
+        settled: row.settled != 0,
+    })
+}
+
+/// Parses the rows of the request counts. An error names the store and the row.
+pub fn counts(
+    store: &str,
+    status: &AttributeName,
+    routes: &Routes,
+    rows: Vec<CountRow>,
+) -> Result<Vec<CountedRequests>, QueryError> {
+    rows.into_iter()
+        .enumerate()
+        .map(|(index, row)| {
+            parse_count_row(status, routes, row)
+                .map_err(|e| QueryError::new(format!("{store} row {index}: {e}")))
+        })
+        .collect()
 }
 
 /// A row of the query of `revisions`: the span and its start in nanoseconds since the Unix
