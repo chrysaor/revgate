@@ -600,6 +600,8 @@ journeys() {
 	send --deployment latency journey-latency aaaaaaaaaa:100:0:ramp-1000000 bbbbbbbbbb:100:0:ramp-1200000 >/dev/null
 	send --deployment latency journey-latency-slow aaaaaaaaaa:100:0:ramp-1000000 bbbbbbbbbb:100:0:ramp-1200001 >/dev/null
 	send --deployment latency journey-latency-failing aaaaaaaaaa:100:0:ramp-1000000 bbbbbbbbbb:100:10:ramp-1000000 >/dev/null
+	send --deployment sampled journey-sampled aaaaaaaaaa:100:0:sampled-10 bbbbbbbbbb:100:10:sampled-10 >/dev/null
+	send --deployment sampled journey-sampled-again aaaaaaaaaa:100:0:sampled-10 bbbbbbbbbb:100:0:sampled-10 >/dev/null
 	if ! synced >"$root/synced.txt"; then
 		cat "$root/synced.txt"
 		exit 1
@@ -863,6 +865,23 @@ journeys() {
 	revisions_journey tls-revisions-untrusted-ca 4 'invalid peer certificate: UnknownIssuer' --deployment checkout \
 		--run-id journey-pass --route 'GET /checkout'
 	target="$url"
+	compare_deployment=sampled
+	journey compare-sampled-spans-inconclusive 3 '"baseline":{"revision":"aaaaaaaaaa","observed":10,"http_5xx":0},"candidate":{"revision":"bbbbbbbbbb","observed":19,"http_5xx":10}' \
+		--run-id journey-sampled --route 'GET /checkout'
+	journey compare-sampled-metrics-regression 1 '"candidate":{"revision":"bbbbbbbbbb","observed":100,"http_5xx":10},"delta_pp":10.0' \
+		--run-id journey-sampled --route 'GET /checkout' --rate-from metrics
+	journey compare-sampled-metrics-mark 1 '"rate_from":"metrics"' \
+		--run-id journey-sampled --route 'GET /checkout' --rate-from metrics
+	journey compare-sampled-metrics-another-run 0 '"baseline":{"revision":"aaaaaaaaaa","observed":100,"http_5xx":0},"candidate":{"revision":"bbbbbbbbbb","observed":100,"http_5xx":0}' \
+		--run-id journey-sampled-again --route 'GET /checkout' --rate-from metrics
+	if grep --quiet --fixed-strings 'have not reached the end of the run' "$root/compare-sampled-metrics-another-run/stderr.txt"; then
+		echo "FAIL  compare-sampled-metrics-another-run-settles (waited on a series of an earlier run)" | tee -a "$summary"
+		failed=$((failed + 1))
+	else
+		echo "PASS  compare-sampled-metrics-another-run-settles" | tee -a "$summary"
+	fi
+	count=$((count + 1))
+	compare_deployment=checkout
 	twins=1
 
 	clickhouse_journey() {

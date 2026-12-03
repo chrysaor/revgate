@@ -11,7 +11,7 @@ use revgate::cli::{
     Cli, Command, CompareArgs, DoctorArgs, Rendering, RevisionsArgs, SchemaName, SendArgs,
     TraceArgs,
 };
-use revgate::cli::{StoreArgs, StoreKind};
+use revgate::cli::{RateFrom, StoreArgs, StoreKind};
 use revgate::clickhouse;
 #[cfg(feature = "kubernetes")]
 use revgate::cluster;
@@ -68,25 +68,50 @@ fn compare(args: &CompareArgs) -> Report {
     };
     let client = open(&args.store);
     let query = args.span_query(baseline, candidate);
-    match store::poll(
-        client.as_ref(),
-        &query,
-        args.expected_per_revision,
-        args.timeout.saturating_sub(started.elapsed()),
-        args.poll_interval,
-    ) {
-        Ok(observations) => report::compare(
-            &judge_routes(
-                observations,
+    let timeout = args.timeout.saturating_sub(started.elapsed());
+    let polled = match args.rate_from {
+        RateFrom::Spans => store::poll(
+            client.as_ref(),
+            &query,
+            args.expected_per_revision,
+            timeout,
+            args.poll_interval,
+        ),
+        RateFrom::Metrics => {
+            let metrics = imbh::Client::new(
+                &args.store.imbh_url,
+                args.store.imbh_ca_file.as_ref(),
+                args.store.attributes(),
+            );
+            store::poll_counted(
+                client.as_ref(),
+                |query, timeout| metrics.request_counts(query, timeout),
+                &query,
+                args.expected_per_revision,
+                timeout,
+                args.poll_interval,
+            )
+        }
+    };
+    match polled {
+        Ok(observations) => {
+            let judged = report::compare(
+                &judge_routes(
+                    observations,
+                    args.expected_per_revision,
+                    args.max_delta_pp,
+                    args.max_p95_increase_pct,
+                ),
                 args.expected_per_revision,
                 args.max_delta_pp,
                 args.max_p95_increase_pct,
-            ),
-            args.expected_per_revision,
-            args.max_delta_pp,
-            args.max_p95_increase_pct,
-        )
-        .with_cluster(cluster),
+            )
+            .with_cluster(cluster);
+            match args.rate_from {
+                RateFrom::Spans => judged,
+                RateFrom::Metrics => judged.counted_by_metrics(),
+            }
+        }
         Err(error) => {
             eprintln!("revgate: {error}");
             report::query_failed(&error.to_string())

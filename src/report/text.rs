@@ -12,9 +12,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::{
     CheckOutcome, CheckOutput, ClusterRevisionsOutput, ClusterSidesOutput, CompareOutput,
     DoctorOutput, EvidenceOutput, FailureOutput, GateActionOutput, GateOutput, LatencyChecks,
-    NotFoundOutput, Output, RegressionOutput, ReplicaSetOutput, Report, ResolutionOutput,
-    RevisionOutput, RevisionsOutput, RouteOutput, RoutesOutput, SendOutput, SpanOutput, Status,
-    TallyOutput, TraceOutput, WarningOutput,
+    NotFoundOutput, Output, RateSource, RegressionOutput, ReplicaSetOutput, Report,
+    ResolutionOutput, RevisionOutput, RevisionsOutput, RouteOutput, RoutesOutput, SendOutput,
+    SpanOutput, Status, TallyOutput, TraceOutput, WarningOutput,
 };
 use crate::domain::{DeploymentName, Namespace, Route, RunId};
 use crate::trace::clean;
@@ -381,6 +381,44 @@ struct Judged<'a> {
     evidence: &'a [EvidenceOutput],
     cluster: Option<&'a ClusterSidesOutput>,
     gate: Option<&'a GateOutput>,
+    counted: Counted,
+}
+
+/// What counted the requests of a `compare`, and the fact that the text shows for it.
+#[derive(Clone, Copy)]
+enum Counted {
+    Spans,
+    Requests { shown: bool },
+}
+
+impl Counted {
+    fn of(rate_from: Option<RateSource>, shown: bool) -> Self {
+        match rate_from {
+            None => Self::Spans,
+            Some(RateSource::Metrics) => Self::Requests { shown },
+        }
+    }
+
+    fn unit(self) -> &'static str {
+        match self {
+            Self::Spans => "spans",
+            Self::Requests { .. } => "requests",
+        }
+    }
+
+    fn fact(self) -> Option<Vec<Cell>> {
+        match self {
+            Self::Requests { shown: true } => Some(rate_from_fact()),
+            _ => None,
+        }
+    }
+}
+
+fn rate_from_fact() -> Vec<Cell> {
+    vec![
+        left("rate from"),
+        left("HTTP request metrics, evidence from the spans"),
+    ]
 }
 
 fn compare(page: &mut Page, output: &CompareOutput) {
@@ -399,6 +437,7 @@ fn compare(page: &mut Page, output: &CompareOutput) {
             evidence: &output.evidence,
             cluster: output.cluster.as_deref(),
             gate: output.gate.as_deref(),
+            counted: Counted::of(output.rate_from, true),
         },
     );
 }
@@ -509,7 +548,8 @@ fn judged(page: &mut Page, output: &Judged<'_>) {
             .map(|(role, tally)| format!("the {role} has {}", tally.observed))
             .collect();
             format!(
-                "fewer spans than expected: {} of {}",
+                "fewer {} than expected: {} of {}",
+                output.counted.unit(),
                 short.join(" and "),
                 output.expected_per_revision
             )
@@ -577,10 +617,12 @@ fn judged(page: &mut Page, output: &Judged<'_>) {
     facts.push(vec![
         left("expected"),
         left(format!(
-            "{} spans per revision",
-            output.expected_per_revision
+            "{} {} per revision",
+            output.expected_per_revision,
+            output.counted.unit()
         )),
     ]);
+    facts.extend(output.counted.fact());
     if let Some(cluster) = output.cluster {
         facts.extend(cluster_facts(cluster));
     }
@@ -623,6 +665,7 @@ fn routes(page: &mut Page, output: &RoutesOutput) {
         .filter(|route| route.status == output.status)
         .count();
     let judged_latency = output.max_p95_increase_pct.is_some();
+    let unit = Counted::of(output.rate_from, false).unit();
     let summary = match (output.status, judged_latency) {
         (Status::Regression, false) => format!(
             "the 5xx rate of the candidate rose by more than the allowance on {worst} of {total} routes"
@@ -631,10 +674,10 @@ fn routes(page: &mut Page, output: &RoutesOutput) {
             "a check of the candidate rose by more than its allowance on {worst} of {total} routes"
         ),
         (Status::Inconclusive, false) => {
-            format!("fewer spans than expected on {worst} of {total} routes")
+            format!("fewer {unit} than expected on {worst} of {total} routes")
         }
         (Status::Inconclusive, true) => {
-            format!("fewer spans than expected or no p95 on {worst} of {total} routes")
+            format!("fewer {unit} than expected or no p95 on {worst} of {total} routes")
         }
         (_, false) => format!(
             "the 5xx rate of the candidate stayed within the allowance on all {total} routes"
@@ -679,6 +722,9 @@ fn routes(page: &mut Page, output: &RoutesOutput) {
         .as_ref()
         .map(cluster_facts)
         .unwrap_or_default();
+    if output.rate_from.is_some() {
+        facts.push(rate_from_fact());
+    }
     facts.extend(output.gate.as_deref().map(gate_fact));
     if !facts.is_empty() {
         page.blank();
@@ -703,6 +749,7 @@ fn routes(page: &mut Page, output: &RoutesOutput) {
                 evidence: &route.evidence,
                 cluster: None,
                 gate: None,
+                counted: Counted::of(output.rate_from, false),
             },
         );
         page.lines.extend(block.lines.into_iter().map(|line| {

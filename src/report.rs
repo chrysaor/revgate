@@ -171,7 +171,17 @@ pub struct CompareOutput {
     #[serde(skip_serializing_if = "Option::is_none")]
     cluster: Option<Box<ClusterSidesOutput>>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    rate_from: Option<RateSource>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     gate: Option<Box<GateOutput>>,
+}
+
+/// Where the requests of a `compare` were counted, when not from the spans.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RateSource {
+    /// The cumulative histogram `http.server.request.duration`.
+    Metrics,
 }
 
 /// What `gate` did after the verdict, and the test requests it sent.
@@ -240,6 +250,8 @@ pub struct RoutesOutput {
     routes: Vec<RouteOutput>,
     #[serde(skip_serializing_if = "Option::is_none")]
     cluster: Option<ClusterSidesOutput>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rate_from: Option<RateSource>,
     #[serde(skip_serializing_if = "Option::is_none")]
     gate: Option<Box<GateOutput>>,
 }
@@ -390,6 +402,18 @@ impl Report {
         match &mut self.output {
             Output::Compare(compare) => compare.cluster = output.map(Box::new),
             Output::Routes(routes) => routes.cluster = output,
+            _ => {}
+        }
+        self
+    }
+
+    /// The report of `compare` with the requests counted from HTTP request metrics. Another
+    /// report is left as it is.
+    #[must_use]
+    pub fn counted_by_metrics(mut self) -> Self {
+        match &mut self.output {
+            Output::Compare(compare) => compare.rate_from = Some(RateSource::Metrics),
+            Output::Routes(routes) => routes.rate_from = Some(RateSource::Metrics),
             _ => {}
         }
         self
@@ -595,6 +619,7 @@ fn one_route(
             evidence: evidence_output(evidence),
             cluster: None,
             gate: None,
+            rate_from: None,
         }),
     }
 }
@@ -648,6 +673,7 @@ pub fn compare(
             routes: judged.iter().map(route_output).collect(),
             cluster: None,
             gate: None,
+            rate_from: None,
         }),
     }
 }
