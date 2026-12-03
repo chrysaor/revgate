@@ -2,7 +2,7 @@
 
 This file lists the notable changes in each release. The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/), and the version numbers follow [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html).
 
-## Unreleased
+## 0.5.0 - 2026-12-04
 
 ### Added
 
@@ -10,21 +10,10 @@ This file lists the notable changes in each release. The format follows [Keep a 
 - `scripts/verify all` starts Tempo 3.1.1 behind the Collector and runs every journey of `compare`, `revisions`, `doctor`, `trace`, and the MCP server against it as a `tempo-` twin of the `imbhd` journey.
 - `--output markdown`, or `REVGATE_OUTPUT=markdown`, writes the report of `compare`, `revisions`, `doctor`, `trace`, and `send` as the status word in bold and the text without color in a code fence, for the summary of a CI job or a pull request comment. The fence is longer than every run of backticks in the text, so text from a span or a store renders as nothing but code. The exit code is the one of the JSON. [`docs/usage.md`](docs/usage.md#write-the-report-as-markdown) shows a use.
 - `compare --cluster`, in the build with the `kubernetes` feature, reads the Deployment and its ReplicaSets before it asks the store. Without `--baseline` and `--candidate`, it judges the rollout in progress: the ReplicaSet of the `deployment.kubernetes.io/revision` of the Deployment against the ReplicaSet of the highest lower revision that still has replicas. A finished rollout is `cluster_failed` with exit code 7 and no query. The report adds `cluster` with `chose_revisions` and the `replica_set` of each side, and the text adds the lines `cluster` and `replica sets`. `schema/compare.v1.json` describes both, and `schema_version` stays 1.
-
 - `revgate gate`, in the build with the `kubernetes` feature, judges the rollout in progress and acts on it. It picks both revisions as `compare --cluster` does, sends `--count` test requests with the run ID to `--url`, runs `compare`, and then resumes the rollout on `pass`, puts the Pod template of the baseline back on `regression`, as `kubectl rollout undo` does, and writes nothing on any other status. It writes with one `PUT` that carries the `resourceVersion` it read, after a second read that refuses to write when `metadata.generation` changed. `--dry-run` writes nothing. The report is the report of `compare` with `gate`: `action`, `dry_run`, `applied`, and the counts of the requests, and `schema_version` stays 1. A failed write is `cluster_failed` with exit code 7. The build without the feature rejects `gate` with exit code 2, and the MCP server does not offer it.
 - `examples/rollout/gate-rbac.yaml` is the narrowest Role that `gate` needs: `get` and `update` on `deployments` and `list` on `replicasets`. `SECURITY.md` has a section on what `gate` changes.
 - `scripts/verify-kind` adds `kind-gate-rbac`, `kind-gate-dry-run`, `kind-gate-undo`, and `kind-gate-resume`, which run `gate` with the token of that Role on a held rollout of the sample app.
-
 - `compare --rate-from metrics`, or `REVGATE_RATE_FROM=metrics`, with `--store imbh`, counts the requests and the 5xx of each revision from the cumulative histogram `http.server.request.duration` in the window of the spans of the run, so a collector that samples traces no longer makes the run `inconclusive`. The spans still give the evidence and the p95. The report adds `"rate_from": "metrics"`, the text adds `rate from`, and `schema_version` stays 1. Another store is an argument error. `scripts/verify all` proves it on `imbhd` with a run that kept one in ten successful spans.
-
-### Changed
-
-- `--baseline` and `--candidate` of `compare` go together: one without the other is an argument error. Without `--cluster`, both stay required. The MCP tool `compare` still requires both and never uses the Kubernetes mode.
-
-## 0.5.0 - 2026-12-02
-
-### Added
-
 - `compare --max-p95-increase-pct <pct>` also judges the p95 latency of each route over its spans without a 5xx, by nearest rank and with exact integer arithmetic, so an increase equal to the limit passes. The report adds `max_p95_increase_pct`, a `latency` object with `status`, both p95s in nanoseconds, and `increase_pct`, and `regressions`, which names `http_5xx_rate`, `p95_latency`, or both. A route is a `regression` when either check regressed, otherwise `inconclusive` when a revision has no span without a 5xx, with the reason `no_spans_without_5xx`. The warning `few_spans_for_p95` marks a revision with fewer than 72 spans without a 5xx. The text adds both p95s, the limit, and a `p95` column for several routes. Without the flag, the SQL reads no duration and the JSON, the text, and the exit code do not change, which a golden test holds against the previous binary. `schema/compare.v1.json` describes the fields, and `schema_version` stays 1.
 - `scripts/verify all` proves the p95 on `imbhd` and ClickHouse: an increase of exactly 20% passes `--max-p95-increase-pct 20`, one more nanosecond per step is a regression, and the spans with a 5xx do not count.
 - `revgate mcp`, in a build with the new cargo feature `mcp`, serves `compare`, `revisions`, `doctor`, and `trace` as read-only MCP tools over stdio, for MCP revision 2026-07-28 by the `_meta` of each request and for 2025-11-25 after `initialize`. The flags of `mcp` fix the store of every call. The arguments of a tool are the flags of its command, read from the clap definition, and its result is the JSON report of the command, byte for byte, as text and as `structuredContent`, with the schema of the command as its output schema. `query_failed` is a tool error. The feature adds no crate. A build without it rejects `revgate mcp` with exit code 2.
@@ -33,7 +22,12 @@ This file lists the notable changes in each release. The format follows [Keep a 
 
 ### Changed
 
+- `--baseline` and `--candidate` of `compare` go together: one without the other is an argument error. Without `--cluster`, both stay required. The MCP tool `compare` still requires both and never uses the Kubernetes mode.
 - The README is a short overview with a quick start, the exit codes, and the commands. [`docs/usage.md`](docs/usage.md) holds each command with its output and exit codes, and the table of request counts.
+
+### Fixed
+
+- `Cargo.lock` takes `pin-project-lite` 0.2.19, because 0.2.18 was yanked.
 
 ## 0.4.0 - 2026-12-02
 
