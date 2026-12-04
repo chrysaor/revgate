@@ -387,7 +387,7 @@ A collector that samples traces keeps only some of the successful spans, so the 
 - **Settled.** A report waits until every series has a point at or after the end of the window, so a count that reached `--expected-per-revision` before the last export of the run is not judged. An SDK exports every 60 seconds by default, so set `OTEL_METRIC_EXPORT_INTERVAL` well below `--timeout`. At the timeout the last counts are judged as they are.
 - **Requests outside the run.** Metrics count every request of a series in the window, also those of another client. The verdict is the verdict of the traffic of both revisions while the run lasted.
 - **The report** adds `"rate_from": "metrics"`, and the text adds the line `rate from` and counts `requests` in place of `spans`. Without the flag the JSON, the text, and the exit code do not change, and `schema_version` stays 1.
-- **Only `imbhd`.** ClickHouse and Tempo hold no metrics that revgate reads, so `--rate-from metrics` with another store is an argument error. Judging live traffic over a time window without a run is issue #68.
+- **Only `imbhd`.** ClickHouse and Tempo hold no metrics that revgate reads, so `--rate-from metrics` with another store is an argument error. Judging live traffic over a time window without a run is [Live traffic](#live-traffic).
 
 ### What `scripts/verify all` confirms
 
@@ -396,6 +396,34 @@ On `imbhd` 0.9.0, on 2026-12-03:
 - `POST /v1/metrics` accepts OTLP protobuf and refuses JSON with `protobuf decode failed`.
 - A histogram lands in `metrics_histogram` with the columns `time`, `start_time`, `metric`, `service`, `attributes` and `resource` as JSON text, `temporality` as the text `CUMULATIVE`, and `count`. `sum(count)` arrives as a JSON string, such as `"100"`.
 - A run whose sampler kept one in ten successful spans, 10 and 19 spans of 100 requests, is `inconclusive` from the spans and a `regression` with 100 requests and 10 5xx from the metrics. A `GET /health` series and a series that started after the window do not count.
+
+## Live traffic
+
+`compare --rate-from metrics` judges one test run: the window comes from the spans of its run ID. A canary that serves real users can be judged from its live traffic instead, as the Prometheus analysis of Argo Rollouts and Flagger does. It needs no test requests, and it works when the collector keeps few traces or none. `compare --live <duration>` judges the requests and the 5xx of each revision from the same histogram, `http.server.request.duration`, over a window that the caller gives, and takes no `--run-id`. Issue #68 tracks it.
+
+```sh
+revgate compare --cluster \
+	--namespace demo --deployment checkout --route 'GET /checkout' \
+	--live 10m --expected-per-revision 500 --max-delta-pp 1
+```
+
+### Decisions
+
+| Question | Choice | Rejected |
+| --- | --- | --- |
+| How the caller names the window | `--live <duration>`, a duration of the parser of `--timeout` from 1 second to 24 hours, ends at `--until <time>`, an RFC 3339 time with an offset, or at the time the command starts when `--until` is absent. The report holds both ends, so a later run with the same `--until` judges the same window. `--live` and `--run-id` exclude each other, and `--until` needs `--live`. | `--since` and `--until` both required, which makes the common call, the last ten minutes, compute a time in the shell. A duration that always ends now, which cannot judge the same window twice. A window longer than 24 hours, which no rollout step lasts and which makes `imbhd` read every point of a day for each series. |
+| What `--expected-per-revision` means | The same minimum as for a run: the fewest requests that each revision must have served in the window. A revision with fewer is `inconclusive` with the reason `insufficient_spans`, as with `--rate-from metrics`, so the enum of the schema does not grow. The minimum keeps a canary that got 3% of a quiet hour from being judged on a handful of requests. A revision with more is judged on all of them, as for a run. | Making it optional for live traffic, whose volume nobody knows ahead. Then one failed request of two decides the verdict, and `allowance_within_chance` is a warning that a gate never reads. A value relative to the other revision, which the Service split already makes uneven. |
+| Polling | The window is fixed when the command starts, so polling only waits for the last export: `compare` asks until every series has a point at or after the end of the window, as [Requests from metrics](#requests-from-metrics) settles, or until the timeout, and then judges the last counts. A window that ends in the future is an argument error. | Waiting until a revision reaches `--expected-per-revision`, which with live traffic moves the end of the window and judges another window than the one the caller named. |
+| Counter resets | A series is one Pod, one route, one status, and one start time, as for a run. A Pod that restarts or is replaced starts a new series with a new start time, which counts from 0 inside the window, and the old series counts up to its last point. The two are added. Only `CUMULATIVE` points are read, so a delta histogram counts nothing and the revision is `inconclusive`. | Reading a drop of the count as a reset, as `increase()` of Prometheus does, which needs every point of the series and misses a reset between two exports. |
+| What the report shows | The report of `compare` with `"rate_from": "metrics"` and `live`: `start` and `end` as RFC 3339 times in UTC with nanoseconds. It has no run ID, as no report of `compare` has. The text adds the line `window` and counts `requests`. `schema/compare.v1.json` describes `live`, and `schema_version` stays 1, because a caller who does not pass `--live` sees no change. | A `run_id` of `null`, a field that no report has today. A new command, which repeats every flag, the store, the verdict, and the report of `compare`. |
+| Evidence | Up to three traces of failed candidate requests whose spans started in the window, read by the same span query with the window in place of the run ID. When the collector kept none, `evidence` is empty and the verdict does not change. The next command of the text is `trace` of the first one, as for a run. | No evidence, which leaves a regression with nothing to open. |
+| What live traffic does not judge | `--max-p95-increase-pct` with `--live` is an argument error, because the p95 comes from spans and a sampled window has a sample of them that the sampler chose. `--store clickhouse` and `--store tempo` are argument errors, as `--rate-from metrics` is. | A p95 from the bucket bounds of the histogram, which is an estimate between two bounds and not the exact nearest rank that `compare` reports. |
+| `gate` | `gate` keeps its test run. A workflow that judges live traffic runs `compare --cluster --live` and acts on the status itself, as [the rollout guide](rollouts.md) does with `judge.sh`. | A `gate --live` that waits for live traffic and then writes the Deployment. It would change a rollout on traffic that nobody sent, and the time to wait is the caller's choice, which `--until` already lets a workflow make. |
+| The clock | The end of the window is the clock of the host that runs revgate, read once in the shell and passed to the core. The points carry the clock of each SDK. A skew between them moves the window by that much, so `--live` should be minutes and not seconds. | Reading the time from `imbhd`, which has no endpoint for it. |
+
+### What `scripts/verify all` confirms
+
+A journey sends the metrics of two revisions with no run ID, 1000 requests and 2 5xx on the baseline and 1000 requests and 30 5xx on the candidate, inside a window that `--until` names, and checks `regression` with exit code 1. Twins of it check `pass` with `--max-delta-pp 5`, `inconclusive` with `--expected-per-revision 2000`, a restarted Pod whose two series add up to the same counts, a series before the window that does not count, and the argument errors.
 
 ## The revisions command
 
