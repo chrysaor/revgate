@@ -29,10 +29,10 @@ if [ -n "$binary" ]; then
 fi
 
 case "$version" in
-'' | *[!0-9.]*) fail "the version input must be three numbers, such as 0.4.0" ;;
+'' | *[!0-9.]*) fail "the version input must be three numbers, such as 0.5.0" ;;
 esac
 if ! printf '%s\n' "$version" | grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+'; then
-	fail "the version input must be three numbers, such as 0.4.0"
+	fail "the version input must be three numbers, such as 0.5.0"
 fi
 case "$sha256" in
 *[!0-9a-f]*) fail "the sha256 input must be 64 lowercase hexadecimal digits" ;;
@@ -50,6 +50,9 @@ case "$platform" in
 esac
 
 case "$version $target" in
+"0.5.0 x86_64-unknown-linux-gnu") pinned=3bf92d256f4149172139275bef92127c79dc434ce1680f8008a5b692b94fb478 ;;
+"0.5.0 aarch64-unknown-linux-gnu") pinned=ca27a460c110027207f241c552874022434818e32215bc5dd9507c56cf44e838 ;;
+"0.5.0 aarch64-apple-darwin") pinned=f8d3e703cfc215e0197da2ba839f8e12410cd826283df67df29fc960d671b684 ;;
 "0.4.0 x86_64-unknown-linux-gnu") pinned=66ef81d8e94613b15c8eef42556c3cb59cdd5004c298b6de1b29ab46db1115c6 ;;
 "0.4.0 aarch64-unknown-linux-gnu") pinned=aeb6e4a845f691b782ac0dd6e864ec5489391f596cd902d30738323f22cb53eb ;;
 "0.4.0 aarch64-apple-darwin") pinned=7b1e404421387dbb301225dc173760b0ce1929512cde0d40205c89fb8c2bd158 ;;
