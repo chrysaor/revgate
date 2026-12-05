@@ -44,7 +44,8 @@
         "evidence": { "$ref": "#/$defs/evidence" },
         "cluster": { "$ref": "#/$defs/cluster" },
         "gate": { "$ref": "#/$defs/gate" },
-        "rate_from": { "$ref": "#/$defs/rate_from" }
+        "rate_from": { "$ref": "#/$defs/rate_from" },
+        "live": { "$ref": "#/$defs/live" }
       },
       "dependentRequired": {
         "max_p95_increase_pct": ["latency"],
@@ -79,7 +80,8 @@
         "evidence": { "$ref": "#/$defs/evidence" },
         "cluster": { "$ref": "#/$defs/cluster" },
         "gate": { "$ref": "#/$defs/gate" },
-        "rate_from": { "$ref": "#/$defs/rate_from" }
+        "rate_from": { "$ref": "#/$defs/rate_from" },
+        "live": { "$ref": "#/$defs/live" }
       }
     },
     {
@@ -167,7 +169,8 @@
         },
         "cluster": { "$ref": "#/$defs/cluster" },
         "gate": { "$ref": "#/$defs/gate" },
-        "rate_from": { "$ref": "#/$defs/rate_from" }
+        "rate_from": { "$ref": "#/$defs/rate_from" },
+        "live": { "$ref": "#/$defs/live" }
       },
       "allOf": [
         {
@@ -193,6 +196,22 @@
     }
   ],
   "$defs": {
+    "live": {
+      "description": "Present when compare --live judged the live traffic of a time window in place of a test run. The requests come from the cumulative histogram http.server.request.duration, rate_from is metrics, and the evidence comes from the failed candidate spans that started in the window.",
+      "type": "object",
+      "required": ["start", "end"],
+      "additionalProperties": false,
+      "properties": {
+        "start": { "description": "The start of the window, inclusive, in RFC 3339 in UTC with nine fraction digits.", "$ref": "#/$defs/timestamp" },
+        "end": { "description": "The end of the window, exclusive: --until, or the time the command started.", "$ref": "#/$defs/timestamp" }
+      }
+    },
+    "timestamp": {
+      "description": "RFC 3339 in UTC with nine fraction digits. Every value has the same length, so the text sorts in the order of the times.",
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{9}Z$"
+    },
     "rate_from": {
       "description": "Present when --rate-from metrics counted the requests of each revision from the cumulative histogram http.server.request.duration in the window of the spans of the run. The tallies and expected_per_revision then count requests, and the evidence and the latency still come from the spans. Absent when the spans counted them.",
       "const": "metrics"

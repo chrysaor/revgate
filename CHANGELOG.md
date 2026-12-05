@@ -4,6 +4,10 @@ This file lists the notable changes in each release. The format follows [Keep a 
 
 ## Unreleased
 
+### Added
+
+- `compare --live <duration>`, with `--store imbh`, judges the live traffic of both revisions over a window of `1s` to `24h` that ends at `--until`, an RFC 3339 time with an offset, or when the command starts, in place of a test run and without `--run-id`. The requests and the 5xx come from the cumulative histogram `http.server.request.duration`, as with `--rate-from metrics`, and the evidence from the failed candidate spans that started in the window. A revision with fewer requests than `--expected-per-revision` is `inconclusive` with `insufficient_spans`, and `compare` waits only for the metric export after the end of the window. The report adds `"rate_from": "metrics"` and `live` with `start` and `end`, the text adds `window`, and `schema_version` stays 1. `--run-id` with `--live`, `--until` without it, an `--until` in the future, `--max-p95-increase-pct`, and another store are argument errors. `scripts/verify all` proves it on `imbhd` with a restarted Pod and series outside the window. [`docs/usage.md`](docs/usage.md#judge-live-traffic) shows a use.
+
 ### Changed
 
 - `action.yml` installs revgate 0.5.0 by default. `action/install.sh` pins the SHA-256 of each 0.5.0 archive, and the pins of 0.3.0 and 0.4.0 stay. The `action` job of CI runs the pinned 0.5.0 release.

@@ -267,7 +267,8 @@ launch_clickhouse() {
 }
 
 stored() {
-	curl --silent --fail --max-time 5 "$url/api/query" --data "SELECT count(*) AS n FROM spans" |
+	curl --silent --fail --max-time 5 "$url/api/query" \
+		--data "SELECT count(*) AS n FROM spans WHERE json_get_str(resource, 'k8s.deployment.name') NOT IN ('live', 'live-restart')" |
 		python3 -I -c 'import json, sys; print(json.load(sys.stdin)[0]["n"])'
 }
 
@@ -602,6 +603,15 @@ journeys() {
 	send --deployment latency journey-latency-failing aaaaaaaaaa:100:0:ramp-1000000 bbbbbbbbbb:100:10:ramp-1000000 >/dev/null
 	send --deployment sampled journey-sampled aaaaaaaaaa:100:0:sampled-10 bbbbbbbbbb:100:10:sampled-10 >/dev/null
 	send --deployment sampled journey-sampled-again aaaaaaaaaa:100:0:sampled-10 bbbbbbbbbb:100:0:sampled-10 >/dev/null
+	live_end="$(python3 -I -c 'import time; print(int(time.time()) // 60 * 60 - 120)')"
+	live_time() {
+		python3 -I -c 'import datetime, sys; print(datetime.datetime.fromtimestamp(int(sys.argv[1]), datetime.timezone(datetime.timedelta(hours=int(sys.argv[2])))).strftime(sys.argv[3]))' "$@"
+	}
+	live_until="$(live_time "$live_end" 0 '%Y-%m-%dT%H:%M:%SZ')"
+	live_until_seoul="$(live_time "$live_end" 9 '%Y-%m-%dT%H:%M:%S+09:00')"
+	live_window="\"live\":{\"start\":\"$(live_time $((live_end - 600)) 0 '%Y-%m-%dT%H:%M:%S.000000000Z')\",\"end\":\"$(live_time "$live_end" 0 '%Y-%m-%dT%H:%M:%S.000000000Z')\"}"
+	live_evidence="$(send --live live "${live_end}000000000" | python3 -I -c 'import json, sys; print(json.dumps([{"trace_id": t, "http_status": 503} for t in json.load(sys.stdin)["evidence"]], separators=(",", ":")))')"
+	send --live live-restart "${live_end}000000000" restart >/dev/null
 	if ! synced >"$root/synced.txt"; then
 		cat "$root/synced.txt"
 		exit 1
@@ -881,6 +891,37 @@ journeys() {
 		echo "PASS  compare-sampled-metrics-another-run-settles" | tee -a "$summary"
 	fi
 	count=$((count + 1))
+	compare_deployment=live
+	compare_expected=500
+	compare_allowance=1
+	live_counts='"baseline":{"revision":"aaaaaaaaaa","observed":1002,"http_5xx":2},"candidate":{"revision":"bbbbbbbbbb","observed":1000,"http_5xx":30}'
+	journey compare-live-regression 1 "$live_counts" --route 'GET /checkout' --live 10m --until "$live_until"
+	journey compare-live-window 1 "\"rate_from\":\"metrics\",$live_window" --route 'GET /checkout' --live 10m --until "$live_until_seoul"
+	journey compare-live-evidence 1 "\"evidence\":$live_evidence" --route 'GET /checkout' --live 10m --until "$live_until"
+	if grep --quiet --fixed-strings 'have not reached the end of the window' "$root/compare-live-regression/stderr.txt"; then
+		echo "FAIL  compare-live-settles (waited although every series has a point after the window)" | tee -a "$summary"
+		failed=$((failed + 1))
+	else
+		echo "PASS  compare-live-settles" | tee -a "$summary"
+	fi
+	count=$((count + 1))
+	compare_allowance=5
+	journey compare-live-pass 0 '"status":"pass"' --route 'GET /checkout' --live 10m --until "$live_until"
+	compare_allowance=1
+	compare_expected=1001
+	journey compare-live-inconclusive 3 '"reason":"insufficient_spans"' --route 'GET /checkout' --live 10m --until "$live_until"
+	compare_expected=500
+	compare_deployment=live-restart
+	journey compare-live-restarted-pod 1 "$live_counts" --route 'GET /checkout' --live 10m --until "$live_until"
+	if grep --quiet --fixed-strings 'have not reached the end of the window' "$root/compare-live-restarted-pod/stderr.txt"; then
+		echo "PASS  compare-live-restarted-pod-waits" | tee -a "$summary"
+	else
+		echo "FAIL  compare-live-restarted-pod-waits (judged before the timeout although a series stopped in the window)" | tee -a "$summary"
+		failed=$((failed + 1))
+	fi
+	count=$((count + 1))
+	compare_expected=100
+	compare_allowance=5
 	compare_deployment=checkout
 	twins=1
 

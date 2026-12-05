@@ -8,8 +8,8 @@ use serde::Serialize;
 
 use crate::diagnosis::{Check, Diagnosis};
 use crate::domain::{
-    AttributeNames, ClusterSides, ClusterView, GateAction, GateRun, MaxDeltaPp, MaxP95IncreasePct,
-    ReplicaSetState, RevisionSummary, RevisionTally, RunId,
+    AttributeNames, ClusterSides, ClusterView, GateAction, GateRun, LiveWindow, MaxDeltaPp,
+    MaxP95IncreasePct, ReplicaSetState, RevisionSummary, RevisionTally, RunId,
 };
 use crate::send::SendTally;
 use crate::trace::{SpanKind, SpanStatus, TraceView};
@@ -173,6 +173,8 @@ pub struct CompareOutput {
     #[serde(skip_serializing_if = "Option::is_none")]
     rate_from: Option<RateSource>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    live: Option<LiveOutput>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     gate: Option<Box<GateOutput>>,
 }
 
@@ -182,6 +184,13 @@ pub struct CompareOutput {
 pub enum RateSource {
     /// The cumulative histogram `http.server.request.duration`.
     Metrics,
+}
+
+/// The window of live traffic that `compare --live` judged, as RFC 3339 times in UTC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LiveOutput {
+    start: String,
+    end: String,
 }
 
 /// What `gate` did after the verdict, and the test requests it sent.
@@ -252,6 +261,8 @@ pub struct RoutesOutput {
     cluster: Option<ClusterSidesOutput>,
     #[serde(skip_serializing_if = "Option::is_none")]
     rate_from: Option<RateSource>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    live: Option<LiveOutput>,
     #[serde(skip_serializing_if = "Option::is_none")]
     gate: Option<Box<GateOutput>>,
 }
@@ -414,6 +425,22 @@ impl Report {
         match &mut self.output {
             Output::Compare(compare) => compare.rate_from = Some(RateSource::Metrics),
             Output::Routes(routes) => routes.rate_from = Some(RateSource::Metrics),
+            _ => {}
+        }
+        self
+    }
+
+    /// The report of `compare` of the live traffic of `window`. Another report is left as it
+    /// is.
+    #[must_use]
+    pub fn live(mut self, window: LiveWindow) -> Self {
+        let output = LiveOutput {
+            start: window.start().to_string(),
+            end: window.end().to_string(),
+        };
+        match &mut self.output {
+            Output::Compare(compare) => compare.live = Some(output),
+            Output::Routes(routes) => routes.live = Some(output),
             _ => {}
         }
         self
@@ -620,6 +647,7 @@ fn one_route(
             cluster: None,
             gate: None,
             rate_from: None,
+            live: None,
         }),
     }
 }
@@ -674,6 +702,7 @@ pub fn compare(
             cluster: None,
             gate: None,
             rate_from: None,
+            live: None,
         }),
     }
 }
@@ -987,7 +1016,7 @@ mod properties {
     use crate::diagnosis::CheckResult;
     use crate::domain::{
         AttributeName, ClusterRevision, ClusterSummary, ClusterView, HttpStatus, ReplicaSetState,
-        Routes, ServerSpan, StartTime, allowances,
+        Routes, ServerSpan, Timestamp, allowances,
     };
     use crate::verdict::evidence;
 
@@ -1088,8 +1117,8 @@ mod properties {
             tally.http_5xx %= tally.observed.saturating_add(1);
             RevisionSummary {
                 tally,
-                first_seen: StartTime::from_unix_nanos(a.min(b)),
-                last_seen: StartTime::from_unix_nanos(a.max(b)),
+                first_seen: Timestamp::from_unix_nanos(a.min(b)),
+                last_seen: Timestamp::from_unix_nanos(a.max(b)),
             }
         });
         proptest::collection::vec(summary, 0..6)

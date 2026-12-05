@@ -199,8 +199,61 @@ def send_trace(url, seed, children):
                                      span_id(0).hex(): [[None, "upstream answered 503"]]}}))
 
 
+def send_live(url, deployment, end, restart):
+    second, minute = 1_000_000_000, 60_000_000_000
+    series = lambda route_name, status: {"http.request.method": "GET", "http.route": route_name, "http.response.status_code": status}
+    early, before, after = end - 20 * minute, end - 11 * minute, end + second
+    baseline = [
+        histogram_point(series("/checkout", 200), early, before, 5000),
+        histogram_point(series("/checkout", 200), early, after, 6000),
+        histogram_point(series("/checkout", 500), early, before, 7),
+        histogram_point(series("/checkout", 500), early, after, 9),
+        histogram_point(series("/checkout", 500), end - 30 * minute, end - 15 * minute, 40),
+        histogram_point(series("/health", 500), early, before, 0),
+        histogram_point(series("/health", 500), early, after, 50),
+    ]
+    if restart:
+        served = [
+            histogram_point(series("/checkout", 200), early, before, 300),
+            histogram_point(series("/checkout", 200), early, end - 5 * minute, 700),
+            histogram_point(series("/checkout", 200), end - 4 * minute, end - 3 * minute, 100),
+            histogram_point(series("/checkout", 200), end - 4 * minute, after, 570),
+        ]
+    else:
+        served = [
+            histogram_point(series("/checkout", 200), early, before, 300),
+            histogram_point(series("/checkout", 200), early, after, 1270),
+        ]
+    candidate = served + [
+        histogram_point(series("/checkout", 503), early, before, 1),
+        histogram_point(series("/checkout", 503), early, after, 31),
+        histogram_point(series("/checkout", 500), end + 30 * second, end + 40 * second, 99),
+    ]
+    statuses = []
+    for revision, points in (("aaaaaaaaaa", baseline), ("bbbbbbbbbb", candidate)):
+        resource = {
+            "service.name": "checkout",
+            "k8s.namespace.name": "demo",
+            "k8s.deployment.name": deployment,
+            "k8s.pod.label.pod-template-hash": revision,
+        }
+        statuses.append(post_metrics(url.split(",")[0], metrics_request(resource, [histogram("http.server.request.duration", points)])))
+        attrs = lambda status: {"http.response.status_code": status, "http.request.method": "GET"}
+        failing = 503 if revision == "bbbbbbbbbb" else 500
+        live = [span(f"{deployment}/{revision}/live/{i}", "GET /checkout", 2, attrs(failing), end - minute + i) for i in range(3)]
+        spans = [body for body, _ in live]
+        if revision == "bbbbbbbbbb":
+            evidence = sorted(trace_id for _, trace_id in live)
+        spans.append(span(f"{deployment}/{revision}/before", "GET /checkout", 2, attrs(failing), before)[0])
+        spans.append(span(f"{deployment}/{revision}/ok", "GET /checkout", 2, attrs(200), end - minute)[0])
+        statuses.append(post(url.split(",")[0], request(resource, spans)))
+    print(json.dumps({"posted": statuses, "evidence": evidence}))
+
+
 if __name__ == "__main__":
     if sys.argv[2:3] == ["--trace"]:
         send_trace(sys.argv[1], sys.argv[3], int(sys.argv[4]))
+    elif sys.argv[2:3] == ["--live"]:
+        send_live(sys.argv[1], sys.argv[3], int(sys.argv[4]), sys.argv[5:6] == ["restart"])
     else:
         main()

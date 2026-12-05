@@ -575,11 +575,11 @@ impl RouteObservation {
     }
 }
 
-/// When a span started, in nanoseconds since the Unix epoch in UTC.
+/// A point in time, such as the start of a span, in nanoseconds since the Unix epoch in UTC.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub struct StartTime(i64);
+pub struct Timestamp(i64);
 
-impl StartTime {
+impl Timestamp {
     pub fn from_unix_nanos(nanos: i64) -> Self {
         Self(nanos)
     }
@@ -591,7 +591,7 @@ impl StartTime {
 
 /// RFC 3339 in UTC with nine fraction digits, such as `2026-11-29T02:54:07.224467000Z`.
 /// Every value has the same length, so the text sorts in the order of the times.
-impl fmt::Display for StartTime {
+impl fmt::Display for Timestamp {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         const NANOS_PER_SECOND: i64 = 1_000_000_000;
         const SECONDS_PER_DAY: i64 = 86_400;
@@ -606,6 +606,133 @@ impl fmt::Display for StartTime {
             second_of_day / 60 % 60,
             second_of_day % 60,
         )
+    }
+}
+
+/// Reads an RFC 3339 time with an offset, such as `2026-12-05T10:00:00+09:00` or
+/// `2026-12-05T01:00:00.5Z`: a four-digit year, `T` and `Z` in capitals, 1 to 9 fraction
+/// digits, and no leap second. The instant must fit the range of `Timestamp`, from 1677 to
+/// 2262.
+impl FromStr for Timestamp {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        const ERROR: &str = "the time must be RFC 3339 with an offset, such as 2026-12-05T10:00:00+09:00 or 2026-12-05T01:00:00Z, between 1677 and 2262";
+        read_rfc_3339(text)
+            .and_then(|nanos| i64::try_from(nanos).ok())
+            .map(Self)
+            .ok_or_else(|| ERROR.to_owned())
+    }
+}
+
+fn read_rfc_3339(text: &str) -> Option<i128> {
+    let digits = |part: &str| -> Option<i64> {
+        if !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()) {
+            part.parse().ok()
+        } else {
+            None
+        }
+    };
+    let (date, rest) = text.split_once('T')?;
+    let mut date_parts = date.split('-');
+    let (year, month, day) = (date_parts.next()?, date_parts.next()?, date_parts.next()?);
+    if date_parts.next().is_some() || year.len() != 4 || month.len() != 2 || day.len() != 2 {
+        return None;
+    }
+    let (year, month, day) = (digits(year)?, digits(month)?, digits(day)?);
+    let (clock, offset_seconds) = match rest.strip_suffix('Z') {
+        Some(clock) => (clock, 0),
+        None => {
+            let at = rest.len().checked_sub(6)?;
+            let (clock, offset) = (rest.get(..at)?, rest.get(at..)?);
+            let sign = match offset.as_bytes().first()? {
+                b'+' => 1,
+                b'-' => -1,
+                _ => return None,
+            };
+            let (hours, minutes) = offset.get(1..)?.split_once(':')?;
+            if hours.len() != 2 {
+                return None;
+            }
+            let (hours, minutes) = (digits(hours)?, digits(minutes)?);
+            if hours > 23 || minutes > 59 {
+                return None;
+            }
+            (clock, sign * (hours * 3600 + minutes * 60))
+        }
+    };
+    let (clock, fraction) = match clock.split_once('.') {
+        Some((clock, fraction)) if (1..=9).contains(&fraction.len()) => (
+            clock,
+            digits(fraction)? * 10i64.pow(9 - u32::try_from(fraction.len()).ok()?),
+        ),
+        Some(_) => return None,
+        None => (clock, 0),
+    };
+    let mut clock_parts = clock.split(':');
+    let (hour, minute, second) = (
+        clock_parts.next()?,
+        clock_parts.next()?,
+        clock_parts.next()?,
+    );
+    if clock_parts.next().is_some() || [hour, minute, second].iter().any(|p| p.len() != 2) {
+        return None;
+    }
+    let (hour, minute, second) = (digits(hour)?, digits(minute)?, digits(second)?);
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let month_days = match month {
+        2 if leap => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        1..=12 => 31,
+        _ => return None,
+    };
+    if !(1..=month_days).contains(&day) || hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+    let seconds = days_from_civil(year, month, day) * 86_400 + hour * 3600 + minute * 60 + second
+        - offset_seconds;
+    Some(i128::from(seconds) * 1_000_000_000 + i128::from(fraction))
+}
+
+/// The count of days since 1970-01-01 of a proleptic Gregorian date, by the
+/// `days_from_civil` algorithm of Howard Hinnant.
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let year_of_era = year.rem_euclid(400);
+    let month_from_march = if month > 2 { month - 3 } else { month + 9 };
+    let day_of_year = (153 * month_from_march + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
+}
+
+/// The time window of live traffic that `compare --live` judges: from `start`, inclusive, to
+/// `end`, exclusive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LiveWindow {
+    start: Timestamp,
+    end: Timestamp,
+}
+
+impl LiveWindow {
+    /// The window of `length_ns` nanoseconds that ends at `end`, or `None` when its start is
+    /// before the first instant of `Timestamp`.
+    pub fn ending(end: Timestamp, length_ns: u64) -> Option<Self> {
+        let length = i64::try_from(length_ns).ok()?;
+        let start = end.0.checked_sub(length)?;
+        Some(Self {
+            start: Timestamp(start),
+            end,
+        })
+    }
+
+    pub fn start(self) -> Timestamp {
+        self.start
+    }
+
+    pub fn end(self) -> Timestamp {
+        self.end
     }
 }
 
@@ -633,15 +760,15 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TimedSpan {
     pub span: ServerSpan,
-    pub start_time: StartTime,
+    pub start_time: Timestamp,
 }
 
 /// The tally of one revision and the start times of its first and last span.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RevisionSummary {
     pub tally: RevisionTally,
-    pub first_seen: StartTime,
-    pub last_seen: StartTime,
+    pub first_seen: Timestamp,
+    pub last_seen: Timestamp,
 }
 
 impl RevisionSummary {
@@ -876,6 +1003,115 @@ pub(crate) mod allowances {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    fn at(text: &str) -> Result<Timestamp, String> {
+        text.parse::<Timestamp>()
+    }
+
+    #[test]
+    fn a_time_with_an_offset_is_the_same_instant_in_utc() {
+        let utc = at("2026-12-05T01:02:03.5Z").unwrap();
+        assert_eq!(utc.to_string(), "2026-12-05T01:02:03.500000000Z");
+        assert_eq!(at("2026-12-05T10:02:03.500+09:00").unwrap(), utc);
+        assert_eq!(at("2026-12-04T20:32:03.5-04:30").unwrap(), utc);
+        assert_eq!(at("2026-12-05T01:02:03.5+00:00").unwrap(), utc);
+        assert_eq!(
+            at("1969-12-31T23:59:59.999999999Z").unwrap(),
+            Timestamp::from_unix_nanos(-1)
+        );
+        assert_eq!(
+            at("2028-02-29T00:00:00Z").unwrap().to_string(),
+            "2028-02-29T00:00:00.000000000Z"
+        );
+    }
+
+    #[test]
+    fn a_time_outside_rfc_3339_is_refused() {
+        for text in [
+            "",
+            "2026-12-05",
+            "2026-12-05T01:02:03",
+            "2026-12-05 01:02:03Z",
+            "2026-12-05t01:02:03Z",
+            "2026-12-05T01:02:03z",
+            "2026-12-05T01:02:03.Z",
+            "2026-12-05T01:02:03.1234567890Z",
+            "2026-12-05T01:02:03+0900",
+            "2026-12-05T01:02:03+24:00",
+            "2026-12-05T01:02:03+09:60",
+            "2026-13-05T01:02:03Z",
+            "2026-02-29T01:02:03Z",
+            "2026-12-32T01:02:03Z",
+            "2026-12-05T24:00:00Z",
+            "2026-12-05T01:60:00Z",
+            "2026-12-05T01:02:60Z",
+            "+2026-12-05T01:02:03Z",
+            "2026-12-05T01:02:03Z ",
+            "２026-12-05T01:02:03Z",
+            "2026-1-05T01:02:03Z",
+            "9999-12-31T23:59:59Z",
+            "1677-09-21T00:12:43Z",
+            "+026-12-05T01:02:03Z",
+            "2026-12-05-07T01:02:03Z",
+            "2026-12-05T01:02:03:04Z",
+            "2026-12-05T01:02:03.+1Z",
+            "2026-12-05T01:02:03+009:0",
+            "2026-04-31T01:02:03Z",
+            "2026-06-31T01:02:03Z",
+            "2026-09-31T01:02:03Z",
+            "2026-11-31T01:02:03Z",
+            "2025-02-29T01:02:03Z",
+            "1900-02-29T01:02:03Z",
+            "2100-02-29T01:02:03Z",
+        ] {
+            let error = at(text).unwrap_err();
+            assert!(error.contains("RFC 3339"), "{text:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn the_last_day_of_each_month_and_the_widest_offsets_are_accepted() {
+        for (text, unix_seconds) in [
+            ("2026-04-30T00:00:00Z", 1_777_507_200),
+            ("2026-12-31T00:00:00Z", 1_798_675_200),
+            ("2024-02-29T00:00:00Z", 1_709_164_800),
+            ("2000-02-29T00:00:00Z", 951_782_400),
+            ("2026-12-05T00:00:00+23:00", 1_796_346_000),
+            ("2026-12-05T00:00:00-00:59", 1_796_432_340),
+        ] {
+            assert_eq!(
+                at(text),
+                Ok(Timestamp::from_unix_nanos(unix_seconds * 1_000_000_000)),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_last_and_first_instants_that_fit_are_accepted() {
+        assert_eq!(
+            at("2262-04-11T23:47:16.854775807Z").unwrap(),
+            Timestamp::from_unix_nanos(i64::MAX)
+        );
+        assert_eq!(
+            at("1677-09-21T00:12:43.145224192Z").unwrap(),
+            Timestamp::from_unix_nanos(i64::MIN)
+        );
+    }
+
+    #[test]
+    fn a_live_window_ends_at_its_end_and_lasts_its_length() {
+        let end = at("2026-12-05T01:10:00Z").unwrap();
+        let window = LiveWindow::ending(end, 600_000_000_000).unwrap();
+        assert_eq!(window.start().to_string(), "2026-12-05T01:00:00.000000000Z");
+        assert_eq!(window.end(), end);
+        assert!(LiveWindow::ending(Timestamp::from_unix_nanos(i64::MIN + 5), 6).is_none());
+        assert_eq!(
+            LiveWindow::ending(Timestamp::from_unix_nanos(i64::MIN + 6), 6).map(|w| w.start()),
+            Some(Timestamp::from_unix_nanos(i64::MIN))
+        );
+        assert!(LiveWindow::ending(end, u64::MAX).is_none());
+    }
 
     fn routes(names: &[&str]) -> Result<Routes, String> {
         Routes::new(names.iter().map(|name| name.parse().unwrap()).collect())
@@ -1179,7 +1415,7 @@ mod tests {
             (i64::MIN, "1677-09-21T00:12:43.145224192Z"),
         ] {
             assert_eq!(
-                StartTime::from_unix_nanos(nanos).to_string(),
+                Timestamp::from_unix_nanos(nanos).to_string(),
                 text,
                 "{nanos}"
             );
@@ -1195,7 +1431,7 @@ mod tests {
                 http_status: HttpStatus::try_from(http_status).unwrap(),
                 duration_ns: None,
             },
-            start_time: StartTime::from_unix_nanos(start),
+            start_time: Timestamp::from_unix_nanos(start),
         }
     }
 
@@ -1212,8 +1448,8 @@ mod tests {
                 observed,
                 http_5xx,
             },
-            first_seen: StartTime::from_unix_nanos(first),
-            last_seen: StartTime::from_unix_nanos(last),
+            first_seen: Timestamp::from_unix_nanos(first),
+            last_seen: Timestamp::from_unix_nanos(last),
         }
     }
 
@@ -1773,14 +2009,31 @@ mod properties {
 
         #[test]
         fn a_start_time_reads_back_as_the_same_instant(nanos in start_nanos()) {
-            let text = StartTime::from_unix_nanos(nanos).to_string();
+            let text = Timestamp::from_unix_nanos(nanos).to_string();
             prop_assert_eq!(read_rfc_3339(&text), Some(i128::from(nanos)), "{}", text);
         }
 
         #[test]
+        fn a_timestamp_reads_back_from_its_text(nanos in any::<i64>()) {
+            let time = Timestamp::from_unix_nanos(nanos);
+            prop_assert_eq!(time.to_string().parse::<Timestamp>(), Ok(time));
+        }
+
+        #[test]
+        fn parsing_agrees_with_the_reader_of_the_tests(text in "[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{9}Z") {
+            let expected = read_rfc_3339(&text).and_then(|n| i64::try_from(n).ok());
+            prop_assert_eq!(text.parse::<Timestamp>().ok().map(Timestamp::unix_nanos), expected, "{}", text);
+        }
+
+        #[test]
+        fn parsing_any_text_never_panics(text in "\\PC{0,40}") {
+            let _ = text.parse::<Timestamp>();
+        }
+
+        #[test]
         fn start_times_sort_as_their_text_sorts(a in start_nanos(), b in start_nanos()) {
-            let a_text = StartTime::from_unix_nanos(a).to_string();
-            let b_text = StartTime::from_unix_nanos(b).to_string();
+            let a_text = Timestamp::from_unix_nanos(a).to_string();
+            let b_text = Timestamp::from_unix_nanos(b).to_string();
             prop_assert_eq!(a_text.cmp(&b_text), a.cmp(&b), "{} {}", a_text, b_text);
         }
 
@@ -1797,7 +2050,7 @@ mod properties {
                 let revision = &summary.tally.revision;
                 prop_assert_eq!(&summary.tally, &RevisionTally::count(revision, &plain));
                 prop_assert!(summary.tally.http_5xx <= summary.tally.observed);
-                let starts: Vec<StartTime> = spans
+                let starts: Vec<Timestamp> = spans
                     .iter()
                     .filter(|s| &s.span.revision == revision)
                     .map(|s| s.start_time)
@@ -1805,7 +2058,7 @@ mod properties {
                 prop_assert_eq!(Some(summary.first_seen), starts.iter().min().copied());
                 prop_assert_eq!(Some(summary.last_seen), starts.iter().max().copied());
             }
-            let order: Vec<(StartTime, &Revision)> =
+            let order: Vec<(Timestamp, &Revision)> =
                 summaries.iter().map(|s| (s.first_seen, &s.tally.revision)).collect();
             prop_assert!(order.windows(2).all(|pair| pair[0] < pair[1]), "{:?}", order);
             let total: u64 = summaries.iter().map(|s| s.tally.observed).sum();
@@ -1967,7 +2220,7 @@ mod properties {
                         http_status: HttpStatus::try_from(http_status).unwrap(),
                         duration_ns: None,
                     },
-                    start_time: StartTime::from_unix_nanos(start),
+                    start_time: Timestamp::from_unix_nanos(start),
                 })
                 .collect()
         })

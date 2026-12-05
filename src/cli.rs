@@ -4,7 +4,7 @@ use std::ffi::{OsStr, OsString};
 use std::marker::PhantomData;
 use std::num::NonZeroU64;
 use std::str::FromStr;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clap::builder::{FalseyValueParser, NonEmptyStringValueParser, StyledStr, TypedValueParser};
 use clap::error::{ContextKind, ContextValue, ErrorKind};
@@ -16,9 +16,9 @@ use clap_complete::shells;
 
 use crate::clickhouse::{self, Login, Table};
 use crate::domain::{
-    AttributeName, AttributeNames, DeploymentName, Identifier, MaxDeltaPp, MaxP95IncreasePct,
-    Namespace, REVISION_ATTRIBUTE, RUN_ID_ATTRIBUTE, Revision, Route, Routes, RunId,
-    STATUS_ATTRIBUTE, TraceId,
+    AttributeName, AttributeNames, DeploymentName, Identifier, LiveWindow, MaxDeltaPp,
+    MaxP95IncreasePct, Namespace, REVISION_ATTRIBUTE, RUN_ID_ATTRIBUTE, Revision, Route, Routes,
+    RunId, STATUS_ATTRIBUTE, Timestamp, TraceId,
 };
 #[cfg(feature = "mcp")]
 use crate::mcp;
@@ -355,6 +355,13 @@ fn parse_tempo_window(value: &str) -> Result<Duration, String> {
     }
 }
 
+fn parse_live(value: &str) -> Result<Duration, String> {
+    match parse_timeout(value) {
+        Ok(d) if d < Duration::from_secs(1) => Err("duration must be at least 1s".to_owned()),
+        other => other,
+    }
+}
+
 fn parse_timeout(value: &str) -> Result<Duration, String> {
     match parse_duration(value) {
         Ok(d) if d.is_zero() => Err("duration must be greater than zero".to_owned()),
@@ -424,9 +431,20 @@ pub struct CompareArgs {
     /// Name of the Deployment.
     #[arg(long)]
     pub deployment: DeploymentName,
-    /// Test run ID recorded in the `revgate.run_id` span attribute.
-    #[arg(long)]
-    pub run_id: RunId,
+    /// Test run ID recorded in the `revgate.run_id` span attribute. Required unless `--live`
+    /// judges live traffic.
+    #[arg(long, required_unless_present = "live", conflicts_with = "live")]
+    pub run_id: Option<RunId>,
+    /// Judge the live traffic of both revisions over this duration, such as `10m`, from `1s`
+    /// to `24h`, in place of a test run. The requests come from HTTP request metrics, as with
+    /// `--rate-from metrics`, and the evidence from the failed candidate spans of the window.
+    /// Needs `--store imbh`.
+    #[arg(long, value_name = "DURATION", value_parser = parse_live, conflicts_with = "max_p95_increase_pct")]
+    pub live: Option<Duration>,
+    /// The end of the window of `--live`, an RFC 3339 time with an offset such as
+    /// `2026-12-05T10:00:00+09:00`. Without it, the window ends when the command starts.
+    #[arg(long, value_name = "TIME")]
+    pub until: Option<Timestamp>,
     #[command(flatten)]
     pub routes: Routes,
     /// `pod-template-hash` of the baseline revision. Required with `--candidate`, unless
@@ -438,7 +456,7 @@ pub struct CompareArgs {
     #[arg(long)]
     pub candidate: Option<Revision>,
     /// Fewest spans each revision must report on each route before the comparison of the route
-    /// is conclusive.
+    /// is conclusive, or fewest requests with `--rate-from metrics` and `--live`.
     #[arg(long)]
     pub expected_per_revision: NonZeroU64,
     /// Largest allowed increase of the 5xx rate, in percentage points, such as `5` or `0.25`,
@@ -474,12 +492,32 @@ impl CompareArgs {
         self.baseline.clone().zip(self.candidate.clone())
     }
 
-    /// The query of the spans of `baseline` and `candidate`.
-    pub fn span_query(&self, baseline: Revision, candidate: Revision) -> SpanQuery {
+    /// What `compare` judges: the test run of `--run-id`, or the window of `--live` that
+    /// ends at `--until` or at `now`.
+    pub fn sample(&self, now: Timestamp) -> Result<Sample, String> {
+        match (&self.run_id, self.live) {
+            (Some(run_id), None) => Ok(Sample::Run(run_id.clone())),
+            (None, Some(length)) => {
+                let end = self.until.unwrap_or(now);
+                if end > now {
+                    return Err("--until is in the future".to_owned());
+                }
+                u64::try_from(length.as_nanos())
+                    .ok()
+                    .and_then(|length| LiveWindow::ending(end, length))
+                    .map(Sample::Live)
+                    .ok_or_else(|| "the window starts before 1677".to_owned())
+            }
+            _ => Err("give --run-id or --live".to_owned()),
+        }
+    }
+
+    /// The query of the spans of `run_id` of `baseline` and `candidate`.
+    pub fn span_query(&self, run_id: RunId, baseline: Revision, candidate: Revision) -> SpanQuery {
         SpanQuery {
             namespace: self.namespace.clone(),
             deployment: self.deployment.clone(),
-            run_id: self.run_id.clone(),
+            run_id,
             routes: self.routes.clone(),
             baseline,
             candidate,
@@ -489,6 +527,15 @@ impl CompareArgs {
             },
         }
     }
+}
+
+/// What `compare` judges.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Sample {
+    /// The spans of one test run.
+    Run(RunId),
+    /// The live traffic of a time window.
+    Live(LiveWindow),
 }
 
 /// The flags of `gate`.
@@ -759,25 +806,44 @@ pub struct McpArgs {
     pub store: StoreArgs,
 }
 
+/// The time of the clock of this host.
+pub fn now() -> Timestamp {
+    let since = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| {
+            i64::try_from(since.as_nanos()).unwrap_or(i64::MAX)
+        });
+    Timestamp::from_unix_nanos(since)
+}
+
 const KUBERNETES: bool = cfg!(feature = "kubernetes");
 /// The argument error of the Kubernetes mode in a build without the `kubernetes` feature.
 const NO_KUBERNETES: &str = "--cluster and REVGATE_CLUSTER need the Kubernetes mode: this build of revgate has no Kubernetes support";
 
 impl Command {
-    /// Checks that `--rate-from metrics` reads `imbhd`, the only store with metrics that
-    /// revgate reads.
-    fn check_rate_from(&self) -> Result<(), clap::Error> {
-        match self {
-            Self::Compare(args)
-                if args.rate_from == RateFrom::Metrics && args.store.store != StoreKind::Imbh =>
-            {
-                Err(Cli::command().error(
-                    ErrorKind::ArgumentConflict,
-                    "--rate-from metrics needs --store imbh",
-                ))
-            }
-            _ => Ok(()),
+    /// Checks that `--rate-from metrics` and `--live` read `imbhd`, the only store with
+    /// metrics that revgate reads, and that the window of `--live` ends by `now`.
+    fn check_metrics(&self, now: Timestamp) -> Result<(), clap::Error> {
+        let Self::Compare(args) = self else {
+            return Ok(());
+        };
+        let conflict = |message| Cli::command().error(ErrorKind::ArgumentConflict, message);
+        if args.until.is_some() && args.live.is_none() {
+            return Err(
+                Cli::command().error(ErrorKind::MissingRequiredArgument, "--until needs --live")
+            );
         }
+        if args.store.store != StoreKind::Imbh {
+            if args.live.is_some() {
+                return Err(conflict("--live needs --store imbh"));
+            }
+            if args.rate_from == RateFrom::Metrics {
+                return Err(conflict("--rate-from metrics needs --store imbh"));
+            }
+        }
+        args.sample(now)
+            .map(|_| ())
+            .map_err(|message| Cli::command().error(ErrorKind::InvalidValue, message))
     }
 
     fn store_mut(&mut self) -> Option<&mut StoreArgs> {
@@ -813,7 +879,7 @@ impl Command {
                 store: store(),
                 namespace: Some(args.namespace.clone()),
                 deployment: Some(args.deployment.clone()),
-                run_id: Some(args.run_id.clone()),
+                run_id: args.run_id.clone(),
                 route: match args.routes.as_slice() {
                     [route] => Some(route.clone()),
                     _ => None,
@@ -972,7 +1038,7 @@ impl Cli {
                 }
             }
         }
-        cli.command.check_rate_from()?;
+        cli.command.check_metrics(now())?;
         let kubernetes = match &cli.command {
             Command::Revisions(args) => Some(&args.kubernetes),
             Command::Compare(args) => Some(&args.kubernetes),
@@ -1021,6 +1087,13 @@ impl Cli {
         Ok(cli)
     }
 
+    /// Exits with code 2 with an argument error of `message`.
+    pub fn reject(message: String) -> ! {
+        Self::command()
+            .error(ErrorKind::InvalidValue, message)
+            .exit()
+    }
+
     /// Exits with code 2: this build has no Kubernetes support.
     #[cfg(not(feature = "kubernetes"))]
     pub fn reject_cluster() -> ! {
@@ -1064,7 +1137,7 @@ impl Cli {
             *own = store.clone();
         }
         cli.command
-            .check_rate_from()
+            .check_metrics(now())
             .map_err(|error| error.render().to_string())?;
         Ok(cli.command)
     }
@@ -1157,6 +1230,15 @@ fn tool_param(arg: &clap::Arg) -> Option<mcp::Param> {
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_live_window_of_exactly_one_second_is_the_shortest_accepted() {
+        assert_eq!(parse_live("1s"), Ok(Duration::from_secs(1)));
+        assert_eq!(
+            parse_live("999ms"),
+            Err("duration must be at least 1s".to_owned())
+        );
+    }
 
     #[test]
     fn a_timeout_of_exactly_24_hours_is_the_longest_accepted() {
