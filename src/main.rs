@@ -7,11 +7,11 @@ use std::time::Instant;
 
 #[cfg(feature = "kubernetes")]
 use revgate::cli::GateArgs;
+use revgate::cli::{self, RateFrom, Sample, StoreArgs, StoreKind};
 use revgate::cli::{
     Cli, Command, CompareArgs, DoctorArgs, Rendering, RevisionsArgs, SchemaName, SendArgs,
     TraceArgs,
 };
-use revgate::cli::{RateFrom, StoreArgs, StoreKind};
 use revgate::clickhouse;
 #[cfg(feature = "kubernetes")]
 use revgate::cluster;
@@ -28,7 +28,7 @@ use revgate::report::{
     TRACE_SCHEMA,
 };
 use revgate::send::SendTally;
-use revgate::store::{self, TraceStore};
+use revgate::store::{self, LiveQuery, TraceStore};
 use revgate::target;
 use revgate::tempo;
 use revgate::trace::TraceView;
@@ -59,6 +59,10 @@ fn open(args: &StoreArgs) -> Box<dyn TraceStore> {
 
 fn compare(args: &CompareArgs) -> Report {
     let started = Instant::now();
+    let sample = match args.sample(cli::now()) {
+        Ok(sample) => sample,
+        Err(message) => Cli::reject(message),
+    };
     let (baseline, candidate, cluster) = match sides(args) {
         Ok(sides) => sides,
         Err(error) => {
@@ -67,30 +71,58 @@ fn compare(args: &CompareArgs) -> Report {
         }
     };
     let client = open(&args.store);
-    let query = args.span_query(baseline, candidate);
     let timeout = args.timeout.saturating_sub(started.elapsed());
-    let polled = match args.rate_from {
-        RateFrom::Spans => store::poll(
-            client.as_ref(),
-            &query,
-            args.expected_per_revision,
-            timeout,
-            args.poll_interval,
-        ),
-        RateFrom::Metrics => {
-            let metrics = imbh::Client::new(
-                &args.store.imbh_url,
-                args.store.imbh_ca_file.as_ref(),
-                args.store.attributes(),
-            );
-            store::poll_counted(
-                client.as_ref(),
-                |query, timeout| metrics.request_counts(query, timeout),
+    let metrics = || {
+        imbh::Client::new(
+            &args.store.imbh_url,
+            args.store.imbh_ca_file.as_ref(),
+            args.store.attributes(),
+        )
+    };
+    let (polled, window) = match sample {
+        Sample::Run(run_id) => {
+            let query = args.span_query(run_id, baseline, candidate);
+            let polled = match args.rate_from {
+                RateFrom::Spans => store::poll(
+                    client.as_ref(),
+                    &query,
+                    args.expected_per_revision,
+                    timeout,
+                    args.poll_interval,
+                ),
+                RateFrom::Metrics => {
+                    let metrics = metrics();
+                    store::poll_counted(
+                        client.as_ref(),
+                        |query, timeout| metrics.request_counts(query, timeout),
+                        &query,
+                        args.expected_per_revision,
+                        timeout,
+                        args.poll_interval,
+                    )
+                }
+            };
+            (polled, None)
+        }
+        Sample::Live(window) => {
+            let metrics = metrics();
+            let query = LiveQuery {
+                namespace: args.namespace.clone(),
+                deployment: args.deployment.clone(),
+                routes: args.routes.clone(),
+                baseline,
+                candidate,
+                window,
+            };
+            let polled = store::poll_live(
+                |query, timeout| metrics.live_spans(query, timeout),
+                |query, timeout| metrics.live_counts(query, timeout),
                 &query,
                 args.expected_per_revision,
                 timeout,
                 args.poll_interval,
-            )
+            );
+            (polled, Some(window))
         }
     };
     match polled {
@@ -107,9 +139,10 @@ fn compare(args: &CompareArgs) -> Report {
                 args.max_p95_increase_pct,
             )
             .with_cluster(cluster);
-            match args.rate_from {
-                RateFrom::Spans => judged,
-                RateFrom::Metrics => judged.counted_by_metrics(),
+            match (window, args.rate_from) {
+                (Some(window), _) => judged.counted_by_metrics().live(window),
+                (None, RateFrom::Spans) => judged,
+                (None, RateFrom::Metrics) => judged.counted_by_metrics(),
             }
         }
         Err(error) => {

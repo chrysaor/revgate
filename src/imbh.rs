@@ -6,12 +6,13 @@ use serde::de::DeserializeOwned;
 
 use crate::diagnosis::ObservedSpans;
 use crate::domain::{
-    AttributeName, AttributeNames, CountedRequests, RoutedSpan, Routes, TimedSpan,
+    AttributeName, AttributeNames, CountedRequests, DeploymentName, Namespace, Revision,
+    RoutedSpan, Routes, TimedSpan,
 };
 use crate::rows::{self, CountRow, Event, ObservedRow, RouteRow, TimedRow, TraceRow};
 use crate::store::{
-    self, CaCertificates, DOCTOR_ROW_LIMIT, DoctorQuery, DurationColumn, QueryError, RevisionQuery,
-    SpanQuery, TraceQuery, TraceStore,
+    self, CaCertificates, DOCTOR_ROW_LIMIT, DoctorQuery, DurationColumn, LiveQuery, QueryError,
+    RevisionQuery, SpanQuery, TraceQuery, TraceStore,
 };
 use crate::trace::TraceSpan;
 
@@ -93,56 +94,150 @@ impl SpanQuery {
     /// when every series has a point at or after the end of the window.
     pub fn imbh_count_sql(&self, attributes: &AttributeNames) -> String {
         let revision = revision_column(attributes);
-        let routes = self
-            .routes
-            .as_slice()
-            .iter()
-            .map(|route| sql_literal(route.as_str()))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let scope = format!(
-            "json_get_str(resource, 'k8s.namespace.name') = {namespace} \
-             AND json_get_str(resource, 'k8s.deployment.name') = {deployment}",
-            namespace = sql_literal(self.namespace.as_str()),
-            deployment = sql_literal(self.deployment.as_str()),
-        );
-        let revisions = format!(
-            "{revision} IN ({baseline}, {candidate})",
-            baseline = sql_literal(self.baseline.as_str()),
-            candidate = sql_literal(self.candidate.as_str()),
-        );
-        format!(
-            "WITH run AS (SELECT {revision} AS revision, \
+        let run = format!(
+            "SELECT {revision} AS revision, \
              min(arrow_cast(start_time, 'Int64')) AS window_start, \
              max(arrow_cast(start_time, 'Int64') + duration_ns) AS window_end \
              FROM spans WHERE kind = 'SERVER' AND name IN ({routes}) \
              AND {scope} \
              AND {run_id_column} = {run_id} \
              AND {revisions} \
-             GROUP BY {revision}), \
-             points AS (SELECT {revision} AS revision, \
-             concat(json_get_str(attributes, 'http.request.method'), ' ', json_get_str(attributes, 'http.route')) AS route, \
-             {status} AS http_status, resource, attributes, \
-             arrow_cast(start_time, 'Int64') AS series_start, arrow_cast(\"time\", 'Int64') AS at, \"count\" AS n \
-             FROM metrics_histogram WHERE metric = {metric} AND temporality = 'CUMULATIVE' \
-             AND {scope} \
-             AND {revisions}), \
-             series AS (SELECT p.route, p.revision, p.http_status, \
-             coalesce(min(CASE WHEN p.at >= r.window_end THEN p.n END), max(p.n)) \
-             - coalesce(max(CASE WHEN p.at < r.window_start THEN p.n END), 0) AS requests, \
-             max(CASE WHEN p.at >= r.window_end THEN 1 ELSE 0 END) AS settled \
-             FROM points p JOIN run r ON p.revision = r.revision \
-             WHERE p.route IN ({routes}) AND p.series_start <= r.window_end \
-             GROUP BY p.route, p.revision, p.http_status, p.resource, p.attributes, p.series_start \
-             HAVING max(p.at) >= min(r.window_start)) \
-             SELECT route, revision, http_status, sum(requests) AS requests, min(settled) AS settled \
-             FROM series GROUP BY route, revision, http_status",
-            status = status_column(attributes),
+             GROUP BY {revision}",
+            routes = route_list(&self.routes),
+            scope = scope(&self.namespace, &self.deployment),
+            revisions = revisions(attributes, &self.baseline, &self.candidate),
             run_id_column = run_id_column(attributes),
             run_id = sql_literal(self.run_id.as_str()),
-            metric = sql_literal(REQUEST_METRIC),
+        );
+        count_sql(
+            attributes,
+            &run,
+            &self.namespace,
+            &self.deployment,
+            &self.routes,
+            &self.baseline,
+            &self.candidate,
         )
     }
+}
+
+impl LiveQuery {
+    /// The SQL of the failed candidate spans that started in the window, the evidence of
+    /// `compare --live`. The requests come from `imbh_count_sql`.
+    pub fn imbh_sql(&self, attributes: &AttributeNames) -> String {
+        let revision = revision_column(attributes);
+        let status = status_column(attributes);
+        format!(
+            "SELECT hex(trace_id) AS trace_id, hex(span_id) AS span_id, name AS route, \
+             {revision} AS revision, {status} AS http_status \
+             FROM spans WHERE kind = 'SERVER' AND name IN ({routes}) \
+             AND {scope} \
+             AND {revision} = {candidate} \
+             AND {status} BETWEEN 500 AND 599 \
+             AND arrow_cast(start_time, 'Int64') >= {start} \
+             AND arrow_cast(start_time, 'Int64') < {end}",
+            routes = route_list(&self.routes),
+            scope = scope(&self.namespace, &self.deployment),
+            candidate = sql_literal(self.candidate.as_str()),
+            start = self.window.start().unix_nanos(),
+            end = self.window.end().unix_nanos(),
+        )
+    }
+
+    /// The SQL that counts the requests of each route, revision, and status from the
+    /// cumulative histogram `REQUEST_METRIC` in the window of the caller, by the rules of
+    /// `SpanQuery::imbh_count_sql` with this window for both revisions.
+    pub fn imbh_count_sql(&self, attributes: &AttributeNames) -> String {
+        let (start, end) = (
+            self.window.start().unix_nanos(),
+            self.window.end().unix_nanos(),
+        );
+        let run = format!(
+            "SELECT {baseline} AS revision, \
+             arrow_cast({start}, 'Int64') AS window_start, \
+             arrow_cast({end}, 'Int64') AS window_end \
+             UNION ALL SELECT {candidate}, \
+             arrow_cast({start}, 'Int64'), \
+             arrow_cast({end}, 'Int64')",
+            baseline = sql_literal(self.baseline.as_str()),
+            candidate = sql_literal(self.candidate.as_str()),
+        );
+        count_sql(
+            attributes,
+            &run,
+            &self.namespace,
+            &self.deployment,
+            &self.routes,
+            &self.baseline,
+            &self.candidate,
+        )
+    }
+}
+
+fn route_list(routes: &Routes) -> String {
+    routes
+        .as_slice()
+        .iter()
+        .map(|route| sql_literal(route.as_str()))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn scope(namespace: &Namespace, deployment: &DeploymentName) -> String {
+    format!(
+        "json_get_str(resource, 'k8s.namespace.name') = {namespace} \
+         AND json_get_str(resource, 'k8s.deployment.name') = {deployment}",
+        namespace = sql_literal(namespace.as_str()),
+        deployment = sql_literal(deployment.as_str()),
+    )
+}
+
+fn revisions(attributes: &AttributeNames, baseline: &Revision, candidate: &Revision) -> String {
+    format!(
+        "{revision} IN ({baseline}, {candidate})",
+        revision = revision_column(attributes),
+        baseline = sql_literal(baseline.as_str()),
+        candidate = sql_literal(candidate.as_str()),
+    )
+}
+
+/// The count of the histogram of `REQUEST_METRIC` in the window of each revision that the
+/// `run` subquery selects, with the columns `revision`, `window_start`, and `window_end`.
+fn count_sql(
+    attributes: &AttributeNames,
+    run: &str,
+    namespace: &Namespace,
+    deployment: &DeploymentName,
+    routes: &Routes,
+    baseline: &Revision,
+    candidate: &Revision,
+) -> String {
+    format!(
+        "WITH run AS ({run}), \
+         points AS (SELECT {revision} AS revision, \
+         concat(json_get_str(attributes, 'http.request.method'), ' ', json_get_str(attributes, 'http.route')) AS route, \
+         {status} AS http_status, resource, attributes, \
+         arrow_cast(start_time, 'Int64') AS series_start, arrow_cast(\"time\", 'Int64') AS at, \"count\" AS n \
+         FROM metrics_histogram WHERE metric = {metric} AND temporality = 'CUMULATIVE' \
+         AND {scope} \
+         AND {revisions}), \
+         series AS (SELECT p.route, p.revision, p.http_status, \
+         coalesce(min(CASE WHEN p.at >= r.window_end THEN p.n END), max(p.n)) \
+         - coalesce(max(CASE WHEN p.at < r.window_start THEN p.n END), 0) AS requests, \
+         max(CASE WHEN p.at >= r.window_end THEN 1 ELSE 0 END) AS settled \
+         FROM points p JOIN run r ON p.revision = r.revision \
+         WHERE p.route IN ({routes}) AND p.series_start <= r.window_end \
+         GROUP BY p.route, p.revision, p.http_status, p.resource, p.attributes, p.series_start \
+         HAVING max(p.at) >= min(r.window_start)) \
+         SELECT route, revision, http_status, sum(requests) AS requests, min(settled) AS settled \
+         FROM series GROUP BY route, revision, http_status",
+        revision = revision_column(attributes),
+        status = status_column(attributes),
+        metric = sql_literal(REQUEST_METRIC),
+        scope = scope(namespace, deployment),
+        revisions = revisions(attributes, baseline, candidate),
+        routes = route_list(routes),
+    )
 }
 
 impl RevisionQuery {
@@ -328,6 +423,32 @@ impl Client {
         parse_counts(&self.attributes.status, &query.routes, &body)
     }
 
+    /// The failed candidate spans of the window of `query`, cut off at `timeout`.
+    pub fn live_spans(
+        &self,
+        query: &LiveQuery,
+        timeout: Duration,
+    ) -> Result<Vec<RoutedSpan>, QueryError> {
+        let body = self.post(&query.imbh_sql(&self.attributes), timeout)?;
+        parse_spans(
+            &self.attributes.status,
+            &query.routes,
+            DurationColumn::Skip,
+            &body,
+        )
+    }
+
+    /// The request counts of the window of `query` from HTTP request metrics, cut off at
+    /// `timeout`.
+    pub fn live_counts(
+        &self,
+        query: &LiveQuery,
+        timeout: Duration,
+    ) -> Result<Vec<CountedRequests>, QueryError> {
+        let body = self.post(&query.imbh_count_sql(&self.attributes), timeout)?;
+        parse_counts(&self.attributes.status, &query.routes, &body)
+    }
+
     fn post(&self, sql: &str, timeout: Duration) -> Result<String, QueryError> {
         let body = serde_json::json!({ "query": sql }).to_string();
         let request = self
@@ -397,7 +518,7 @@ mod tests {
 
     use super::*;
 
-    use crate::domain::{Routes, StartTime};
+    use crate::domain::{Routes, Timestamp};
 
     fn row(trace: &str, span: &str, revision: &str, http_status: Value) -> Value {
         serde_json::json!({
@@ -618,7 +739,7 @@ mod tests {
         assert_eq!(spans[0].span.http_status.code(), 503);
         assert_eq!(
             spans[0].start_time,
-            StartTime::from_unix_nanos(1_795_920_847_224_467_001)
+            Timestamp::from_unix_nanos(1_795_920_847_224_467_001)
         );
     }
 
@@ -673,7 +794,9 @@ mod properties {
 
     use super::*;
 
-    use crate::domain::{Route, RouteObservation, Routes, ServerSpan, SpanId, TraceId};
+    use crate::domain::{
+        LiveWindow, Route, RouteObservation, Routes, ServerSpan, SpanId, Timestamp, TraceId,
+    };
 
     fn config() -> Config {
         Config {
@@ -828,6 +951,77 @@ mod properties {
              HAVING max(p.at) >= min(r.window_start)) \
              SELECT route, revision, http_status, sum(requests) AS requests, min(settled) AS settled \
              FROM series GROUP BY route, revision, http_status"
+        );
+    }
+
+    fn reference_live_query(routes: usize) -> LiveQuery {
+        let SpanQuery {
+            namespace,
+            deployment,
+            routes,
+            baseline,
+            candidate,
+            ..
+        } = reference_query(routes, DurationColumn::Skip);
+        LiveQuery {
+            namespace,
+            deployment,
+            routes,
+            baseline,
+            candidate,
+            window: LiveWindow::ending(
+                Timestamp::from_unix_nanos(1_800_000_600_000_000_000),
+                600_000_000_000,
+            )
+            .unwrap(),
+        }
+    }
+
+    #[test]
+    fn the_live_sql_selects_the_failed_candidate_spans_of_the_window() {
+        assert_eq!(
+            reference_live_query(2).imbh_sql(&AttributeNames::default()),
+            "SELECT hex(trace_id) AS trace_id, hex(span_id) AS span_id, name AS route, \
+             json_get_str(resource, 'k8s.pod.label.pod-template-hash') AS revision, \
+             json_get_num(attributes, 'http.response.status_code') AS http_status \
+             FROM spans WHERE kind = 'SERVER' AND name IN ('GET /0', 'GET /1') \
+             AND json_get_str(resource, 'k8s.namespace.name') = 'demo' \
+             AND json_get_str(resource, 'k8s.deployment.name') = 'checkout' \
+             AND json_get_str(resource, 'k8s.pod.label.pod-template-hash') = 'bbbbbbbbbb' \
+             AND json_get_num(attributes, 'http.response.status_code') BETWEEN 500 AND 599 \
+             AND arrow_cast(start_time, 'Int64') >= 1800000000000000000 \
+             AND arrow_cast(start_time, 'Int64') < 1800000600000000000"
+        );
+    }
+
+    #[test]
+    fn the_live_count_sql_counts_the_histogram_in_the_window_of_the_caller() {
+        let run =
+            reference_query(2, DurationColumn::Skip).imbh_count_sql(&AttributeNames::default());
+        let (_, counts) = run.split_once(" points AS ").unwrap();
+        assert_eq!(
+            reference_live_query(2).imbh_count_sql(&AttributeNames::default()),
+            format!(
+                "WITH run AS (SELECT 'aaaaaaaaaa' AS revision, \
+                 arrow_cast(1800000000000000000, 'Int64') AS window_start, \
+                 arrow_cast(1800000600000000000, 'Int64') AS window_end \
+                 UNION ALL SELECT 'bbbbbbbbbb', \
+                 arrow_cast(1800000000000000000, 'Int64'), \
+                 arrow_cast(1800000600000000000, 'Int64')), points AS {counts}"
+            )
+        );
+    }
+
+    #[test]
+    fn a_window_before_1970_is_written_as_a_negative_number() {
+        let mut query = reference_live_query(1);
+        query.window = LiveWindow::ending(Timestamp::from_unix_nanos(5), 7).unwrap();
+        let sql = query.imbh_count_sql(&AttributeNames::default());
+        assert!(
+            sql.contains(
+                "arrow_cast(-2, 'Int64') AS window_start, arrow_cast(5, 'Int64') AS window_end"
+            ),
+            "{sql}"
         );
     }
 
@@ -1151,6 +1345,41 @@ mod properties {
                 revision_key,
                 query.baseline.as_str(),
                 query.candidate.as_str(),
+            ]);
+            prop_assert_eq!(literals, expected.into_iter().map(str::to_owned).collect::<Vec<_>>());
+        }
+
+        #[test]
+        fn the_live_sql_outside_its_literals_and_window_does_not_depend_on_the_arguments(
+            query in span_query(),
+            names in attribute_names(),
+        ) {
+            let window = reference_live_query(1).window;
+            let SpanQuery { namespace, deployment, routes, baseline, candidate, .. } = query;
+            let live = LiveQuery { namespace, deployment, routes, baseline, candidate, window };
+            let reference = reference_live_query(live.routes.as_slice().len());
+            for (sql, reference_sql) in [
+                (live.imbh_sql(&names), reference.imbh_sql(&AttributeNames::default())),
+                (live.imbh_count_sql(&names), reference.imbh_count_sql(&AttributeNames::default())),
+            ] {
+                let (skeleton, literals) = split_literals(&sql).unwrap();
+                let (expected, _) = split_literals(&reference_sql).unwrap();
+                prop_assert_eq!(skeleton, expected);
+                prop_assert!(literals.iter().all(|l| !l.contains("smoke-42")));
+            }
+            let (_, literals) = split_literals(&live.imbh_sql(&names)).unwrap();
+            let mut expected = vec![names.revision.as_str(), names.status.as_str(), "SERVER"];
+            expected.extend(live.routes.as_slice().iter().map(Route::as_str));
+            expected.extend([
+                "k8s.namespace.name",
+                live.namespace.as_str(),
+                "k8s.deployment.name",
+                live.deployment.as_str(),
+                names.revision.as_str(),
+                live.candidate.as_str(),
+                names.status.as_str(),
+                "Int64",
+                "Int64",
             ]);
             prop_assert_eq!(literals, expected.into_iter().map(str::to_owned).collect::<Vec<_>>());
         }
@@ -1840,7 +2069,7 @@ mod trace_tests {
 
     use super::*;
 
-    use crate::domain::{HttpStatus, StartTime};
+    use crate::domain::{HttpStatus, Timestamp};
     use crate::trace::{Exception, SpanKind, SpanStatus};
 
     const TRACE: &str = "0123456789abcdef0123456789abcdef";
@@ -1926,7 +2155,7 @@ mod trace_tests {
                 name: "GET /checkout".to_owned(),
                 kind: SpanKind::Server,
                 service: Some("checkout".to_owned()),
-                start_time: StartTime::from_unix_nanos(1_795_923_924_449_006_000),
+                start_time: Timestamp::from_unix_nanos(1_795_923_924_449_006_000),
                 duration_ns: 5_000_000,
                 status: SpanStatus::Error,
                 status_message: Some("payment failed".to_owned()),
@@ -1963,7 +2192,7 @@ mod trace_tests {
         assert_eq!(span.kind, SpanKind::Internal);
         assert_eq!(span.status, SpanStatus::Unset);
         assert_eq!(span.duration_ns, 0);
-        assert_eq!(span.start_time, StartTime::from_unix_nanos(7));
+        assert_eq!(span.start_time, Timestamp::from_unix_nanos(7));
     }
 
     #[test]
@@ -2076,7 +2305,7 @@ mod trace_properties {
 
     use super::*;
 
-    use crate::domain::{HttpStatus, Revision, StartTime};
+    use crate::domain::{HttpStatus, Revision, Timestamp};
     use crate::trace::spans::trace_spans;
     use crate::trace::{Exception, SpanKind, SpanStatus};
 
@@ -2180,7 +2409,7 @@ mod trace_properties {
                     match field {
                         0 => other.name.push('x'),
                         1 => other.duration_ns = other.duration_ns.wrapping_add(1),
-                        2 => other.start_time = StartTime::from_unix_nanos(other.start_time.unix_nanos().wrapping_add(1)),
+                        2 => other.start_time = Timestamp::from_unix_nanos(other.start_time.unix_nanos().wrapping_add(1)),
                         3 => other.status = if other.status == SpanStatus::Error { SpanStatus::Ok } else { SpanStatus::Error },
                         4 => other.kind = if other.kind == SpanKind::Server { SpanKind::Client } else { SpanKind::Server },
                         5 => other.service = Some(format!("{}x", other.service.unwrap_or_default())),

@@ -2692,3 +2692,285 @@ mod metrics {
         );
     }
 }
+
+mod live {
+    use super::*;
+
+    const UNTIL: &str = "2026-12-05T01:10:00+09:00";
+    const START_NS: &str = "1796400000000000000";
+    const END_NS: &str = "1796400600000000000";
+
+    fn stderr(output: &Output) -> String {
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    }
+
+    fn failed_spans() -> Vec<Value> {
+        (0..10).map(|i| row(CANDIDATE, i, json!(500.0))).collect()
+    }
+
+    fn count(revision: &str, status: f64, requests: &str, settled: u8) -> Value {
+        json!({
+            "route": ROUTE, "revision": revision, "http_status": status,
+            "requests": requests, "settled": settled,
+        })
+    }
+
+    fn counts(settled: u8) -> Vec<Value> {
+        vec![
+            count(BASELINE, 200.0, "1000", settled),
+            count(BASELINE, 500.0, "2", settled),
+            count(CANDIDATE, 200.0, "970", settled),
+            count(CANDIDATE, 503.0, "30", settled),
+        ]
+    }
+
+    fn store(answers: Vec<Vec<Value>>) -> FakeImbh {
+        let bodies: Vec<String> = answers
+            .into_iter()
+            .map(|rows| Value::Array(rows).to_string())
+            .collect();
+        FakeImbh::start(move |index| (200, bodies[index % bodies.len()].clone()))
+    }
+
+    fn without_run_id(mut args: Vec<String>) -> Vec<String> {
+        let at = args.iter().position(|a| a == "--run-id").unwrap();
+        args.drain(at..at + 2);
+        args
+    }
+
+    fn live_args(url: &str) -> Vec<String> {
+        let mut args = with(
+            with(without_run_id(base_args(Some(url))), "--max-delta-pp", "1"),
+            "--expected-per-revision",
+            "500",
+        );
+        args.extend(["--live", "10m", "--until", UNTIL].map(str::to_owned));
+        args
+    }
+
+    #[test]
+    fn live_traffic_is_judged_from_the_metrics_of_the_window_without_a_run_id() {
+        let imbh = store(vec![failed_spans(), counts(1)]);
+
+        let output = run(&live_args(&imbh.url));
+
+        assert_eq!(output.status.code(), Some(1), "stderr: {}", stderr(&output));
+        let report = json_stdout(&output);
+        assert_eq!(report["status"], "regression");
+        assert_eq!(report["rate_from"], "metrics");
+        assert_eq!(report["expected_per_revision"], 500);
+        assert_eq!(
+            report["live"],
+            json!({
+                "start": "2026-12-04T16:00:00.000000000Z",
+                "end": "2026-12-04T16:10:00.000000000Z",
+            })
+        );
+        assert_eq!(report["baseline"], tally(BASELINE, 1002, 2));
+        assert_eq!(report["candidate"], tally(CANDIDATE, 1000, 30));
+        assert_eq!(report["evidence"].as_array().unwrap().len(), 3);
+        let requests = imbh.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        for request in requests.iter() {
+            assert!(!request.body.contains("revgate.run_id"), "{}", request.body);
+        }
+        assert!(requests[0].body.contains("BETWEEN 500 AND 599"));
+        assert!(requests[0].body.contains(&format!(">= {START_NS}")));
+        assert!(requests[0].body.contains(&format!("< {END_NS}")));
+        assert!(requests[1].body.contains("metrics_histogram"));
+        assert!(
+            requests[1]
+                .body
+                .contains(&format!("arrow_cast({START_NS}, 'Int64') AS window_start"))
+        );
+        assert!(
+            requests[1]
+                .body
+                .contains(&format!("arrow_cast({END_NS}, 'Int64') AS window_end"))
+        );
+    }
+
+    #[test]
+    fn too_few_requests_in_the_window_are_inconclusive_without_waiting() {
+        let imbh = store(vec![failed_spans(), counts(1)]);
+
+        let output = run(&with(
+            live_args(&imbh.url),
+            "--expected-per-revision",
+            "1001",
+        ));
+
+        assert_eq!(output.status.code(), Some(3), "stderr: {}", stderr(&output));
+        let report = json_stdout(&output);
+        assert_eq!(report["reason"], "insufficient_spans");
+        assert_eq!(report["candidate"], tally(CANDIDATE, 1000, 30));
+        assert_eq!(imbh.request_count(), 2);
+    }
+
+    #[test]
+    fn counts_that_have_not_reached_the_end_of_the_window_are_polled_again() {
+        let imbh = store(vec![failed_spans(), counts(0), failed_spans(), counts(1)]);
+
+        let output = run(&live_args(&imbh.url));
+
+        assert_eq!(output.status.code(), Some(1), "stderr: {}", stderr(&output));
+        assert_eq!(imbh.request_count(), 4);
+        assert!(
+            stderr(&output).contains(
+                "revgate: query 1: the metrics have not reached the end of the window yet"
+            ),
+            "{}",
+            stderr(&output)
+        );
+    }
+
+    #[test]
+    fn without_until_the_window_ends_when_the_command_starts() {
+        let imbh = store(vec![vec![], counts(1)]);
+        let mut args = live_args(&imbh.url);
+        let at = args.iter().position(|a| a == "--until").unwrap();
+        args.drain(at..at + 2);
+        let nanos = || {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        };
+
+        let before = nanos();
+        let output = run(&args);
+        let after = nanos();
+
+        assert_eq!(output.status.code(), Some(1), "stderr: {}", stderr(&output));
+        let requests = imbh.requests.lock().unwrap();
+        let number = |marker: &str| -> u128 {
+            let (head, _) = requests[1].body.split_once(marker).unwrap();
+            let (_, digits) = head.rsplit_once("arrow_cast(").unwrap();
+            digits.split_once(',').unwrap().0.parse().unwrap()
+        };
+        let (start, end) = (number(" AS window_start"), number(" AS window_end"));
+        assert!((before..=after).contains(&end), "{before} {end} {after}");
+        assert_eq!(end - start, 600_000_000_000);
+        assert_eq!(json_stdout(&output)["evidence"], json!([]));
+    }
+
+    #[test]
+    fn the_text_names_the_window_and_counts_requests() {
+        let imbh = store(vec![failed_spans(), counts(1)]);
+
+        let output = run(&with(live_args(&imbh.url), "--output", "text"));
+
+        assert_eq!(output.status.code(), Some(1));
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            text.lines()
+                .any(|line| line.split_whitespace().collect::<Vec<_>>()
+                    == [
+                        "window",
+                        "2026-12-04T16:00:00.000000000Z",
+                        "to",
+                        "2026-12-04T16:10:00.000000000Z"
+                    ]),
+            "{text}"
+        );
+        assert!(text.contains("500 requests per revision"), "{text}");
+        assert!(text.contains("rate from"), "{text}");
+    }
+
+    fn refused(args: &[String], message: &str) {
+        let output = run(args);
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "{args:?} {}",
+            stderr(&output)
+        );
+        assert!(output.stdout.is_empty());
+        assert!(
+            stderr(&output).contains(message),
+            "{message}: {}",
+            stderr(&output)
+        );
+    }
+
+    #[test]
+    fn a_run_id_and_a_live_window_exclude_each_other() {
+        let url = "http://127.0.0.1:9";
+        let mut both = live_args(url);
+        both.extend(["--run-id".to_owned(), "smoke-42".to_owned()]);
+        refused(&both, "cannot be used with");
+        let mut neither = without_run_id(base_args(Some(url)));
+        neither.retain(|a| a != "--live");
+        refused(&neither, "--run-id");
+        let mut until = base_args(Some(url));
+        until.extend(["--until".to_owned(), UNTIL.to_owned()]);
+        refused(&until, "--live");
+    }
+
+    #[test]
+    fn a_report_of_several_routes_holds_the_window_once() {
+        let mut spans = failed_spans();
+        spans.extend(failed_spans().into_iter().map(|mut span| {
+            span["route"] = json!("GET /cart");
+            span["span_id"] = json!(format!("F{}", &span["span_id"].as_str().unwrap()[1..]));
+            span
+        }));
+        let mut counted = counts(1);
+        counted.extend(counts(1).into_iter().map(|mut count| {
+            count["route"] = json!("GET /cart");
+            count
+        }));
+        let imbh = store(vec![spans, counted]);
+        let mut args = live_args(&imbh.url);
+        args.extend(["--route".to_owned(), "GET /cart".to_owned()]);
+
+        let json = run(&args);
+        let text = run(&with(args, "--output", "text"));
+
+        assert_eq!(json.status.code(), Some(1), "stderr: {}", stderr(&json));
+        let report = json_stdout(&json);
+        assert_eq!(report["live"]["end"], "2026-12-04T16:10:00.000000000Z");
+        assert_eq!(report["routes"][1]["candidate"], tally(CANDIDATE, 1000, 30));
+        let text = String::from_utf8(text.stdout).unwrap();
+        assert_eq!(
+            text.lines()
+                .filter(|line| line.trim_start().starts_with("window"))
+                .count(),
+            1,
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_window_outside_its_limits_is_refused() {
+        let url = "http://127.0.0.1:9";
+        refused(&with(live_args(url), "--live", "0s"), "greater than zero");
+        refused(&with(live_args(url), "--live", "999ms"), "at least 1s");
+        refused(&with(live_args(url), "--live", "25h"), "at most 24h");
+        refused(
+            &with(live_args(url), "--until", "2026-12-05T01:10:00"),
+            "RFC 3339",
+        );
+        refused(
+            &with(live_args(url), "--until", "2200-01-01T00:00:00Z"),
+            "--until is in the future",
+        );
+        refused(
+            &with(live_args(url), "--until", "1677-09-21T00:12:43.145224192Z"),
+            "the window starts before 1677",
+        );
+    }
+
+    #[test]
+    fn live_traffic_judges_no_latency_and_reads_only_imbhd() {
+        let url = "http://127.0.0.1:9";
+        let mut latency = live_args(url);
+        latency.extend(["--max-p95-increase-pct".to_owned(), "20".to_owned()]);
+        refused(&latency, "cannot be used with");
+        for store in ["clickhouse", "tempo"] {
+            let mut args = live_args(url);
+            args.extend(["--store".to_owned(), store.to_owned()]);
+            refused(&args, "--live needs --store imbh");
+        }
+    }
+}

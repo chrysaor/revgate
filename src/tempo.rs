@@ -950,7 +950,7 @@ mod tests {
         let spans = parse_timed_spans(&names(), &body).unwrap();
         assert_eq!(
             spans[0].start_time,
-            crate::domain::StartTime::from_unix_nanos(1_796_216_232_725_657_000)
+            crate::domain::Timestamp::from_unix_nanos(1_796_216_232_725_657_000)
         );
         let error = parse_timed_spans(&names(), "{\"traces\": 1}").unwrap_err();
         assert!(

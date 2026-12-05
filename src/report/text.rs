@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::{
     CheckOutcome, CheckOutput, ClusterRevisionsOutput, ClusterSidesOutput, CompareOutput,
     DoctorOutput, EvidenceOutput, FailureOutput, GateActionOutput, GateOutput, LatencyChecks,
-    NotFoundOutput, Output, RateSource, RegressionOutput, ReplicaSetOutput, Report,
+    LiveOutput, NotFoundOutput, Output, RateSource, RegressionOutput, ReplicaSetOutput, Report,
     ResolutionOutput, RevisionOutput, RevisionsOutput, RouteOutput, RoutesOutput, SendOutput,
     SpanOutput, Status, TallyOutput, TraceOutput, WarningOutput,
 };
@@ -382,6 +382,7 @@ struct Judged<'a> {
     cluster: Option<&'a ClusterSidesOutput>,
     gate: Option<&'a GateOutput>,
     counted: Counted,
+    live: Option<&'a LiveOutput>,
 }
 
 /// What counted the requests of a `compare`, and the fact that the text shows for it.
@@ -414,6 +415,13 @@ impl Counted {
     }
 }
 
+fn window_fact(live: &LiveOutput) -> Vec<Cell> {
+    vec![
+        left("window"),
+        left(format!("{} to {}", live.start, live.end)),
+    ]
+}
+
 fn rate_from_fact() -> Vec<Cell> {
     vec![
         left("rate from"),
@@ -438,6 +446,7 @@ fn compare(page: &mut Page, output: &CompareOutput) {
             cluster: output.cluster.as_deref(),
             gate: output.gate.as_deref(),
             counted: Counted::of(output.rate_from, true),
+            live: output.live.as_ref(),
         },
     );
 }
@@ -623,6 +632,7 @@ fn judged(page: &mut Page, output: &Judged<'_>) {
         )),
     ]);
     facts.extend(output.counted.fact());
+    facts.extend(output.live.map(window_fact));
     if let Some(cluster) = output.cluster {
         facts.extend(cluster_facts(cluster));
     }
@@ -725,6 +735,7 @@ fn routes(page: &mut Page, output: &RoutesOutput) {
     if output.rate_from.is_some() {
         facts.push(rate_from_fact());
     }
+    facts.extend(output.live.as_ref().map(window_fact));
     facts.extend(output.gate.as_deref().map(gate_fact));
     if !facts.is_empty() {
         page.blank();
@@ -750,6 +761,7 @@ fn routes(page: &mut Page, output: &RoutesOutput) {
                 cluster: None,
                 gate: None,
                 counted: Counted::of(output.rate_from, false),
+                live: None,
             },
         );
         page.lines.extend(block.lines.into_iter().map(|line| {
@@ -1372,7 +1384,7 @@ mod tests {
     use crate::domain::AttributeNames;
     use crate::domain::{
         ClusterRevision, ClusterSummary, ClusterView, HttpStatus, ReplicaSetState, RevisionSummary,
-        RevisionTally, StartTime,
+        RevisionTally, Timestamp,
     };
     use crate::report;
     use crate::send::{RevisionAnswers, SendTally};
@@ -1435,8 +1447,8 @@ mod tests {
     fn summary(revision: &str, observed: u64, http_5xx: u64, start: i64) -> RevisionSummary {
         RevisionSummary {
             tally: tally(revision, observed, http_5xx),
-            first_seen: StartTime::from_unix_nanos(start),
-            last_seen: StartTime::from_unix_nanos(start + 2_500_000_000),
+            first_seen: Timestamp::from_unix_nanos(start),
+            last_seen: Timestamp::from_unix_nanos(start + 2_500_000_000),
         }
     }
 
@@ -1448,7 +1460,7 @@ mod tests {
             name: name.to_owned(),
             kind: SpanKind::Internal,
             service: Some("checkout".to_owned()),
-            start_time: StartTime::from_unix_nanos(1_795_923_924_449_006_000),
+            start_time: Timestamp::from_unix_nanos(1_795_923_924_449_006_000),
             duration_ns: 31_835,
             status: SpanStatus::Unset,
             status_message: None,
@@ -2307,22 +2319,22 @@ mod tests {
                     ],
                     status: SpanStatus::Ok,
                     http_status: Some(HttpStatus::try_from(404).unwrap()),
-                    start_time: StartTime::from_unix_nanos(1_795_923_924_449_006_001),
+                    start_time: Timestamp::from_unix_nanos(1_795_923_924_449_006_001),
                     ..span("0000000000000002", Some("0000000000000001"), "charge")
                 },
                 TraceSpan {
                     service: None,
                     duration_ns: 999,
-                    start_time: StartTime::from_unix_nanos(1_795_923_924_449_006_002),
+                    start_time: Timestamp::from_unix_nanos(1_795_923_924_449_006_002),
                     ..span("0000000000000003", Some("0000000000000002"), "db")
                 },
                 TraceSpan {
                     duration_ns: 3_000_000_000,
-                    start_time: StartTime::from_unix_nanos(1_795_923_924_449_006_003),
+                    start_time: Timestamp::from_unix_nanos(1_795_923_924_449_006_003),
                     ..span("0000000000000004", Some("0000000000000001"), "render")
                 },
                 TraceSpan {
-                    start_time: StartTime::from_unix_nanos(1_795_923_924_449_006_004),
+                    start_time: Timestamp::from_unix_nanos(1_795_923_924_449_006_004),
                     ..span("0000000000000005", Some("00000000000000ff"), "orphan")
                 },
             ],
@@ -2364,11 +2376,11 @@ mod tests {
             vec![
                 span("0000000000000001", Some("0000000000000002"), "a"),
                 TraceSpan {
-                    start_time: StartTime::from_unix_nanos(1_795_923_924_449_006_001),
+                    start_time: Timestamp::from_unix_nanos(1_795_923_924_449_006_001),
                     ..span("0000000000000002", Some("0000000000000001"), "b")
                 },
                 TraceSpan {
-                    start_time: StartTime::from_unix_nanos(1_795_923_924_449_006_002),
+                    start_time: Timestamp::from_unix_nanos(1_795_923_924_449_006_002),
                     ..span("0000000000000003", Some("0000000000000003"), "c")
                 },
             ],
@@ -2389,7 +2401,7 @@ mod tests {
     fn a_truncated_trace_says_so_and_counts_the_spans_it_shows() {
         let spans = (0..70)
             .map(|i| TraceSpan {
-                start_time: StartTime::from_unix_nanos(i),
+                start_time: Timestamp::from_unix_nanos(i),
                 ..span(&format!("{:016x}", i + 1), None, "s")
             })
             .collect();
@@ -2647,7 +2659,7 @@ mod properties {
     use proptest::test_runner::Config;
 
     use super::*;
-    use crate::domain::StartTime;
+    use crate::domain::Timestamp;
     use crate::report;
     use crate::trace::TraceView;
     use crate::trace::spans::{span, trace_spans};
@@ -2853,7 +2865,7 @@ mod properties {
                     let mut span = span(index as u16, index as i64);
                     span.name = format!("n{index}");
                     span.parent_span_id = parent.map(|p| format!("{p:016x}").parse().unwrap());
-                    span.start_time = StartTime::from_unix_nanos(index as i64);
+                    span.start_time = Timestamp::from_unix_nanos(index as i64);
                     span
                 })
                 .collect();

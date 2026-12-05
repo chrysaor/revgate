@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 
 use crate::diagnosis::ObservedSpans;
 use crate::domain::{
-    CountedRequests, DeploymentName, Namespace, Revision, Route, RouteObservation, RoutedSpan,
-    Routes, RunId, TimedSpan, TraceId,
+    CountedRequests, DeploymentName, LiveWindow, Namespace, Revision, Route, RouteObservation,
+    RoutedSpan, Routes, RunId, TimedSpan, TraceId,
 };
 use crate::trace::TraceSpan;
 
@@ -63,6 +63,18 @@ pub struct SpanQuery {
     pub baseline: Revision,
     pub candidate: Revision,
     pub durations: DurationColumn,
+}
+
+/// Selects the live traffic of two revisions on the routes of one Deployment in a time
+/// window, without a run ID, for `compare --live`.
+#[derive(Debug, Clone)]
+pub struct LiveQuery {
+    pub namespace: Namespace,
+    pub deployment: DeploymentName,
+    pub routes: Routes,
+    pub baseline: Revision,
+    pub candidate: Revision,
+    pub window: LiveWindow,
 }
 
 /// Whether the query of `compare` selects the duration of each span, which it does only when
@@ -399,6 +411,47 @@ pub fn poll_counted(
             Ok((counted, settled))
         },
         |(observations, settled)| *settled && sufficient(observations, expected),
+        timeout,
+        interval,
+    )
+    .map(|(observations, _)| observations)
+}
+
+/// Queries the live traffic of `query` until every series of the metrics has a point at or
+/// after the end of the window, or the polling time runs out, and returns the last
+/// observation of each route. The window is fixed, so a revision with fewer requests than
+/// `expected` is not waited for. `spans` gives the evidence and `count` the requests.
+pub fn poll_live(
+    spans: impl Fn(&LiveQuery, Duration) -> Result<Vec<RoutedSpan>, QueryError>,
+    count: impl Fn(&LiveQuery, Duration) -> Result<Vec<CountedRequests>, QueryError>,
+    query: &LiveQuery,
+    expected: NonZeroU64,
+    timeout: Duration,
+    interval: Duration,
+) -> Result<Vec<RouteObservation>, QueryError> {
+    poll_until(
+        |deadline, attempt| {
+            let failed = spans(query, remaining(deadline)?)?;
+            let counts = count(query, remaining(deadline)?)?;
+            let counted: Vec<RouteObservation> = RouteObservation::of_routes(
+                &query.routes,
+                &query.baseline,
+                &query.candidate,
+                &failed,
+            )
+            .into_iter()
+            .map(|o| o.counted(&counts))
+            .collect();
+            let settled = CountedRequests::all_settled(&counts);
+            progress(attempt, &counted, expected, "requests");
+            if !settled {
+                eprintln!(
+                    "revgate: query {attempt}: the metrics have not reached the end of the window yet"
+                );
+            }
+            Ok((counted, settled))
+        },
+        |(_, settled)| *settled,
         timeout,
         interval,
     )

@@ -10,7 +10,7 @@ use serde::{Deserialize, Deserializer};
 use crate::diagnosis::{ObservedSpan, ObservedSpans};
 use crate::domain::{
     AttributeName, CountedRequests, HttpStatus, Revision, RoutedSpan, Routes, ServerSpan, SpanId,
-    StartTime, TimedSpan, TraceId,
+    TimedSpan, Timestamp, TraceId,
 };
 use crate::store::{DOCTOR_ROW_LIMIT, DurationColumn, QueryError};
 use crate::trace::{Exception, SpanKind, SpanStatus, TraceSpan};
@@ -218,7 +218,7 @@ fn parse_route_row(
 fn parse_timed_row(status: &AttributeName, timed: TimedRow) -> Result<TimedSpan, String> {
     Ok(TimedSpan {
         span: parse_row(status, timed.row)?,
-        start_time: StartTime::from_unix_nanos(timed.start_ns),
+        start_time: Timestamp::from_unix_nanos(timed.start_ns),
     })
 }
 
@@ -426,7 +426,7 @@ fn parse_trace_row<E>(
         name: row.name,
         kind: span_kind(&row.kind)?,
         service: row.service,
-        start_time: StartTime::from_unix_nanos(row.start_ns),
+        start_time: Timestamp::from_unix_nanos(row.start_ns),
         duration_ns: row.duration_ns,
         status: span_status(&row.status_code)?,
         status_message: row.status_message,

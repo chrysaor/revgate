@@ -278,6 +278,25 @@ revgate compare --namespace shop --deployment checkout --run-id "$RUN_ID" \
 
 The metrics need the same resource attributes as the spans, the revision, `k8s.namespace.name`, and `k8s.deployment.name`, and the attributes `http.request.method`, `http.route`, and the status. The spans of the run still set the window, so the run needs at least one span of each revision. Set `OTEL_METRIC_EXPORT_INTERVAL` to a few seconds in the app, because `compare` waits for a metric export after the last request. Metrics count every request in the window, also those of another client. The report adds `"rate_from": "metrics"`. [The design](design.md#requests-from-metrics) explains the window.
 
+## Judge live traffic
+
+A canary that serves real users can be judged from its live traffic, with no test requests and no run ID. With `imbhd`, `--live` counts the requests and the 5xx of each revision from the same histogram over a window that ends at `--until`, or when the command starts:
+
+```sh
+revgate compare --namespace shop --deployment checkout \
+  --route 'GET /checkout' --baseline 64b8d95f77 --candidate 75bc9649b6 \
+  --live 10m --expected-per-revision 500 --max-delta-pp 1 --timeout 2m
+```
+
+- `--live` takes `1s` to `24h` and replaces `--run-id`. `--until` takes an RFC 3339 time with an offset, such as `2026-12-05T10:00:00+09:00`, and must not be in the future. A second run with the same `--until` judges the same window.
+- `--expected-per-revision` is the fewest requests that each revision must have served in the window. A canary with fewer is `inconclusive`, and `compare` does not wait for more, because the window is fixed.
+- `compare` waits until every series has a metric export after the end of the window. A Pod that stopped in the window never exports again, so `compare` judges at `--timeout`. Give it at least two export intervals.
+- The evidence is the failed candidate spans that started in the window, so a regression still names traces when the collector kept them.
+- The report adds `"rate_from": "metrics"` and `live` with `start` and `end`, and the text adds the line `window`.
+- `--max-p95-increase-pct`, `--store clickhouse`, and `--store tempo` are argument errors with `--live`. `--cluster` picks the revisions of the rollout in progress, as without `--live`.
+
+[The design](design.md#live-traffic) explains each choice.
+
 ## How many requests
 
 The verdict compares the counts as they are. It does not ask whether chance alone could explain them, so with too few requests a flaky test request decides it. `compare` reports two numbers that show how much the counts can tell, and warns when they cannot tell the allowance apart:

@@ -4,7 +4,7 @@
 //! wrote. This module bounds the number of spans and exceptions and the length of each text,
 //! and replaces the characters that could hide or restructure text.
 
-use crate::domain::{HttpStatus, Revision, SpanId, StartTime, TraceId};
+use crate::domain::{HttpStatus, Revision, SpanId, Timestamp, TraceId};
 
 /// The most spans that a view keeps.
 pub const MAX_SPANS: usize = 64;
@@ -50,7 +50,7 @@ pub struct TraceSpan {
     pub name: String,
     pub kind: SpanKind,
     pub service: Option<String>,
-    pub start_time: StartTime,
+    pub start_time: Timestamp,
     pub duration_ns: u64,
     pub status: SpanStatus,
     pub status_message: Option<String>,
@@ -209,7 +209,7 @@ pub(crate) mod spans {
             name: format!("span {index}"),
             kind: SpanKind::Internal,
             service: Some("checkout".to_owned()),
-            start_time: StartTime::from_unix_nanos(start),
+            start_time: Timestamp::from_unix_nanos(start),
             duration_ns: 1_000,
             status: SpanStatus::Unset,
             status_message: None,
@@ -666,7 +666,7 @@ mod properties {
             ), spans.clone());
             prop_assert_eq!(view.span_count, spans.len());
             prop_assert_eq!(view.spans.len(), spans.len().min(MAX_SPANS));
-            let keys: Vec<(StartTime, &SpanId)> = view.spans.iter().map(|s| (s.start_time, &s.span_id)).collect();
+            let keys: Vec<(Timestamp, &SpanId)> = view.spans.iter().map(|s| (s.start_time, &s.span_id)).collect();
             prop_assert!(keys.windows(2).all(|pair| pair[0] < pair[1]), "{:?}", keys);
             let kept: BTreeSet<&SpanId> = view.spans.iter().map(|s| &s.span_id).collect();
             let mut sorted: Vec<&TraceSpan> = spans.iter().collect();
