@@ -87,7 +87,7 @@ Ten tests measure wall time in the default build, nine in a build without TLS, a
 
 `scripts/mutants.sh` checks the cargo-mutants version, fixes `PROPTEST_RNG_SEED` so that two runs test the same cases, and runs `cargo mutants`. It exits with 0 when every viable mutant is caught, 2 when a mutant is missed, and 3 when a test timed out. A mutant gets at least 240 seconds of test time. A mutant that breaks polling makes each contract test wait for its own `--timeout` of 10 seconds, and on a runner with two cores the 28 tests of `tests/compare.rs` then take longer than the 30 seconds that cargo-mutants allows by default. Extra arguments go to `cargo mutants`, such as `--file src/verdict.rs` or `--in-diff git.diff`. The results are in `mutants.out/`.
 
-The rule is zero missed mutants. A missed mutant is fixed by a test that fails on it. Only an equivalent mutant, which behaves like the original code, is excluded, in `.cargo/mutants.toml` and in [the list below](#excluded-mutants). `.cargo/mutants.toml` sets `features = ["kubernetes"]`, so cargo-mutants builds and tests the default features plus the Kubernetes mode, and mutates `src/cluster.rs` and the code behind `#[cfg(feature = "kubernetes")]`. The build without the feature compiles no code that the feature build leaves out: `cli.rs` rejects `--cluster` through the constant `cfg!(feature = "kubernetes")`, so the branch that rejects it is compiled, and mutated, in both builds. A mutant in code that only the build without TLS compiles is excluded when that build does not compile the mutant.
+The rule is zero missed mutants. A missed mutant is fixed by a test that fails on it. Only an equivalent mutant, which behaves like the original code, is excluded, in `.cargo/mutants.toml` and in [the list below](#excluded-mutants). `.cargo/mutants.toml` sets `features = ["kubernetes", "mcp"]`, so cargo-mutants builds and tests the default features plus the Kubernetes mode and the MCP server, and mutates `src/cluster.rs`, `src/mcp.rs`, and the code behind both features. The build without the feature compiles no code that the feature build leaves out: `cli.rs` rejects `--cluster` through the constant `cfg!(feature = "kubernetes")`, so the branch that rejects it is compiled, and mutated, in both builds. A mutant in code that only the build without TLS compiles is excluded when that build does not compile the mutant.
 
 Mutation tests prove that the tests notice a change in behavior. They do not prove that the behavior is right.
 
@@ -146,3 +146,41 @@ While the repository is private, the macOS check runs only on a push to `main`, 
 | TLS or the CA file | A contract test in `mod over_tls` of `tests/compare.rs`, and a journey in `scripts/verify`. |
 | The SQL, the TraceQL, or row parsing | A property in `src/imbh.rs` or `src/clickhouse.rs`, a unit test in `src/tempo.rs`, a contract test in `tests/clickhouse.rs` or `tests/tempo.rs` for the request, and a journey in `scripts/verify`, which runs it on every store. |
 | The Kubernetes mode | A unit test or a property of `replica_set_revisions` in `src/cluster.rs` or of `ClusterView::join` or `Rollout` in `src/domain.rs`, a contract test in `tests/cluster.rs` with the fake API server, and the journeys `kind-revisions-cluster` and `kind-compare-cluster`. |
+
+## Test review before a release
+
+A release ends with a review of the tests that it adds or changes. A passing suite proves the code only as far as its tests are right, and a wrong test passes as quietly as a right one. The review is the last step before the release pull request merges.
+
+`scripts/tests-since.sh v<previous version>` lists what to read: the tests and the journeys added, those removed or renamed, the changes to the mutant exclusions, and the test files with changed lines.
+
+Read each added or changed test and each journey, and answer these questions:
+
+- **Can it fail?** Break the behavior that the test names and run the test. A test that still passes proves nothing. `scripts/mutants.sh` answers this for the Rust tests. For a journey, check that the text it searches for appears only in the right result.
+- **Does it check what its name says?** The assertion must cover the behavior in the name, and no less.
+- **Is the expected value independent of the code under test?** An expected value computed by the function under test, or by a copy of its logic, agrees with a wrong result.
+- **Does it check what a user observes?** Exit code, stdout, stderr, and the schema, and not the internals.
+- **Does it depend on timing or on the load of the machine?** A time limit in a test needs a margin and a reason.
+- **Was a test weakened?** Read each removed or renamed test and each assertion that became looser. The behavior it covered must be covered elsewhere, or the removal must follow a decision that the changelog records.
+- **Is each excluded mutant still equivalent or out of reach?** Check each entry of `.cargo/mutants.toml` against [Excluded mutants](#excluded-mutants).
+- **Does each new behavior of the changelog have a test and, when it reaches a store, a journey?**
+
+Write the result in the description of the release pull request: the number of tests and journeys read, each defect found, and how it was fixed. A defect blocks the release.
+
+## Excluded mutants
+
+`.cargo/mutants.toml` excludes four mutants.
+
+| Mutant | Why it is excluded |
+| --- | --- |
+| `src/store.rs`: replace `<` with `<=` in `poll_until` | The loop condition `Instant::now() + interval < deadline` and its `<=` form differ only when the sum equals the deadline to the nanosecond, which no test can arrange. The `<=` form then sleeps once more, finds no time left, and ends with the same observation. |
+| `src/store.rs`: replace `CaCertificates::read` with `Ok(Default::default())`, and `CaCertificates::trust` with `Default::default()` | The `read` and `trust` of the build without TLS are code that the default build does not compile, so no test of the default build reaches them. The build without TLS rejects both mutants, because `CaCertificates` is an empty enum there, and neither it nor `ConfigBuilder<AgentScope>` implements `Default`. The patterns also match `read` and `trust` of the default build, whose same mutants are unviable for the same reason. |
+| `src/target.rs`: replace `\|` with `^` in `trace_context` | The two halves of the trace ID are a `u64` shifted 64 bits left and a `u64`, so no bit is set in both. Exclusive or and inclusive or then give the same number for every input. |
+
+## Limits
+
+These are known gaps. The tests do not cover them, and the code does not handle them.
+
+- `delta_pp` in the report is an `f64`. The property tests show that it is exact for a whole number of points with up to 100000 spans per revision, and that its sign is right for any `u64` counts. They do not bound its rounding error for larger counts. [The design](design.md#the-verdict) explains why the verdict does not depend on it.
+- `resolution_pp` and `interval_pp` are `f64` values. A property shows that `interval_pp` agrees with the exact warning when the allowance is more than 10^-9 points from an end. Closer to an end the shown interval can disagree with the warning, which itself is exact.
+- The table of request counts in `docs/usage.md` holds for a candidate with the same rate as the baseline. A test checks each answer and a window of counts above it, 3000 counts at a rate of 0.1% or less and 60 at 5%, not every larger count.
+- Without `--rate-from metrics` or `--live`, a collector that samples traces makes the counts wrong. The journeys cover a sampler that keeps one in ten successful spans, with and without the metrics, and no other sampler. [The design](design.md#production-sampling) explains why.

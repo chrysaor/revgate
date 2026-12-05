@@ -2,7 +2,7 @@
 
 This file lists the notable changes in each release. The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/), and the version numbers follow [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html).
 
-## Unreleased
+## 0.6.0 - 2026-12-06
 
 ### Added
 
@@ -11,6 +11,10 @@ This file lists the notable changes in each release. The format follows [Keep a 
 ### Changed
 
 - `action.yml` installs revgate 0.5.0 by default. `action/install.sh` pins the SHA-256 of each 0.5.0 archive, and the pins of 0.3.0 and 0.4.0 stay. The `action` job of CI runs the pinned 0.5.0 release.
+
+### Fixed
+
+- `docs/testing.md` again holds the test review before a release, which `CONTRIBUTING.md` links to, the excluded mutants, and the known limits, which a change of 0.5.0 removed by mistake.
 
 ## 0.5.0 - 2026-12-04
 
