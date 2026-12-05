@@ -319,7 +319,7 @@ The columns are `--max-delta-pp`. A test in `src/verdict.rs` computes the table 
 
 ## Compare in GitHub Actions
 
-The action of this repository installs revgate 0.5.0, checks the SHA-256 of the archive against a hash that the action holds, runs `compare`, and sets the verdict as outputs. Pin it to a commit SHA, which also pins the hashes. The step fails on every status but `pass`, after it sets the outputs, so a later step can read them with `continue-on-error: true`:
+The action of this repository installs revgate 0.6.0, checks the SHA-256 of the archive against a hash that the action holds, runs `compare`, and sets the verdict as outputs. Pin it to a commit SHA, which also pins the hashes. The step fails on every status but `pass`, after it sets the outputs, so a later step can read them with `continue-on-error: true`:
 
 ```yaml
 - id: revgate
