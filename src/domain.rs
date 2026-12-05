@@ -2026,6 +2026,31 @@ mod properties {
         }
 
         #[test]
+        fn parsing_agrees_with_a_count_of_the_days_since_1970(
+            (year, month, day) in (1678i64..=2261, 1i64..=12).prop_flat_map(|(year, month)| {
+                (Just(year), Just(month), 1..=days_in_month(year, month))
+            }),
+            (hour, minute, second, nanos) in (0i64..24, 0i64..60, 0i64..60, 0i64..1_000_000_000),
+            offset_minutes in -(23 * 60 + 59)..=(23 * 60 + 59i64),
+        ) {
+            let sign = if offset_minutes < 0 { '-' } else { '+' };
+            let text = format!(
+                "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{nanos:09}{sign}{:02}:{:02}",
+                offset_minutes.abs() / 60,
+                offset_minutes.abs() % 60,
+            );
+            let seconds = days_since_1970(year, month, day) * 86_400 + hour * 3600 + minute * 60 + second
+                - offset_minutes * 60;
+            let expected = i128::from(seconds) * 1_000_000_000 + i128::from(nanos);
+            prop_assert_eq!(
+                text.parse::<Timestamp>().ok().map(|time| i128::from(time.unix_nanos())),
+                Some(expected),
+                "{}",
+                text
+            );
+        }
+
+        #[test]
         fn parsing_any_text_never_panics(text in "\\PC{0,40}") {
             let _ = text.parse::<Timestamp>();
         }
@@ -2119,6 +2144,16 @@ mod properties {
                     })
             },
         )
+    }
+
+    fn days_since_1970(year: i64, month: i64, day: i64) -> i64 {
+        let days_in_year = |y: i64| (1..=12).map(|m| days_in_month(y, m)).sum::<i64>();
+        let years: i64 = if year >= 1970 {
+            (1970..year).map(days_in_year).sum()
+        } else {
+            -(year..1970).map(days_in_year).sum::<i64>()
+        };
+        years + (1..month).map(|m| days_in_month(year, m)).sum::<i64>() + day - 1
     }
 
     fn start_nanos() -> impl Strategy<Value = i64> {
