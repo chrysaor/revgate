@@ -1,6 +1,6 @@
 FROM gradle:9.2.1-jdk25-noble AS build
 WORKDIR /src
-RUN curl --fail --silent --show-error --location --output opentelemetry-javaagent.jar \
+RUN curl --fail --silent --show-error --location --retry 5 --retry-all-errors --retry-delay 5 --output opentelemetry-javaagent.jar \
 		https://repo1.maven.org/maven2/io/opentelemetry/javaagent/opentelemetry-javaagent/2.34.0/opentelemetry-javaagent-2.34.0.jar && \
 	echo 'da44154cea128257779c8a782b9651fd7c0c6aa177cd3810f9a867ac8509555d  opentelemetry-javaagent.jar' | sha256sum --check --strict
 COPY settings.gradle.kts build.gradle.kts ./

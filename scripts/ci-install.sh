@@ -40,7 +40,7 @@ fi
 
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
-curl --fail --silent --show-error --location --output "$work/download" "$url"
+curl --fail --silent --show-error --location --retry 5 --retry-all-errors --retry-delay 5 --output "$work/download" "$url"
 echo "$sha256  $work/download" | sha256sum --check --quiet
 if [ -n "$member" ]; then
 	tar -xzf "$work/download" -C "$work" "$member"
