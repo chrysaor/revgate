@@ -79,6 +79,16 @@ fn compare(args: &CompareArgs) -> Report {
             args.store.attributes(),
         )
     };
+    let mut unsettled = Vec::new();
+    let mut record = |counts: &Vec<revgate::domain::CountedRequests>| {
+        unsettled = args
+            .routes
+            .as_slice()
+            .iter()
+            .filter(|route| counts.iter().any(|c| !c.settled && &c.route == *route))
+            .cloned()
+            .collect();
+    };
     let (polled, window) = match sample {
         Sample::Run(run_id) => {
             let client = open(&args.store);
@@ -95,7 +105,9 @@ fn compare(args: &CompareArgs) -> Report {
                     let metrics = metrics();
                     store::poll_counted(
                         client.as_ref(),
-                        |query, timeout| metrics.request_counts(query, timeout),
+                        |query, timeout| {
+                            metrics.request_counts(query, timeout).inspect(&mut record)
+                        },
                         &query,
                         args.expected_per_revision,
                         timeout,
@@ -135,7 +147,7 @@ fn compare(args: &CompareArgs) -> Report {
                 let metrics = metrics();
                 store::poll_live(
                     |query, timeout| metrics.live_spans(query, timeout),
-                    |query, timeout| metrics.live_counts(query, timeout),
+                    |query, timeout| metrics.live_counts(query, timeout).inspect(&mut record),
                     &query,
                     args.expected_per_revision,
                     timeout,
@@ -158,11 +170,13 @@ fn compare(args: &CompareArgs) -> Report {
                 args.max_delta_pp,
                 args.max_p95_increase_pct,
                 revgate::verdict::Policy {
+                    incomplete_probes: false,
                     strict: args.strict,
                     ceiling: args.ceiling,
                     both: args.ceiling_scope.as_deref() == Some("both"),
                 },
             )
+            .with_unsettled(&unsettled)
             .with_cluster(cluster);
             if let (Some(window), Some(coverage)) = (window, coverage) {
                 return judged.prometheus(coverage).live(window);
@@ -292,6 +306,7 @@ fn gate(args: &GateArgs) -> Report {
             args.max_p95_increase_pct,
             revgate::verdict::Policy {
                 strict: args.strict,
+                incomplete_probes: !tally.is_complete(),
                 ..Default::default()
             },
         )

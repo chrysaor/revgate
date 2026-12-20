@@ -2584,6 +2584,26 @@ mod metrics {
     }
 
     #[test]
+    fn tagged_unsettled_counts_never_pass() {
+        let imbh = store(vec![sampled_spans(), counts(0)]);
+        let mut args = with(
+            with(metrics_args(&imbh.url), "--timeout", "500ms"),
+            "--max-delta-pp",
+            "20",
+        );
+        for ceiling in [false, true] {
+            if ceiling {
+                args.extend(["--max-5xx-pct", "20"].map(String::from));
+            }
+            let output = run(&args);
+            assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
+            let report = json_stdout(&output);
+            assert_eq!(report["metrics_settled"], false);
+            assert!(report["delta_pp"].is_number());
+        }
+    }
+
+    #[test]
     fn counts_that_have_not_reached_the_end_of_the_run_are_polled_again() {
         let imbh = store(vec![sampled_spans(), counts(0), sampled_spans(), counts(1)]);
 
@@ -2815,6 +2835,26 @@ mod live {
         assert_eq!(report["reason"], "insufficient_spans");
         assert_eq!(report["candidate"], tally(CANDIDATE, 1000, 30));
         assert_eq!(imbh.request_count(), 2);
+    }
+
+    #[test]
+    fn live_unsettled_counts_never_pass() {
+        let imbh = store(vec![failed_spans(), counts(0)]);
+        let mut args = with(
+            with(live_args(&imbh.url), "--timeout", "500ms"),
+            "--max-delta-pp",
+            "20",
+        );
+        for ceiling in [false, true] {
+            if ceiling {
+                args.extend(["--max-5xx-pct", "20"].map(String::from));
+            }
+            let output = run(&args);
+            assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
+            let report = json_stdout(&output);
+            assert_eq!(report["metrics_settled"], false);
+            assert!(report["delta_pp"].is_number());
+        }
     }
 
     #[test]
