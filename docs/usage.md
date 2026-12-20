@@ -290,10 +290,10 @@ revgate compare --namespace shop --deployment checkout \
 
 - `--live` takes `1s` to `24h` and replaces `--run-id`. `--until` takes an RFC 3339 time with an offset, such as `2026-12-05T10:00:00+09:00`, and must not be in the future. A second run with the same `--until` judges the same window.
 - `--expected-per-revision` is the fewest requests that each revision must have served in the window. A canary with fewer is `inconclusive`, and `compare` does not wait for more, because the window is fixed.
-- `compare` waits until every series has a metric export after the end of the window. A Pod that stopped in the window never exports again, so `compare` judges at `--timeout`. Give it at least two export intervals.
+- `compare` waits until every series has a metric export after the end of the window. If an IMBH series never reaches the end of the window, `metrics_settled: false` blocks promotion at timeout. Give it at least two export intervals.
 - The evidence is the failed candidate spans that started in the window, so a regression still names traces when the collector kept them.
 - The report adds `"rate_from": "metrics"` and `live` with `start` and `end`, and the text adds the line `window`.
-- `--max-p95-increase-pct`, `--store clickhouse`, and `--store tempo` are argument errors with `--live`. `--cluster` picks the revisions of the rollout in progress, as without `--live`.
+- `--live` rejects `--max-p95-increase-pct` and `--store tempo`. For other live sources, see [Prometheus snapshots](#aligned-prometheus-counters) and [ClickHouse snapshots](#aligned-clickhouse-counters). ClickHouse requires an explicit `--clickhouse-metrics-table`. `--cluster` picks the revisions of the rollout in progress, as without `--live`.
 
 [The design](design.md#live-traffic) explains each choice.
 

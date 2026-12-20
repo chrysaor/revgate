@@ -878,8 +878,7 @@ impl Command {
             && args.prometheus_url.is_none()
             && (args.baseline_pods.is_some()
                 || args.candidate_pods.is_some()
-                || args.deadline_ms.is_some()
-                || args.min_within_pct.is_some())
+                || args.deadline_ms.is_some())
         {
             return Err(conflict(
                 "pod sets and deadlines need an aligned metrics source",

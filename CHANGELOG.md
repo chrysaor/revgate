@@ -4,7 +4,7 @@ This file lists the notable changes in each release. The format follows [Keep a 
 
 ## Unreleased
 
-## 0.7.0 - 2026-12-20
+## 0.7.0 - 2026-12-21
 
 ### Added
 
