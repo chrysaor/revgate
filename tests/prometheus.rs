@@ -713,3 +713,20 @@ fn incomplete_metric_windows_do_not_suggest_trace_diagnostics() {
         assert!(!text.contains("revgate doctor"), "{text}");
     }
 }
+
+#[test]
+fn reject_each_misaligned_window_component_before_querying() {
+    let server = FakeImbh::serving(vec![]);
+    for clickhouse in [false, true] {
+        for (flag, value) in [("--until", "2026-01-01T00:00:01Z"), ("--live", "901s")] {
+            let mut args = source_args(&server, &[], clickhouse);
+            let index = args.iter().position(|arg| arg == flag).unwrap();
+            args[index + 1] = value.into();
+            let output = run_with_env(&args, &[]);
+            let error = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(2), "{error}");
+            assert!(error.contains("whole-minute"), "{error}");
+        }
+    }
+    assert_eq!(server.request_count(), 0);
+}
