@@ -1,6 +1,7 @@
 use std::cmp::Ordering;
 use std::num::NonZeroU64;
 
+use crate::domain::Percentage;
 use crate::domain::{
     Durations, HttpStatus, MaxDeltaPp, MaxP95IncreasePct, RevisionTally, Route, RouteObservation,
     ServerSpan, TraceId,
@@ -121,6 +122,56 @@ impl Latency {
 pub enum Check {
     Http5xxRate,
     P95Latency,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Policy {
+    pub ceiling: Option<Percentage>,
+    pub both: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct Assessment {
+    pub kind: Kind,
+    pub relative: Kind,
+    pub ceiling_pct: Option<f64>,
+    pub baseline: &'static str,
+    pub candidate: &'static str,
+}
+
+impl Policy {
+    pub fn assess(self, route: &RouteVerdict, floor: NonZeroU64) -> Option<Assessment> {
+        let limit = self.ceiling?;
+        let check = |t: &RevisionTally, breach| {
+            if !t.is_sufficient(floor) {
+                "insufficient"
+            } else if limit.compare(t.http_5xx, t.observed).is_gt() {
+                breach
+            } else {
+                "within_ceiling"
+            }
+        };
+        let baseline = if self.both {
+            check(&route.baseline, "unhealthy_baseline")
+        } else {
+            "unchecked"
+        };
+        let candidate = check(&route.candidate, "above_ceiling");
+        let mut kind = route.kind();
+        if baseline == "unhealthy_baseline" {
+            kind = kind.max(Kind::Inconclusive);
+        }
+        if candidate == "above_ceiling" && route.verdict.kind() != Kind::Inconclusive {
+            kind = Kind::Regression;
+        }
+        Some(Assessment {
+            kind,
+            relative: route.verdict.kind(),
+            ceiling_pct: Some(limit.value()),
+            baseline,
+            candidate,
+        })
+    }
 }
 
 /// The verdict of one route and the counts and evidence that it rests on. `verdict` judges
@@ -498,6 +549,61 @@ mod tests {
             revision: revision.parse().unwrap(),
             observed,
             http_5xx,
+        }
+    }
+
+    #[test]
+    fn inclusive_ceiling_and_delta() {
+        for bad in ["-1", "101", "NaN", "inf", "1.", "100.000000001"] {
+            assert!(bad.parse::<Percentage>().is_err());
+        }
+        for (limit, f) in [("0", 0), ("100", u64::MAX)] {
+            assert!(
+                limit
+                    .parse::<Percentage>()
+                    .unwrap()
+                    .compare(f, u64::MAX)
+                    .is_eq()
+            );
+        }
+        let floor = NonZeroU64::new(10000).unwrap();
+        for (b, c, n, want) in [
+            (5, 10, 10000, Kind::Pass),
+            (5, 11, 10000, Kind::Regression),
+            (9, 11, 10000, Kind::Regression),
+            (0, 6, 10000, Kind::Regression),
+            (200, 200, 10000, Kind::Regression),
+            (200, 1, 10000, Kind::Inconclusive),
+            (0, 0, 9999, Kind::Inconclusive),
+        ] {
+            let baseline = tally("base", 10000, b);
+            let candidate = tally("cand", n, c);
+            let verdict = judge(&baseline, &candidate, floor, "0.05".parse().unwrap());
+            let route = RouteVerdict {
+                route: "GET /a".parse().unwrap(),
+                baseline,
+                candidate,
+                verdict,
+                latency: None,
+                evidence: vec![],
+            };
+            let policy = Policy {
+                ceiling: Some("0.1".parse().unwrap()),
+                both: true,
+            };
+            assert_eq!(policy.assess(&route, floor).unwrap().kind, want);
+            if b == 200 && c == 1 {
+                assert_eq!(
+                    Policy {
+                        both: false,
+                        ..policy
+                    }
+                    .assess(&route, floor)
+                    .unwrap()
+                    .kind,
+                    Kind::Pass
+                );
+            }
         }
     }
 

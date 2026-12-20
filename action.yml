@@ -29,6 +29,12 @@ inputs:
     description: Largest allowed increase of the 5xx rate, in percentage points. Empty leaves the default of compare, 5.
     required: false
     default: ""
+  max-5xx-pct:
+    description: Inclusive per-route error percentage ceiling. Requires a compatible binary.
+    required: false
+  ceiling-scope:
+    description: candidate or both.
+    required: false
   timeout:
     description: Time limit of compare, such as 30s or 2m. Empty leaves the default of compare, 30s.
     required: false
@@ -85,5 +91,7 @@ runs:
         REVGATE_ACTION_CANDIDATE: ${{ inputs.candidate }}
         REVGATE_ACTION_EXPECTED_PER_REVISION: ${{ inputs.expected-per-revision }}
         REVGATE_ACTION_MAX_DELTA_PP: ${{ inputs.max-delta-pp }}
+        REVGATE_ACTION_MAX_5XX_PCT: ${{ inputs.max-5xx-pct }}
+        REVGATE_ACTION_CEILING_SCOPE: ${{ inputs.ceiling-scope }}
         REVGATE_ACTION_TIMEOUT: ${{ inputs.timeout }}
       run: python3 -I "$GITHUB_ACTION_PATH/action/compare.py"

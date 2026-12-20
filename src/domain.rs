@@ -351,6 +351,31 @@ impl<U: AllowanceUnit> FromStr for Allowance<U> {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct Percentage(MaxDeltaPp);
+
+impl FromStr for Percentage {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        let invalid = || "expected a decimal percentage from 0 to 100".to_owned();
+        let value = s.parse::<MaxDeltaPp>().map_err(|_| invalid())?;
+        if value.mantissa() > 100 * 10u64.pow(value.fraction_digits()) {
+            return Err(invalid());
+        }
+        Ok(Self(value))
+    }
+}
+
+impl Percentage {
+    pub fn compare(self, part: u64, total: u64) -> std::cmp::Ordering {
+        (u128::from(part) * 10u128.pow(2 + self.0.fraction_digits()))
+            .cmp(&(u128::from(total) * u128::from(self.0.mantissa())))
+    }
+    pub fn value(self) -> f64 {
+        self.0.nearest_f64()
+    }
+}
+
 /// An HTTP response status code, from 100 to 599.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HttpStatus(u16);

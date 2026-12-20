@@ -2584,6 +2584,30 @@ mod metrics {
     }
 
     #[test]
+    fn tagged_unsettled_counts_never_pass() {
+        for ceiling in [false, true] {
+            let imbh = store(vec![sampled_spans(), counts(0)]);
+            let mut args = with(
+                with(
+                    with(metrics_args(&imbh.url), "--timeout", "2s"),
+                    "--poll-interval",
+                    "3s",
+                ),
+                "--max-delta-pp",
+                "20",
+            );
+            if ceiling {
+                args.extend(["--max-5xx-pct", "20"].map(String::from));
+            }
+            let output = run(&args);
+            assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
+            let report = json_stdout(&output);
+            assert_eq!(report["metrics_settled"], false);
+            assert!(report["delta_pp"].is_number());
+        }
+    }
+
+    #[test]
     fn counts_that_have_not_reached_the_end_of_the_run_are_polled_again() {
         let imbh = store(vec![sampled_spans(), counts(0), sampled_spans(), counts(1)]);
 
@@ -2749,6 +2773,16 @@ mod live {
     }
 
     #[test]
+    fn live_ceiling_is_independent_of_delta() {
+        let imbh = store(vec![failed_spans(), counts(1)]);
+        let mut args = with(live_args(&imbh.url), "--max-delta-pp", "5");
+        args.extend(["--max-5xx-pct", "2"].map(String::from));
+        let output = run(&args);
+        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(json_stdout(&output)["policy"]["relative"], "pass");
+    }
+
+    #[test]
     fn live_traffic_is_judged_from_the_metrics_of_the_window_without_a_run_id() {
         let imbh = store(vec![failed_spans(), counts(1)]);
 
@@ -2805,6 +2839,77 @@ mod live {
         assert_eq!(report["reason"], "insufficient_spans");
         assert_eq!(report["candidate"], tally(CANDIDATE, 1000, 30));
         assert_eq!(imbh.request_count(), 2);
+    }
+
+    #[test]
+    fn mutation_unsettled_is_scoped_to_the_incomplete_route() {
+        for multiple in [false, true] {
+            for format in ["json", "text"] {
+                let mut rows = counts(0);
+                if multiple {
+                    rows.extend(counts(1).into_iter().map(|mut row| {
+                        row["route"] = json!("POST /cart");
+                        row
+                    }));
+                }
+                let imbh = store(vec![vec![], rows]);
+                let mut args = with(
+                    with(
+                        with(live_args(&imbh.url), "--poll-interval", "11s"),
+                        "--max-delta-pp",
+                        "20",
+                    ),
+                    "--output",
+                    format,
+                );
+                if multiple {
+                    args.extend(["--route", "POST /cart"].map(String::from));
+                }
+                let out = run(&args);
+                assert_eq!(out.status.code(), Some(3), "{}", stderr(&out));
+                if format == "text" {
+                    let text = common::text_stdout(&out);
+                    assert!(
+                        text.contains(if multiple {
+                            "some metric windows are incomplete"
+                        } else {
+                            "metrics did not reach the end of the window"
+                        }),
+                        "{text}"
+                    );
+                } else if multiple {
+                    let report = json_stdout(&out);
+                    assert_eq!(report["routes"][0]["metrics_settled"], false);
+                    assert_eq!(report["routes"][0]["status"], "inconclusive");
+                    assert_eq!(report["routes"][1]["status"], "pass");
+                    assert!(report["routes"][1].get("metrics_settled").is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn live_unsettled_counts_never_pass() {
+        for ceiling in [false, true] {
+            let imbh = store(vec![failed_spans(), counts(0)]);
+            let mut args = with(
+                with(
+                    with(live_args(&imbh.url), "--timeout", "2s"),
+                    "--poll-interval",
+                    "3s",
+                ),
+                "--max-delta-pp",
+                "20",
+            );
+            if ceiling {
+                args.extend(["--max-5xx-pct", "20"].map(String::from));
+            }
+            let output = run(&args);
+            assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
+            let report = json_stdout(&output);
+            assert_eq!(report["metrics_settled"], false);
+            assert!(report["delta_pp"].is_number());
+        }
     }
 
     #[test]
@@ -2973,4 +3078,26 @@ mod live {
             refused(&args, "--live needs --store imbh");
         }
     }
+}
+
+#[test]
+fn ceiling_blocks_equal_unhealthy_revisions() {
+    let mut spans = rows(BASELINE, 100, |i| i < 2);
+    spans.extend(rows(CANDIDATE, 100, |i| i < 2));
+    let imbh = FakeImbh::serving(spans);
+    let mut args = base_args(Some(&imbh.url));
+    assert_eq!(run(&args).status.code(), Some(0));
+    args.extend(["--max-5xx-pct", "0.1", "--ceiling-scope", "both"].map(String::from));
+    let output = run(&args);
+    assert_eq!(output.status.code(), Some(1));
+    let report = json_stdout(&output);
+    assert_eq!(report["policy"]["relative"], "pass");
+    assert_eq!(report["policy"]["baseline"], "unhealthy_baseline");
+    assert_eq!(report["policy"]["candidate"], "above_ceiling");
+    let text = run(&with(args, "--output", "text"));
+    assert!(
+        String::from_utf8(text.stdout)
+            .unwrap()
+            .contains("unhealthy_baseline")
+    );
 }

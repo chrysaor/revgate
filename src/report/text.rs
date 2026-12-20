@@ -369,6 +369,8 @@ fn evidence_rows(evidence: &[EvidenceOutput]) -> Vec<Vec<Cell>> {
 /// What the text of one verdict shows: the verdict of a route, its counts, and the values
 /// of the run.
 struct Judged<'a> {
+    metrics_settled: Option<bool>,
+    policy: Option<&'a super::PolicyOutput>,
     status: Status,
     expected_per_revision: u64,
     max_delta_pp: f64,
@@ -436,12 +438,14 @@ fn compare(page: &mut Page, output: &CompareOutput) {
             status: output.status,
             expected_per_revision: output.expected_per_revision,
             max_delta_pp: output.max_delta_pp,
+            metrics_settled: output.metrics_settled,
             baseline: &output.baseline,
             candidate: &output.candidate,
             delta_pp: output.delta_pp,
             resolution: output.resolution.as_ref(),
             max_p95_increase_pct: output.max_p95_increase_pct,
             latency: output.latency.as_ref(),
+            policy: output.policy.as_deref(),
             evidence: &output.evidence,
             cluster: output.cluster.as_deref(),
             gate: output.gate.as_deref(),
@@ -539,6 +543,10 @@ fn latency_summary(status: Status, checks: &LatencyChecks) -> String {
 
 fn judged(page: &mut Page, output: &Judged<'_>) {
     let summary = match (output.status, output.delta_pp, output.latency) {
+        _ if output.metrics_settled == Some(false) => {
+            "metrics did not reach the end of the window".to_owned()
+        }
+        _ if output.policy.is_some() => "per-route checks".to_owned(),
         (status, _, Some(checks)) => latency_summary(status, checks),
         (Status::Regression, _, _) => {
             "the 5xx rate of the candidate rose by more than the allowance".to_owned()
@@ -582,6 +590,18 @@ fn judged(page: &mut Page, output: &Judged<'_>) {
     );
     page.blank();
     let mut facts = Vec::new();
+    if let Some(p) = output.policy {
+        facts.push(vec![left("relative"), left(format!("{:?}", p.relative))]);
+        if let Some(limit) = p.ceiling_pct {
+            facts.push(vec![
+                left("5xx ceiling"),
+                left(format!(
+                    "{limit}% baseline {} candidate {}",
+                    p.baseline, p.candidate
+                )),
+            ]);
+        }
+    }
     if let Some(delta) = output.delta_pp {
         facts.push(vec![
             left("difference"),
@@ -677,6 +697,16 @@ fn routes(page: &mut Page, output: &RoutesOutput) {
     let judged_latency = output.max_p95_increase_pct.is_some();
     let unit = Counted::of(output.rate_from, false).unit();
     let summary = match (output.status, judged_latency) {
+        _ if output
+            .routes
+            .iter()
+            .any(|r| r.metrics_settled == Some(false)) =>
+        {
+            "some metric windows are incomplete".to_owned()
+        }
+        _ if output.routes.iter().any(|r| r.policy.is_some()) => {
+            format!("combined checks across {total} routes")
+        }
         (Status::Regression, false) => format!(
             "the 5xx rate of the candidate rose by more than the allowance on {worst} of {total} routes"
         ),
@@ -751,12 +781,14 @@ fn routes(page: &mut Page, output: &RoutesOutput) {
                 status: route.status,
                 expected_per_revision: output.expected_per_revision,
                 max_delta_pp: output.max_delta_pp,
+                metrics_settled: route.metrics_settled,
                 baseline: &route.baseline,
                 candidate: &route.candidate,
                 delta_pp: route.delta_pp,
                 resolution: route.resolution.as_ref(),
                 max_p95_increase_pct: output.max_p95_increase_pct,
                 latency: route.latency.as_ref(),
+                policy: route.policy.as_deref(),
                 evidence: &route.evidence,
                 cluster: None,
                 gate: None,
@@ -1523,6 +1555,51 @@ mod tests {
             baseline: tally(OLDER, 200, 2),
             candidate,
             evidence: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn mutation_ceiling_is_compare_only_for_one_or_many_routes() {
+        use crate::domain::{GateAction, Percentage};
+        use crate::verdict::Policy;
+        let ceiling = "99.99".parse::<Percentage>().unwrap();
+        assert_eq!(ceiling.value(), 99.99);
+        let floor = NonZeroU64::new(100).unwrap();
+        let routes: Vec<_> = ["GET /a", "POST /b"]
+            .into_iter()
+            .map(|name| {
+                let candidate = tally(NEWER, 200, 0);
+                let verdict = crate::verdict::judge(
+                    &tally(OLDER, 200, 2),
+                    &candidate,
+                    floor,
+                    "15".parse().unwrap(),
+                );
+                route_verdict(name, verdict, candidate)
+            })
+            .collect();
+        for len in [1, 2] {
+            let output = report::compare_with_policy(
+                &routes[..len],
+                floor,
+                "15".parse().unwrap(),
+                None,
+                Policy {
+                    ceiling: Some(ceiling),
+                    ..Policy::default()
+                },
+            );
+            assert_eq!(output.status, Status::Pass);
+            assert_eq!(output.gate_action(), GateAction::Nothing);
+            let text = render(&output, &rerun(), false);
+            assert!(
+                text.contains(if len == 1 {
+                    "per-route checks"
+                } else {
+                    "combined checks across 2 routes"
+                }),
+                "{text}"
+            );
         }
     }
 
