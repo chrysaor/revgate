@@ -1988,9 +1988,14 @@ mod several_routes {
         args
     }
 
-    fn alone(route: &str, spans: Vec<Value>, timeout: &str) -> Value {
+    fn snapshot(url: &str, routes: &[&str]) -> Output {
+        run(&with(args(url, routes), "--poll-interval", "11s"))
+    }
+
+    fn alone(route: &str, spans: Vec<Value>) -> Value {
         let imbh = FakeImbh::serving(spans);
-        let output = run(&with(args(&imbh.url, &[route]), "--timeout", timeout));
+        let output = snapshot(&imbh.url, &[route]);
+        assert_eq!(imbh.request_count(), 1);
         let mut report = json_stdout(&output);
         let object = report.as_object_mut().unwrap();
         for key in ["schema_version", "expected_per_revision", "max_delta_pp"] {
@@ -2019,8 +2024,8 @@ mod several_routes {
                 )),
             "{report}"
         );
-        assert_eq!(report["routes"][0], alone(ROUTE, checkout_pass(), "10s"));
-        assert_eq!(report["routes"][1], alone(CART, cart_regression(), "10s"));
+        assert_eq!(report["routes"][0], alone(ROUTE, checkout_pass()));
+        assert_eq!(report["routes"][1], alone(CART, cart_regression()));
         assert_eq!(report["routes"][1]["status"], "regression");
         assert_eq!(report["routes"].as_array().unwrap().len(), 2);
         assert_eq!(imbh.request_count(), 1);
@@ -2063,13 +2068,16 @@ mod several_routes {
         spans.extend(cart_short());
         let imbh = FakeImbh::serving(spans);
 
-        let output = run(&with(args(&imbh.url, &[ROUTE, CART]), "--timeout", "1s"));
+        let output = snapshot(&imbh.url, &[ROUTE, CART]);
 
         assert_eq!(output.status.code(), Some(3));
         let report = json_stdout(&output);
         assert_eq!(report["status"], "inconclusive");
-        assert_eq!(report["routes"][0], alone(ROUTE, checkout_pass(), "1s"));
-        assert_eq!(report["routes"][1], alone(CART, cart_short(), "1s"));
+        assert_eq!(imbh.request_count(), 1);
+        assert_eq!(report["routes"][0], alone(ROUTE, checkout_pass()));
+        assert_eq!(report["routes"][1], alone(CART, cart_short()));
+        assert_eq!(report["routes"][0]["status"], "pass");
+        assert_eq!(report["routes"][1]["candidate"]["observed"], 80);
         assert_eq!(report["routes"][1]["reason"], "insufficient_spans");
     }
 
@@ -2842,6 +2850,53 @@ mod live {
     }
 
     #[test]
+    fn mutation_unsettled_is_scoped_to_the_incomplete_route() {
+        for multiple in [false, true] {
+            for format in ["json", "text"] {
+                let mut rows = counts(0);
+                if multiple {
+                    rows.extend(counts(1).into_iter().map(|mut row| {
+                        row["route"] = json!("POST /cart");
+                        row
+                    }));
+                }
+                let imbh = store(vec![vec![], rows]);
+                let mut args = with(
+                    with(
+                        with(live_args(&imbh.url), "--poll-interval", "11s"),
+                        "--max-delta-pp",
+                        "20",
+                    ),
+                    "--output",
+                    format,
+                );
+                if multiple {
+                    args.extend(["--route", "POST /cart"].map(String::from));
+                }
+                let out = run(&args);
+                assert_eq!(out.status.code(), Some(3), "{}", stderr(&out));
+                if format == "text" {
+                    let text = common::text_stdout(&out);
+                    assert!(
+                        text.contains(if multiple {
+                            "some metric windows are incomplete"
+                        } else {
+                            "metrics did not reach the end of the window"
+                        }),
+                        "{text}"
+                    );
+                } else if multiple {
+                    let report = json_stdout(&out);
+                    assert_eq!(report["routes"][0]["metrics_settled"], false);
+                    assert_eq!(report["routes"][0]["status"], "inconclusive");
+                    assert_eq!(report["routes"][1]["status"], "pass");
+                    assert!(report["routes"][1].get("metrics_settled").is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn live_unsettled_counts_never_pass() {
         for ceiling in [false, true] {
             let imbh = store(vec![failed_spans(), counts(0)]);
@@ -2949,6 +3004,32 @@ mod live {
             "{message}: {}",
             stderr(&output)
         );
+    }
+
+    #[test]
+    fn imbh_live_rejects_replica_and_deadline_options_before_querying() {
+        let imbh = FakeImbh::serving(vec![]);
+        for flags in [
+            vec!["--baseline-pods", "a"],
+            vec!["--candidate-pods", "b"],
+            vec!["--deadline-ms", "2000", "--min-within-pct", "99"],
+        ] {
+            let mut args = live_args(&imbh.url);
+            args.extend(flags.into_iter().map(String::from));
+            refused(
+                &args,
+                "pod sets and deadlines need an aligned metrics source",
+            );
+        }
+        for (flag, value, required) in [
+            ("--deadline-ms", "2000", "--min-within-pct"),
+            ("--min-within-pct", "99", "--deadline-ms"),
+        ] {
+            let mut args = live_args(&imbh.url);
+            args.extend([flag, value].map(String::from));
+            refused(&args, required);
+        }
+        assert_eq!(imbh.request_count(), 0);
     }
 
     #[test]
