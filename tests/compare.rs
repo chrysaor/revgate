@@ -2585,13 +2585,17 @@ mod metrics {
 
     #[test]
     fn tagged_unsettled_counts_never_pass() {
-        let imbh = store(vec![sampled_spans(), counts(0)]);
-        let mut args = with(
-            with(metrics_args(&imbh.url), "--timeout", "500ms"),
-            "--max-delta-pp",
-            "20",
-        );
         for ceiling in [false, true] {
+            let imbh = store(vec![sampled_spans(), counts(0)]);
+            let mut args = with(
+                with(
+                    with(metrics_args(&imbh.url), "--timeout", "2s"),
+                    "--poll-interval",
+                    "3s",
+                ),
+                "--max-delta-pp",
+                "20",
+            );
             if ceiling {
                 args.extend(["--max-5xx-pct", "20"].map(String::from));
             }
@@ -2839,13 +2843,17 @@ mod live {
 
     #[test]
     fn live_unsettled_counts_never_pass() {
-        let imbh = store(vec![failed_spans(), counts(0)]);
-        let mut args = with(
-            with(live_args(&imbh.url), "--timeout", "500ms"),
-            "--max-delta-pp",
-            "20",
-        );
         for ceiling in [false, true] {
+            let imbh = store(vec![failed_spans(), counts(0)]);
+            let mut args = with(
+                with(
+                    with(live_args(&imbh.url), "--timeout", "2s"),
+                    "--poll-interval",
+                    "3s",
+                ),
+                "--max-delta-pp",
+                "20",
+            );
             if ceiling {
                 args.extend(["--max-5xx-pct", "20"].map(String::from));
             }
