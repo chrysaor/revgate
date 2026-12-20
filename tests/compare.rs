@@ -2842,6 +2842,53 @@ mod live {
     }
 
     #[test]
+    fn mutation_unsettled_is_scoped_to_the_incomplete_route() {
+        for multiple in [false, true] {
+            for format in ["json", "text"] {
+                let mut rows = counts(0);
+                if multiple {
+                    rows.extend(counts(1).into_iter().map(|mut row| {
+                        row["route"] = json!("POST /cart");
+                        row
+                    }));
+                }
+                let imbh = store(vec![vec![], rows]);
+                let mut args = with(
+                    with(
+                        with(live_args(&imbh.url), "--poll-interval", "11s"),
+                        "--max-delta-pp",
+                        "20",
+                    ),
+                    "--output",
+                    format,
+                );
+                if multiple {
+                    args.extend(["--route", "POST /cart"].map(String::from));
+                }
+                let out = run(&args);
+                assert_eq!(out.status.code(), Some(3), "{}", stderr(&out));
+                if format == "text" {
+                    let text = common::text_stdout(&out);
+                    assert!(
+                        text.contains(if multiple {
+                            "some metric windows are incomplete"
+                        } else {
+                            "metrics did not reach the end of the window"
+                        }),
+                        "{text}"
+                    );
+                } else if multiple {
+                    let report = json_stdout(&out);
+                    assert_eq!(report["routes"][0]["metrics_settled"], false);
+                    assert_eq!(report["routes"][0]["status"], "inconclusive");
+                    assert_eq!(report["routes"][1]["status"], "pass");
+                    assert!(report["routes"][1].get("metrics_settled").is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn live_unsettled_counts_never_pass() {
         for ceiling in [false, true] {
             let imbh = store(vec![failed_spans(), counts(0)]);
