@@ -7,6 +7,7 @@ cargo fmt --check
 scripts/check-no-comments.sh
 scripts/check-architecture.sh
 python3 -I scripts/check-kind.py
+python3 -I scripts/check-mutation-plan.py
 cargo clippy --all-targets --locked -- --deny warnings
 cargo test --locked
 python3 -I scripts/check-action.py target/debug/revgate
