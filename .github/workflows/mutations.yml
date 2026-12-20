@@ -1,0 +1,89 @@
+name: Mutation tests
+
+on:
+  schedule:
+    - cron: "0 17 * * *"
+  workflow_call:
+    inputs:
+      base:
+        type: string
+        default: ""
+      branch:
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      mode: ${{ steps.diff.outputs.mode }}
+      shards: ${{ steps.diff.outputs.shards }}
+      count: ${{ steps.diff.outputs.count }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - id: diff
+        env:
+          BASE: ${{ inputs.base }}
+          HEAD_BRANCH: ${{ inputs.branch }}
+        run: |
+          python3 -I scripts/mutation-plan.py "$BASE" "$HEAD_BRANCH" >>"$GITHUB_OUTPUT"
+
+  shard:
+    needs: plan
+    if: ${{ needs.plan.outputs.mode != 'none' }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.plan.outputs.shards) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - run: rustup toolchain install stable --profile minimal
+      - run: scripts/ci-install.sh cargo-mutants
+      - name: Run mutation shard
+        env:
+          SHARD: ${{ matrix.shard }}
+          COUNT: ${{ needs.plan.outputs.count }}
+          MODE: ${{ needs.plan.outputs.mode }}
+          BASE: ${{ inputs.base }}
+        run: |
+          set -- --sharding round-robin --shard "$SHARD/$COUNT"
+          case "$MODE" in
+            diff)
+              patch="$RUNNER_TEMP/mutations.diff"
+              git diff --no-renames --no-color "$BASE"...HEAD -- src >"$patch"
+              test -s "$patch"
+              set -- "$@" --in-diff "$patch"
+              ;;
+            full) ;;
+            *) exit 1 ;;
+          esac
+          scripts/mutants.sh "$@"
+
+  result:
+    if: ${{ always() }}
+    needs: [plan, shard]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify the selected mutation checks
+        env:
+          PLAN: ${{ needs.plan.result }}
+          MODE: ${{ needs.plan.outputs.mode }}
+          RESULT: ${{ needs.shard.result }}
+          BASE: ${{ inputs.base }}
+        run: |
+          test "$PLAN" = success
+          if [ -z "$BASE" ]; then test "$MODE" = full; fi
+          case "$MODE/$RESULT" in
+            full/success|diff/success|none/skipped) ;;
+            *) exit 1 ;;
+          esac
