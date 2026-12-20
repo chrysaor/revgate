@@ -17,6 +17,8 @@ FLAGS = [
     ("CANDIDATE", "--candidate"),
     ("EXPECTED_PER_REVISION", "--expected-per-revision"),
     ("MAX_DELTA_PP", "--max-delta-pp"),
+    ("MAX_5XX_PCT", "--max-5xx-pct"),
+    ("CEILING_SCOPE", "--ceiling-scope"),
     ("TIMEOUT", "--timeout"),
 ]
 

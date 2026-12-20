@@ -2749,6 +2749,16 @@ mod live {
     }
 
     #[test]
+    fn live_ceiling_is_independent_of_delta() {
+        let imbh = store(vec![failed_spans(), counts(1)]);
+        let mut args = with(live_args(&imbh.url), "--max-delta-pp", "5");
+        args.extend(["--max-5xx-pct", "2"].map(String::from));
+        let output = run(&args);
+        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(json_stdout(&output)["policy"]["relative"], "pass");
+    }
+
+    #[test]
     fn live_traffic_is_judged_from_the_metrics_of_the_window_without_a_run_id() {
         let imbh = store(vec![failed_spans(), counts(1)]);
 
@@ -2973,4 +2983,26 @@ mod live {
             refused(&args, "--live needs --store imbh");
         }
     }
+}
+
+#[test]
+fn ceiling_blocks_equal_unhealthy_revisions() {
+    let mut spans = rows(BASELINE, 100, |i| i < 2);
+    spans.extend(rows(CANDIDATE, 100, |i| i < 2));
+    let imbh = FakeImbh::serving(spans);
+    let mut args = base_args(Some(&imbh.url));
+    assert_eq!(run(&args).status.code(), Some(0));
+    args.extend(["--max-5xx-pct", "0.1", "--ceiling-scope", "both"].map(String::from));
+    let output = run(&args);
+    assert_eq!(output.status.code(), Some(1));
+    let report = json_stdout(&output);
+    assert_eq!(report["policy"]["relative"], "pass");
+    assert_eq!(report["policy"]["baseline"], "unhealthy_baseline");
+    assert_eq!(report["policy"]["candidate"], "above_ceiling");
+    let text = run(&with(args, "--output", "text"));
+    assert!(
+        String::from_utf8(text.stdout)
+            .unwrap()
+            .contains("unhealthy_baseline")
+    );
 }

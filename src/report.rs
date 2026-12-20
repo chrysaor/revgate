@@ -150,6 +150,25 @@ struct LatencyChecks {
 }
 
 #[derive(Debug, Serialize)]
+struct PolicyOutput {
+    relative: Status,
+    ceiling_pct: Option<f64>,
+    baseline: &'static str,
+    candidate: &'static str,
+}
+
+impl From<crate::verdict::Assessment> for PolicyOutput {
+    fn from(a: crate::verdict::Assessment) -> Self {
+        Self {
+            relative: kind_status(a.relative),
+            ceiling_pct: a.ceiling_pct,
+            baseline: a.baseline,
+            candidate: a.candidate,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
 pub struct CompareOutput {
     schema_version: u32,
     status: Status,
@@ -167,6 +186,8 @@ pub struct CompareOutput {
     resolution: Option<ResolutionOutput>,
     #[serde(flatten)]
     latency: Option<LatencyChecks>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    policy: Option<Box<PolicyOutput>>,
     evidence: Vec<EvidenceOutput>,
     #[serde(skip_serializing_if = "Option::is_none")]
     cluster: Option<Box<ClusterSidesOutput>>,
@@ -241,6 +262,8 @@ pub struct RouteOutput {
     resolution: Option<ResolutionOutput>,
     #[serde(flatten)]
     latency: Option<LatencyChecks>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    policy: Option<Box<PolicyOutput>>,
     evidence: Vec<EvidenceOutput>,
     #[serde(skip)]
     kind: Kind,
@@ -449,6 +472,17 @@ impl Report {
     /// What `gate` does after this verdict: resume on `pass`, undo on `regression`, and
     /// nothing on any other status.
     pub fn gate_action(&self) -> GateAction {
+        let compare_only = match &self.output {
+            Output::Compare(o) => o.policy.as_ref().is_some_and(|p| p.ceiling_pct.is_some()),
+            Output::Routes(o) => o
+                .routes
+                .iter()
+                .any(|r| r.policy.as_ref().is_some_and(|p| p.ceiling_pct.is_some())),
+            _ => false,
+        };
+        if compare_only {
+            return GateAction::Nothing;
+        }
         match self.status {
             Status::Pass => GateAction::Resume,
             Status::Regression => GateAction::Undo,
@@ -643,6 +677,7 @@ fn one_route(
             max_p95_increase_pct: max_p95_increase_pct.map(MaxP95IncreasePct::nearest_f64),
             resolution: resolution.map(resolution_output),
             latency,
+            policy: None,
             evidence: evidence_output(evidence),
             cluster: None,
             gate: None,
@@ -652,8 +687,13 @@ fn one_route(
     }
 }
 
-fn route_output(judged: &RouteVerdict) -> RouteOutput {
-    let kind = judged.kind();
+fn route_output(
+    judged: &RouteVerdict,
+    assessment: Option<crate::verdict::Assessment>,
+) -> RouteOutput {
+    let kind = assessment
+        .as_ref()
+        .map_or_else(|| judged.kind(), |a| a.kind);
     let (reason, delta_pp, resolution) = verdict_parts(&judged.verdict);
     RouteOutput {
         route: judged.route.as_str().to_owned(),
@@ -664,6 +704,7 @@ fn route_output(judged: &RouteVerdict) -> RouteOutput {
         delta_pp,
         resolution: resolution.map(resolution_output),
         latency: latency_checks(judged),
+        policy: assessment.map(|a| Box::new(a.into())),
         evidence: evidence_output(&judged.evidence),
         kind,
     }
@@ -679,17 +720,42 @@ pub fn compare(
     max_delta_pp: MaxDeltaPp,
     max_p95_increase_pct: Option<MaxP95IncreasePct>,
 ) -> Report {
+    compare_with_policy(
+        judged,
+        expected_per_revision,
+        max_delta_pp,
+        max_p95_increase_pct,
+        Default::default(),
+    )
+}
+
+pub fn compare_with_policy(
+    judged: &[RouteVerdict],
+    expected_per_revision: NonZeroU64,
+    max_delta_pp: MaxDeltaPp,
+    max_p95_increase_pct: Option<MaxP95IncreasePct>,
+    policy: crate::verdict::Policy,
+) -> Report {
     if let [one] = judged {
-        return one_route(
-            kind_status(one.kind()),
+        let assessment = policy.assess(one, expected_per_revision);
+        let mut report = one_route(
+            kind_status(assessment.as_ref().map_or_else(|| one.kind(), |a| a.kind)),
             &one.verdict,
             latency_checks(one),
             (&one.baseline, &one.candidate, &one.evidence),
             expected_per_revision,
             (max_delta_pp, max_p95_increase_pct),
         );
+        if let Output::Compare(out) = &mut report.output {
+            out.policy = assessment.map(|a| Box::new(a.into()));
+        }
+        return report;
     }
-    let status = kind_status(worst(judged.iter().map(RouteVerdict::kind)));
+    let routes: Vec<_> = judged
+        .iter()
+        .map(|route| route_output(route, policy.assess(route, expected_per_revision)))
+        .collect();
+    let status = kind_status(worst(routes.iter().map(|r| r.kind)));
     Report {
         status,
         output: Output::Routes(RoutesOutput {
@@ -698,7 +764,7 @@ pub fn compare(
             expected_per_revision: expected_per_revision.get(),
             max_delta_pp: max_delta_pp.nearest_f64(),
             max_p95_increase_pct: max_p95_increase_pct.map(MaxP95IncreasePct::nearest_f64),
-            routes: judged.iter().map(route_output).collect(),
+            routes,
             cluster: None,
             gate: None,
             rate_from: None,

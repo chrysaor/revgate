@@ -463,6 +463,12 @@ pub struct CompareArgs {
     /// with at most 9 digits after the point.
     #[arg(long, default_value = "5")]
     pub max_delta_pp: MaxDeltaPp,
+    /// Inclusive HTTP 5xx percentage ceiling on each route.
+    #[arg(long = "max-5xx-pct", conflicts_with = "max_p95_increase_pct")]
+    pub ceiling: Option<crate::domain::Percentage>,
+    /// Apply the ceiling to the candidate (default) or both revisions.
+    #[arg(long, requires="ceiling",value_parser=["candidate","both"])]
+    pub ceiling_scope: Option<String>,
     /// Largest allowed increase of the p95 latency of the spans without a 5xx on each route,
     /// in percent of the baseline p95, such as `20` or `12.5`, with at most 9 digits after the
     /// point. Without it, latency is not judged.

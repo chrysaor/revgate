@@ -369,6 +369,7 @@ fn evidence_rows(evidence: &[EvidenceOutput]) -> Vec<Vec<Cell>> {
 /// What the text of one verdict shows: the verdict of a route, its counts, and the values
 /// of the run.
 struct Judged<'a> {
+    policy: Option<&'a super::PolicyOutput>,
     status: Status,
     expected_per_revision: u64,
     max_delta_pp: f64,
@@ -442,6 +443,7 @@ fn compare(page: &mut Page, output: &CompareOutput) {
             resolution: output.resolution.as_ref(),
             max_p95_increase_pct: output.max_p95_increase_pct,
             latency: output.latency.as_ref(),
+            policy: output.policy.as_deref(),
             evidence: &output.evidence,
             cluster: output.cluster.as_deref(),
             gate: output.gate.as_deref(),
@@ -539,6 +541,7 @@ fn latency_summary(status: Status, checks: &LatencyChecks) -> String {
 
 fn judged(page: &mut Page, output: &Judged<'_>) {
     let summary = match (output.status, output.delta_pp, output.latency) {
+        _ if output.policy.is_some() => "per-route checks".to_owned(),
         (status, _, Some(checks)) => latency_summary(status, checks),
         (Status::Regression, _, _) => {
             "the 5xx rate of the candidate rose by more than the allowance".to_owned()
@@ -582,6 +585,18 @@ fn judged(page: &mut Page, output: &Judged<'_>) {
     );
     page.blank();
     let mut facts = Vec::new();
+    if let Some(p) = output.policy {
+        facts.push(vec![left("relative"), left(format!("{:?}", p.relative))]);
+        if let Some(limit) = p.ceiling_pct {
+            facts.push(vec![
+                left("5xx ceiling"),
+                left(format!(
+                    "{limit}% baseline {} candidate {}",
+                    p.baseline, p.candidate
+                )),
+            ]);
+        }
+    }
     if let Some(delta) = output.delta_pp {
         facts.push(vec![
             left("difference"),
@@ -677,6 +692,9 @@ fn routes(page: &mut Page, output: &RoutesOutput) {
     let judged_latency = output.max_p95_increase_pct.is_some();
     let unit = Counted::of(output.rate_from, false).unit();
     let summary = match (output.status, judged_latency) {
+        _ if output.routes.iter().any(|r| r.policy.is_some()) => {
+            format!("combined checks across {total} routes")
+        }
         (Status::Regression, false) => format!(
             "the 5xx rate of the candidate rose by more than the allowance on {worst} of {total} routes"
         ),
@@ -757,6 +775,7 @@ fn routes(page: &mut Page, output: &RoutesOutput) {
                 resolution: route.resolution.as_ref(),
                 max_p95_increase_pct: output.max_p95_increase_pct,
                 latency: route.latency.as_ref(),
+                policy: route.policy.as_deref(),
                 evidence: &route.evidence,
                 cluster: None,
                 gate: None,

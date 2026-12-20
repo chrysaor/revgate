@@ -596,3 +596,13 @@ revgate completions fish >~/.config/fish/completions/revgate.fish
 ```
 
 Each script names the command `revgate`. In fish, the values of `revgate schema` and `revgate completions` are not completed, because the generator completes only the values of flags.
+
+## Absolute HTTP 5xx ceiling
+
+With an IMBH run named smoke, use
+
+```sh
+revgate compare --namespace demo --deployment checkout --route 'GET /checkout' --baseline blue --candidate green --expected-per-revision 10000 --run-id smoke --max-delta-pp 0.05 --max-5xx-pct 0.1 --ceiling-scope both
+```
+
+Use the same limits with --live 15m in place of --run-id smoke. At 10,000 per side, 5 and 10 failures pass. With 9 and 11, the delta passes and policy.candidate is above_ceiling. With 200 and 1, policy.baseline is unhealthy_baseline and promotion requires operator review. The default scope checks only the candidate. The Action forwards max-5xx-pct and ceiling-scope with a compatible binary. MCP rejects unknown tool arguments.

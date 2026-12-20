@@ -41,6 +41,7 @@
         "latency": { "$ref": "#/$defs/latency" },
         "regressions": { "$ref": "#/$defs/regressions" },
         "warnings": { "$ref": "#/$defs/warnings" },
+        "policy": { "$ref": "#/$defs/policy" },
         "evidence": { "$ref": "#/$defs/evidence" },
         "cluster": { "$ref": "#/$defs/cluster" },
         "gate": { "$ref": "#/$defs/gate" },
@@ -77,6 +78,7 @@
         "candidate": { "$ref": "#/$defs/tally" },
         "max_delta_pp": { "$ref": "#/$defs/max_delta_pp" },
         "max_p95_increase_pct": { "$ref": "#/$defs/max_p95_increase_pct" },
+        "policy": { "$ref": "#/$defs/policy" },
         "evidence": { "$ref": "#/$defs/evidence" },
         "cluster": { "$ref": "#/$defs/cluster" },
         "gate": { "$ref": "#/$defs/gate" },
@@ -142,6 +144,7 @@
                   "latency": { "$ref": "#/$defs/latency" },
                   "regressions": { "$ref": "#/$defs/regressions" },
                   "warnings": { "$ref": "#/$defs/warnings" },
+                  "policy": { "$ref": "#/$defs/policy" },
                   "evidence": { "$ref": "#/$defs/evidence" }
                 },
                 "dependentRequired": {
@@ -161,6 +164,7 @@
                   "reason": { "enum": ["insufficient_spans"] },
                   "baseline": { "$ref": "#/$defs/tally" },
                   "candidate": { "$ref": "#/$defs/tally" },
+                  "policy": { "$ref": "#/$defs/policy" },
                   "evidence": { "$ref": "#/$defs/evidence" }
                 }
               }
@@ -351,11 +355,22 @@
       "uniqueItems": true,
       "items": { "enum": ["http_5xx_rate", "p95_latency"] }
     },
+    "policy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["relative", "ceiling_pct", "baseline", "candidate"],
+      "properties": {
+        "relative": { "enum": ["pass", "regression", "inconclusive"] },
+        "ceiling_pct": { "type": "number", "minimum": 0, "maximum": 100 },
+        "baseline": { "enum": ["unchecked", "insufficient", "unhealthy_baseline", "within_ceiling"] },
+        "candidate": { "enum": ["insufficient", "above_ceiling", "within_ceiling"] }
+      }
+    },
     "status_of_the_checks": {
       "description": "Without latency, a compared verdict is a pass or a regression. With it, the status is regression when a check regressed, otherwise inconclusive when the latency is inconclusive, otherwise pass.",
       "allOf": [
         {
-          "if": { "not": { "required": ["latency"] } },
+          "if": { "not": { "anyOf": [{ "required": ["latency"] }, { "required": ["policy"] }] } },
           "then": { "properties": { "status": { "enum": ["pass", "regression"] } } }
         },
         {

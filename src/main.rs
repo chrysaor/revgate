@@ -127,7 +127,7 @@ fn compare(args: &CompareArgs) -> Report {
     };
     match polled {
         Ok(observations) => {
-            let judged = report::compare(
+            let judged = report::compare_with_policy(
                 &judge_routes(
                     observations,
                     args.expected_per_revision,
@@ -137,6 +137,10 @@ fn compare(args: &CompareArgs) -> Report {
                 args.expected_per_revision,
                 args.max_delta_pp,
                 args.max_p95_increase_pct,
+                revgate::verdict::Policy {
+                    ceiling: args.ceiling,
+                    both: args.ceiling_scope.as_deref() == Some("both"),
+                },
             )
             .with_cluster(cluster);
             match (window, args.rate_from) {
