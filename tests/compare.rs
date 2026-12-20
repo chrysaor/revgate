@@ -2781,6 +2781,17 @@ mod live {
     }
 
     #[test]
+    fn imbh_rejects_either_pod_set_without_an_aligned_source() {
+        let server = FakeImbh::serving(vec![]);
+        for flag in ["--baseline-pods", "--candidate-pods"] {
+            let mut args = live_args(&server.url);
+            args.extend([flag, "a"].map(String::from));
+            refused(&args, "need an aligned metrics source");
+        }
+        assert_eq!(server.request_count(), 0);
+    }
+
+    #[test]
     fn live_ceiling_is_independent_of_delta() {
         let imbh = store(vec![failed_spans(), counts(1)]);
         let mut args = with(live_args(&imbh.url), "--max-delta-pp", "5");
