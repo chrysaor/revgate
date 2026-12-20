@@ -537,7 +537,7 @@ A failure to read the cluster is a new status, `cluster_failed`, with the next f
 
 `kube` runs on tokio. `cluster.rs` builds a current-thread runtime for the two requests and nothing else in revgate is async. `kube` runs an `exec` credential plugin with a blocking call while it builds the client, so `cluster.rs` builds the client on a blocking thread, puts the whole read under `tokio::time::timeout`, and shuts the runtime down without waiting for that thread. A plugin that never ends then does not hold revgate past `--timeout`. The plugin process keeps running after revgate exits, as it would after `kubectl` was killed.
 
-The features are `client`, `rustls-tls`, and `ring`, with the default features off. That is rustls with the ring provider, the same TLS stack that ureq uses, and no OpenSSL: `cargo tree` with the feature lists no `openssl-sys`. Unlike the IMBH client, the API client trusts the CA of the kubeconfig, which is how a cluster names its own CA. `k8s-openapi` takes the feature `earliest`, the Kubernetes 1.33 API, because revgate reads only the `apps/v1` fields that every maintained version serves.
+The features are `client`, `rustls-tls`, and `aws-lc-rs`, with the default features off. That is rustls with the AWS-LC provider, the same TLS stack that ureq uses, and no OpenSSL: `cargo tree` with the feature lists no `openssl-sys`. Unlike the IMBH client, the API client trusts the CA of the kubeconfig, which is how a cluster names its own CA. `k8s-openapi` takes the feature `earliest`, the Kubernetes 1.33 API, because revgate reads only the `apps/v1` fields that every maintained version serves.
 
 `kube` 5.2.0 declares Rust 1.95, and a later `kube` can raise that. The feature is opt-in, so a raise reaches only the users who build it.
 
@@ -1112,16 +1112,18 @@ The script starts `grafana/tempo:3.1.1` with local storage and `max_traces_per_u
 
 ## TLS
 
-`--imbh-url` and `--clickhouse-url` accept `https://` in the default build, because `imbhd` has no TLS of its own and is often reached through a proxy that terminates TLS. The default feature `tls` turns on the `rustls` feature of ureq 3.5.2: rustls 0.23 with the ring cryptography provider and the Mozilla root certificates of `webpki-roots` 1.0, compiled into the binary.
+`--imbh-url` and `--clickhouse-url` accept `https://` in the default build, because `imbhd` has no TLS of its own and is often reached through a proxy that terminates TLS. The default feature `tls` turns on the `rustls` feature of ureq 3.6.0: rustls 0.23 with the AWS-LC cryptography provider and the Mozilla root certificates of `webpki-roots` 1.0, compiled into the binary.
 
 - The CLI verifies the certificate chain and the host name. There is no option to turn the check off.
 - `--imbh-ca-file` and `--clickhouse-ca-file` name a PEM file of CA certificates, at most 1 MiB, that replaces the built-in roots for that store. `store::CaCertificates::read` reads it while the arguments are parsed, so a file that cannot be read, is larger, does not parse as PEM, or holds no certificate is an argument error with exit code 2. The limit keeps a path such as `/dev/zero` from filling memory.
-- ureq 3.5.2 takes one `RootCerts` value per agent: specific certificates, the platform verifier, or the Mozilla roots. It cannot add certificates to the Mozilla roots or to the platform verifier. The CLI could merge the two only by building the Mozilla certificates from the `webpki-root-certs` crate into one specific list. It does not, because one proxy in front of one `imbhd` has one issuer. `curl --cacert` also replaces its roots.
+- ureq 3.6.0 takes one `RootCerts` value per agent: specific certificates, the platform verifier, or the Mozilla roots. It cannot add certificates to the Mozilla roots or to the platform verifier. The CLI could merge the two only by building the Mozilla certificates from the `webpki-root-certs` crate into one specific list. It does not, because one proxy in front of one `imbhd` has one issuer. `curl --cacert` also replaces its roots.
 - `timeout_global` of ureq covers the TCP connect and the TLS handshake. A contract test holds a server that accepts the connection and never answers the handshake, and `compare --timeout 1s` ends with exit code 4 within 1.8 seconds.
 - A failed check is `query_failed` with exit code 4. `error` carries the message of rustls, such as `invalid peer certificate: UnknownIssuer`, `invalid peer certificate: BadSignature`, or a message with `not valid for name`.
 - A build with `--no-default-features` has no TLS crate in its dependency tree. It rejects `https://` and both CA files with exit code 2, and the message says that the build has no TLS support.
 
 ### Why rustls with ring
+
+The measurements below describe the original 0.6.0 choice. Starting in 0.7.0, ureq 3.6 selects AWS-LC with its rustls feature. The Kubernetes client and TLS test server use the same provider to keep selection unambiguous. This increases the build cost shown by the earlier comparison. AWS-LC runs locally and requires no cloud access. The TLS-free CLI remains available with `--no-default-features`.
 
 The candidates were measured on 2026-11-29 in copies of the crate that differed only in the TLS setup, on macOS 26.6 on an Apple M3 Max with rustc 1.100.0. A crate count is the number of distinct packages in `cargo tree -e normal,build` for the target. The size is the `cargo build --release` binary for `aarch64-apple-darwin`, unstripped and stripped. The build time is a clean `cargo build --release --locked` with a new target directory and a warm crate cache, as CPU time (user plus system) and wall time, the median of 3 runs on a machine that other jobs shared, with a 1-minute load average between 28 and 38. The wall time varies by a few seconds between runs, and the CPU time by about one second. TLS adds about 22 s of CPU time and 4 s of wall time to a clean release build.
 
