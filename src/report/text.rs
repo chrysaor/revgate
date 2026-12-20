@@ -591,6 +591,12 @@ fn judged(page: &mut Page, output: &Judged<'_>) {
     page.blank();
     let mut facts = Vec::new();
     if let Some(p) = output.policy {
+        if p.probes_complete == Some(false) {
+            facts.push(vec![
+                left("probes"),
+                left("some requested probes were unanswered"),
+            ]);
+        }
         facts.push(vec![left("relative"), left(format!("{:?}", p.relative))]);
         if let Some(c) = &p.confidence {
             facts.push(vec![

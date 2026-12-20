@@ -161,6 +161,8 @@ struct ConfidenceOutput {
 #[derive(Debug, Serialize)]
 struct PolicyOutput {
     #[serde(skip_serializing_if = "Option::is_none")]
+    probes_complete: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     confidence: Option<ConfidenceOutput>,
     relative: Status,
     ceiling_pct: Option<f64>,
@@ -171,6 +173,7 @@ struct PolicyOutput {
 impl From<crate::verdict::Assessment> for PolicyOutput {
     fn from(a: crate::verdict::Assessment) -> Self {
         Self {
+            probes_complete: a.incomplete_probes.then_some(false),
             confidence: a.confidence.map(|c| ConfidenceOutput {
                 method: "fixed_one_sided_95_delta_hoeffding_absolute_cp_through_64_else_hoeffding",
                 reason: c.reason,
@@ -525,11 +528,15 @@ impl Report {
     /// nothing on any other status.
     pub fn gate_action(&self) -> GateAction {
         let compare_only = match &self.output {
-            Output::Compare(o) => o.policy.as_ref().is_some_and(|p| p.ceiling_pct.is_some()),
-            Output::Routes(o) => o
-                .routes
-                .iter()
-                .any(|r| r.policy.as_ref().is_some_and(|p| p.ceiling_pct.is_some())),
+            Output::Compare(o) => o
+                .policy
+                .as_ref()
+                .is_some_and(|p| p.ceiling_pct.is_some() || p.probes_complete == Some(false)),
+            Output::Routes(o) => o.routes.iter().any(|r| {
+                r.policy
+                    .as_ref()
+                    .is_some_and(|p| p.ceiling_pct.is_some() || p.probes_complete == Some(false))
+            }),
             _ => false,
         };
         if compare_only {

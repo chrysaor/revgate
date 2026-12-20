@@ -150,6 +150,7 @@ fn compare(args: &CompareArgs) -> Report {
                 args.max_delta_pp,
                 args.max_p95_increase_pct,
                 revgate::verdict::Policy {
+                    incomplete_probes: false,
                     strict: args.strict,
                     ceiling: args.ceiling,
                     both: args.ceiling_scope.as_deref() == Some("both"),
@@ -282,6 +283,7 @@ fn gate(args: &GateArgs) -> Report {
             args.max_p95_increase_pct,
             revgate::verdict::Policy {
                 strict: args.strict,
+                incomplete_probes: !tally.is_complete(),
                 ..Default::default()
             },
         )

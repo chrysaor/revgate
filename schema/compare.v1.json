@@ -364,6 +364,7 @@
       "additionalProperties": false,
       "required": ["relative", "ceiling_pct", "baseline", "candidate"],
       "properties": {
+        "probes_complete": { "const": false },
         "relative": { "enum": ["pass", "regression", "inconclusive"] },
         "confidence": {
           "type": "object",
@@ -407,7 +408,7 @@
         {
           "if": {
             "required": ["regressions", "latency"],
-            "not": { "required": ["metrics_settled"] },
+            "not": { "anyOf": [{ "required": ["metrics_settled"] }, { "required": ["policy"] }] },
             "properties": { "regressions": { "maxItems": 0 }, "latency": { "properties": { "status": { "const": "pass" } } } }
           },
           "then": { "properties": { "status": { "const": "pass" } } }

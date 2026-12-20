@@ -123,6 +123,36 @@ fn json_stdout(output: &Output, schema: &str) -> Value {
 }
 
 #[test]
+fn clickhouse_strict_absolute_bounds() {
+    for (n, f, code) in [(2994, 0, 3), (2995, 0, 0), (3000, 1, 3), (3000, 4, 1)] {
+        let mut spans = rows(BASELINE, n, 0);
+        spans.extend(rows(CANDIDATE, n, f));
+        let server = clickhouse(spans);
+        let mut args = with(
+            compare_args(&server.url),
+            "--expected-per-revision",
+            &n.to_string(),
+        );
+        args.extend(["--strict", "--max-5xx-pct", "0.1"].map(String::from));
+        let output = run(&args, &[]);
+        assert_eq!(
+            output.status.code(),
+            Some(code),
+            "{}",
+            stdout_and_stderr(&output)
+        );
+        let report = json_stdout(&output, COMPARE_SCHEMA);
+        assert_eq!(
+            report["policy"]["confidence"]["candidate_upper_pct"]
+                .as_f64()
+                .unwrap()
+                <= 0.1,
+            code == 0
+        );
+    }
+}
+
+#[test]
 fn clickhouse_ceiling_matrix() {
     for (b, c, code) in [
         (5, 10, 0),
