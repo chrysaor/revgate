@@ -1582,6 +1582,51 @@ mod tests {
     }
 
     #[test]
+    fn mutation_ceiling_is_compare_only_for_one_or_many_routes() {
+        use crate::domain::{GateAction, Percentage};
+        use crate::verdict::Policy;
+        let ceiling = "99.99".parse::<Percentage>().unwrap();
+        assert_eq!(ceiling.value(), 99.99);
+        let floor = NonZeroU64::new(100).unwrap();
+        let routes: Vec<_> = ["GET /a", "POST /b"]
+            .into_iter()
+            .map(|name| {
+                let candidate = tally(NEWER, 200, 0);
+                let verdict = crate::verdict::judge(
+                    &tally(OLDER, 200, 2),
+                    &candidate,
+                    floor,
+                    "15".parse().unwrap(),
+                );
+                route_verdict(name, verdict, candidate)
+            })
+            .collect();
+        for len in [1, 2] {
+            let output = report::compare_with_policy(
+                &routes[..len],
+                floor,
+                "15".parse().unwrap(),
+                None,
+                Policy {
+                    ceiling: Some(ceiling),
+                    ..Policy::default()
+                },
+            );
+            assert_eq!(output.status, Status::Pass);
+            assert_eq!(output.gate_action(), GateAction::Nothing);
+            let text = render(&output, &rerun(), false);
+            assert!(
+                text.contains(if len == 1 {
+                    "per-route checks"
+                } else {
+                    "combined checks across 2 routes"
+                }),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
     fn several_routes_show_the_worst_first_and_each_route_as_it_would_show_alone() {
         let pass = route_verdict(
             "GET /",
