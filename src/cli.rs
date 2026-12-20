@@ -1208,6 +1208,7 @@ pub fn tools() -> Vec<mcp::Tool> {
 #[cfg(feature = "mcp")]
 fn tool_param(arg: &clap::Arg) -> Option<mcp::Param> {
     let kind = match arg.get_action() {
+        ArgAction::SetTrue => mcp::Kind::Boolean,
         ArgAction::Append => mcp::Kind::List,
         ArgAction::Set
             if arg.get_value_parser().type_id() == std::any::TypeId::of::<NonZeroU64>() =>

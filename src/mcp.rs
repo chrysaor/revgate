@@ -91,6 +91,7 @@ impl ToolName {
 /// The JSON value that an argument of a tool takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
+    Boolean,
     /// A string, given to the flag as it is.
     Text,
     /// A whole number of at least 1.
@@ -116,6 +117,7 @@ pub struct Param {
 impl Param {
     fn schema(&self) -> Value {
         let mut schema = object(match self.kind {
+            Kind::Boolean => json!({"type":"boolean"}),
             Kind::Text => json!({"type": "string"}),
             Kind::Count => json!({"type": "integer", "minimum": 1}),
             Kind::List => json!({"type": "array", "items": {"type": "string"}}),
@@ -129,6 +131,7 @@ impl Param {
 
     fn expected(&self) -> &'static str {
         match self.kind {
+            Kind::Boolean => "a boolean",
             Kind::Text => "a string",
             Kind::Count => "a whole number",
             Kind::List => "an array of strings",
@@ -148,6 +151,14 @@ impl Param {
     }
 
     fn tokens(&self, value: &Value) -> Option<Vec<String>> {
+        if self.kind == Kind::Boolean {
+            let flag = self.flag.as_ref()?;
+            return Some(if value.as_bool()? {
+                vec![format!("--{flag}")]
+            } else {
+                vec![]
+            });
+        }
         let values = self.values(value)?;
         Some(match &self.flag {
             Some(flag) => values.iter().map(|v| format!("--{flag}={v}")).collect(),

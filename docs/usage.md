@@ -615,4 +615,4 @@ For an independent tagged sample use
 revgate compare --namespace demo --deployment checkout --route 'GET /checkout' --baseline blue --candidate green --expected-per-revision 10000 --run-id smoke --strict --max-delta-pp 2 --max-5xx-pct 0.1
 ```
 
-At zero failures on both sides the bounds support these margins. Change the allowance to 0.05 pp and the relative bound is unresolved. The absolute check alone needs at least 2,995 zero-failure requests at 0.1%. Read policy.confidence separately from the existing warning interval. Gate accepts --strict for the difference alone. The Action forwards strict=true to a compatible binary. MCP rejects unknown arguments.
+At zero failures on both sides the bounds support these margins. Change the allowance to 0.05 pp and the relative bound is unresolved. The absolute check alone needs at least 2,995 zero-failure requests at 0.1%. Read policy.confidence separately from the existing warning interval. Gate accepts --strict for the difference alone. The Action forwards strict=true to a compatible binary. MCP takes strict as a JSON boolean and the ceiling as the decimal string max_5xx_pct.
