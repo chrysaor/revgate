@@ -664,17 +664,34 @@ fn mutation_series_and_response_size_limits() {
 
 #[test]
 fn mutation_empty_denominator_is_not_a_zero_error_rate() {
-    let mut rows = fixture(10000, 6);
-    for row in &mut rows {
-        if row["metric"]["revision"] == "green" {
-            for point in row["values"].as_array_mut().unwrap() {
-                point[1] = json!("100");
+    for (baseline, candidate) in [(10000, 10000), (0, 10000), (10000, 0), (0, 0)] {
+        let mut rows = fixture(10000, 6);
+        for row in &mut rows {
+            let total = if row["metric"]["revision"] == "green" {
+                candidate
+            } else {
+                baseline
+            };
+            if total == 0 {
+                for point in row["values"].as_array_mut().unwrap() {
+                    point[1] = json!("100");
+                }
             }
         }
+        let empty = baseline == 0 || candidate == 0;
+        let code = if empty { 3 } else { 0 };
+        parity(rows.clone(), &[], code);
+        let result = check(matrix(rows), &[], code);
+        assert_eq!(result["baseline"]["observed"], baseline);
+        assert_eq!(result["candidate"]["observed"], candidate);
+        assert_eq!(
+            result["coverage"]["reason"],
+            if empty {
+                "empty_denominator"
+            } else {
+                "complete"
+            }
+        );
+        assert_eq!(result.get("delta_pp").is_none(), empty);
     }
-    parity(rows.clone(), &[], 3);
-    let result = check(matrix(rows), &[], 3);
-    assert_eq!(result["coverage"]["reason"], "empty_denominator");
-    assert_eq!(result["candidate"]["observed"], 0);
-    assert!(result.get("delta_pp").is_none());
 }
