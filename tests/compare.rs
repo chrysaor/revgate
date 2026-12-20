@@ -1125,7 +1125,7 @@ mod over_tls {
             };
             let alt_names = sequence(&[SUBJECT_ALT_NAME, &der(0x04, &sequence(&[&alt_name]))]);
             let certificate = certificate(host, &key, &self.name, &self.key, &alt_names);
-            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
             let config = ServerConfig::builder_with_provider(provider)
                 .with_safe_default_protocol_versions()
                 .unwrap()
