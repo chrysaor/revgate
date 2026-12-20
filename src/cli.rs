@@ -1169,6 +1169,9 @@ impl Cli {
         let command = tool_command();
         let mut cli =
             Self::parse_from_command(command, argv).map_err(|error| error.render().to_string())?;
+        if matches!(&cli.command,Command::Compare(args) if args.prometheus_url.is_some()) {
+            return Err("Prometheus is unavailable in MCP tools".to_owned());
+        }
         if let Some(own) = cli.command.store_mut() {
             *own = store.clone();
         }
@@ -1198,7 +1201,15 @@ fn tool_command() -> clap::Command {
 /// fixes when it starts: the output format, which is always JSON, the Kubernetes mode, and the
 /// help.
 #[cfg(feature = "mcp")]
-const NOT_IN_TOOLS: [&str; 4] = ["output", "cluster", "kube_context", "help"];
+const NOT_IN_TOOLS: [&str; 7] = [
+    "prometheus_url",
+    "baseline_pods",
+    "candidate_pods",
+    "output",
+    "cluster",
+    "kube_context",
+    "help",
+];
 
 /// The tools of the MCP server, made from the subcommands of the same name: each flag that is
 /// shown in `--help` and not fixed by the server is an argument.

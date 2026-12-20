@@ -479,6 +479,9 @@ mod server {
             "output",
             "cluster",
             "kube_context",
+            "prometheus_url",
+            "baseline_pods",
+            "candidate_pods",
             "store",
             "imbh_url",
             "imbh_ca_file",
@@ -613,6 +616,9 @@ mod server {
         let text = "must be a string";
         let wrong = [
             ("imbh_url", json!("http://127.0.0.1:1"), unknown),
+            ("prometheus_url", json!("http://127.0.0.1:9090"), unknown),
+            ("baseline_pods", json!("a"), unknown),
+            ("candidate_pods", json!("b"), unknown),
             ("output", json!("text"), unknown),
             ("cluster", json!(true), unknown),
             ("poll_interval", json!("1ms"), unknown),
