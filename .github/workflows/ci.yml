@@ -10,7 +10,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -21,9 +21,6 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       code: ${{ steps.diff.outputs.code }}
-      mode: ${{ steps.diff.outputs.mode }}
-      shards: ${{ steps.diff.outputs.shards }}
-      count: ${{ steps.diff.outputs.count }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -32,10 +29,7 @@ jobs:
       - id: diff
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
-          HEAD_BRANCH: ${{ github.head_ref }}
-        run: |
-          scripts/ci-changes.sh "$BASE" >>"$GITHUB_OUTPUT"
-          python3 -I scripts/mutation-plan.py "$BASE" "$HEAD_BRANCH" >>"$GITHUB_OUTPUT"
+        run: scripts/ci-changes.sh "$BASE" >>"$GITHUB_OUTPUT"
 
   check:
     strategy:
@@ -90,39 +84,10 @@ jobs:
       - run: zizmor --offline .github action.yml
 
   mutants:
-    needs: changes
-    if: ${{ needs.changes.outputs.mode != 'none' }}
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: ${{ fromJSON(needs.changes.outputs.shards) }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-          fetch-depth: 0
-      - run: rustup toolchain install stable --profile minimal
-      - run: scripts/ci-install.sh cargo-mutants
-      - name: Run mutation shard
-        env:
-          SHARD: ${{ matrix.shard }}
-          COUNT: ${{ needs.changes.outputs.count }}
-          MODE: ${{ needs.changes.outputs.mode }}
-          BASE: ${{ github.event.pull_request.base.sha }}
-        run: |
-          set -- --sharding round-robin --shard "$SHARD/$COUNT"
-          case "$MODE" in
-            diff)
-              patch="$RUNNER_TEMP/mutations.diff"
-              git diff --no-renames --no-color "$BASE"...HEAD -- src >"$patch"
-              test -s "$patch"
-              set -- "$@" --in-diff "$patch"
-              ;;
-            full) ;;
-            *) exit 1 ;;
-          esac
-          scripts/mutants.sh "$@"
+    uses: ./.github/workflows/mutations.yml
+    with:
+      base: ${{ github.event.pull_request.base.sha || github.event.before || '' }}
+      branch: ${{ github.head_ref }}
 
   imbh:
     needs: changes
@@ -295,9 +260,11 @@ jobs:
     steps:
       - name: Fail when a job failed or was cancelled
         env:
+          MUTATIONS: ${{ needs.mutants.result }}
           RESULTS: ${{ join(needs.*.result, ' ') }}
         run: |
           echo "results: $RESULTS"
+          test "$MUTATIONS" = success
           case " $RESULTS " in
             *" failure "* | *" cancelled "*) exit 1 ;;
           esac
