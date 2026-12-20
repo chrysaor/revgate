@@ -1988,9 +1988,14 @@ mod several_routes {
         args
     }
 
-    fn alone(route: &str, spans: Vec<Value>, timeout: &str) -> Value {
+    fn snapshot(url: &str, routes: &[&str]) -> Output {
+        run(&with(args(url, routes), "--poll-interval", "11s"))
+    }
+
+    fn alone(route: &str, spans: Vec<Value>) -> Value {
         let imbh = FakeImbh::serving(spans);
-        let output = run(&with(args(&imbh.url, &[route]), "--timeout", timeout));
+        let output = snapshot(&imbh.url, &[route]);
+        assert_eq!(imbh.request_count(), 1);
         let mut report = json_stdout(&output);
         let object = report.as_object_mut().unwrap();
         for key in ["schema_version", "expected_per_revision", "max_delta_pp"] {
@@ -2019,8 +2024,8 @@ mod several_routes {
                 )),
             "{report}"
         );
-        assert_eq!(report["routes"][0], alone(ROUTE, checkout_pass(), "10s"));
-        assert_eq!(report["routes"][1], alone(CART, cart_regression(), "10s"));
+        assert_eq!(report["routes"][0], alone(ROUTE, checkout_pass()));
+        assert_eq!(report["routes"][1], alone(CART, cart_regression()));
         assert_eq!(report["routes"][1]["status"], "regression");
         assert_eq!(report["routes"].as_array().unwrap().len(), 2);
         assert_eq!(imbh.request_count(), 1);
@@ -2063,13 +2068,16 @@ mod several_routes {
         spans.extend(cart_short());
         let imbh = FakeImbh::serving(spans);
 
-        let output = run(&with(args(&imbh.url, &[ROUTE, CART]), "--timeout", "1s"));
+        let output = snapshot(&imbh.url, &[ROUTE, CART]);
 
         assert_eq!(output.status.code(), Some(3));
         let report = json_stdout(&output);
         assert_eq!(report["status"], "inconclusive");
-        assert_eq!(report["routes"][0], alone(ROUTE, checkout_pass(), "1s"));
-        assert_eq!(report["routes"][1], alone(CART, cart_short(), "1s"));
+        assert_eq!(imbh.request_count(), 1);
+        assert_eq!(report["routes"][0], alone(ROUTE, checkout_pass()));
+        assert_eq!(report["routes"][1], alone(CART, cart_short()));
+        assert_eq!(report["routes"][0]["status"], "pass");
+        assert_eq!(report["routes"][1]["candidate"]["observed"], 80);
         assert_eq!(report["routes"][1]["reason"], "insufficient_spans");
     }
 
