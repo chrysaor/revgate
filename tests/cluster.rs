@@ -1091,6 +1091,22 @@ mod gate {
     }
 
     #[test]
+    fn strict_and_default_gate_hold_without_answers() {
+        let imbh = store(0, true);
+        let api = cluster(&[4], (200, ""));
+        let config = kubeconfig("gate-missing-probes", &[("fake", &api.url)], "fake");
+        for flags in [vec!["--strict", "--max-delta-pp", "100"], vec![]] {
+            let mut args = gate(&imbh, &app(), &flags);
+            let url = args.iter().position(|arg| arg == "--url").unwrap() + 1;
+            args[url] = "http://127.0.0.1:0/checkout".into();
+            let output = run(&args, &config, &[]);
+            assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
+            assert_eq!(report(&output)["policy"]["probes_complete"], false);
+        }
+        assert!(puts(&api).is_empty());
+    }
+
+    #[test]
     fn strict_small_sample_never_writes() {
         for dry in [false, true] {
             let imbh = store(0, true);

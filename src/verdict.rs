@@ -129,10 +129,12 @@ pub struct Policy {
     pub ceiling: Option<Percentage>,
     pub both: bool,
     pub strict: bool,
+    pub incomplete_probes: bool,
 }
 
 #[derive(Debug, Clone)]
 pub struct Assessment {
+    pub incomplete_probes: bool,
     pub kind: Kind,
     pub relative: Kind,
     pub ceiling_pct: Option<f64>,
@@ -191,7 +193,7 @@ impl Policy {
         floor: NonZeroU64,
         margin: MaxDeltaPp,
     ) -> Option<Assessment> {
-        if self.ceiling.is_none() && !self.strict {
+        if self.ceiling.is_none() && !self.strict && !self.incomplete_probes {
             return None;
         }
         let check = |t: &RevisionTally, breach| {
@@ -255,7 +257,11 @@ impl Policy {
             };
             result
         });
+        if self.incomplete_probes {
+            kind = kind.max(Kind::Inconclusive);
+        }
         Some(Assessment {
+            incomplete_probes: self.incomplete_probes,
             confidence,
             kind,
             relative: route.verdict.kind(),
@@ -705,6 +711,7 @@ mod tests {
                 ceiling: Some("0.1".parse().unwrap()),
                 both: true,
                 strict: false,
+                incomplete_probes: false,
             };
             assert_eq!(
                 policy

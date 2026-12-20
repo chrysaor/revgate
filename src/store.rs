@@ -387,7 +387,7 @@ pub fn poll(
 /// whole run arrived is not judged.
 pub fn poll_counted(
     store: &dyn TraceStore,
-    count: impl Fn(&SpanQuery, Duration) -> Result<Vec<CountedRequests>, QueryError>,
+    mut count: impl FnMut(&SpanQuery, Duration) -> Result<Vec<CountedRequests>, QueryError>,
     query: &SpanQuery,
     expected: NonZeroU64,
     timeout: Duration,
@@ -423,7 +423,7 @@ pub fn poll_counted(
 /// `expected` is not waited for. `spans` gives the evidence and `count` the requests.
 pub fn poll_live(
     spans: impl Fn(&LiveQuery, Duration) -> Result<Vec<RoutedSpan>, QueryError>,
-    count: impl Fn(&LiveQuery, Duration) -> Result<Vec<CountedRequests>, QueryError>,
+    mut count: impl FnMut(&LiveQuery, Duration) -> Result<Vec<CountedRequests>, QueryError>,
     query: &LiveQuery,
     expected: NonZeroU64,
     timeout: Duration,
