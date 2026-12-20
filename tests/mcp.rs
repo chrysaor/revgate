@@ -607,6 +607,18 @@ mod server {
     }
 
     #[test]
+    fn strict_is_an_explicit_boolean() {
+        let imbh = FakeImbh::serving(compare_rows(0, 0, 100));
+        let mut session = Session::legacy(&imbh.url);
+        for (id, strict, want) in [(1, true, "inconclusive"), (2, false, "pass")] {
+            let mut arguments = compare_arguments("10s");
+            arguments["strict"] = json!(strict);
+            let result = session.call(json!(id), "compare", arguments);
+            assert_eq!(result["structuredContent"]["status"], want, "{result}");
+        }
+    }
+
+    #[test]
     fn an_argument_outside_the_input_schema_is_a_tool_error() {
         let imbh = FakeImbh::serving(Vec::new());
         let mut session = Session::legacy(&imbh.url);
@@ -619,6 +631,7 @@ mod server {
             ("prometheus_url", json!("http://127.0.0.1:9090"), unknown),
             ("baseline_pods", json!("a"), unknown),
             ("candidate_pods", json!("b"), unknown),
+            ("strict", json!("true"), "must be a boolean"),
             ("output", json!("text"), unknown),
             ("cluster", json!(true), unknown),
             ("poll_interval", json!("1ms"), unknown),
