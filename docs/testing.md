@@ -91,7 +91,9 @@ The rule is zero missed mutants. A missed mutant is fixed by a test that fails o
 
 Mutation tests prove that the tests notice a change in behavior. They do not prove that the behavior is right.
 
-CI runs every mutant on every pull request and on `main`, in 16 jobs that each run one shard, `scripts/mutants.sh --shard <n>/16`. On 2026-11-29, 422 mutants took 50 minutes on one machine and more than 70 minutes in one CI job, mostly in the contract tests that wait for a timeout. On 2026-11-30, 921 mutants in eight shards took 37 to 60 minutes a shard, so the count of shards doubled. `--in-diff` would test only the mutants in changed lines, and would miss a mutant that survives because a test was changed or removed.
+CI runs the full suite in 16 round-robin shards on pushes to main, manual runs and release PRs (branches starting with `release/` or `chore/release-`). A PR that changes the mutation runner, installer or exclusions, deletes a source or test file, or removes lines in integration tests or after the first Rust test marker in a source file also runs the full suite. The required ci job waits for the selected shards.
+
+Other PRs with changes under src use four shards of `--in-diff` against the merge base. PRs with no source changes left after the full-suite checks skip mutation jobs. The ordinary test suite still runs. Added lines that weaken an existing test or changes in dependencies can affect unchanged code, which the diff run does not test. Require the full run before publishing. Use the manual ci workflow for a full run on any branch.
 
 ### The build without TLS
 
