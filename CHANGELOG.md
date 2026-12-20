@@ -4,7 +4,23 @@ This file lists the notable changes in each release. The format follows [Keep a 
 
 ## Unreleased
 
+## 0.7.0 - 2026-12-20
+
+### Added
+
+- Compare the candidate or both revisions against an inclusive absolute 5xx ceiling with `--max-5xx-pct` and `--ceiling-scope`. An unhealthy baseline cannot authorize promotion in both-revision mode.
+- Use `--strict` for a fixed-sample confidence check in compare and gate. An unresolved bound holds the rollout. The Action and MCP expose the supported policy options with a compatible binary.
+- Compare a fixed live window with Prometheus or a dedicated ClickHouse metrics table. Supply both Pod UID inventories and UTC minute snapshots. Missing observations, resets and partial results cannot pass. The existing tagged ClickHouse trace mode remains available.
+- Check the exact fraction of candidate requests within a deadline with `--deadline-ms` and `--min-within-pct` on either aligned metrics source. The check requires complete classic histograms and cannot be combined with strict mode. See [usage](docs/usage.md#aligned-clickhouse-counters).
+
+### Fixed
+
+- Hold promotion on unsettled IMBH request counts and unanswered gate probes. Known regressions remain visible. These safety checks also apply without new flags. Compare JSON keeps schema version 1 with optional reporting fields.
+
 ### Changed
+
+- Run Rust rollout checks by default on kind. Run the Java and Collector integration separately with `scripts/verify-kind collector`.
+- Update ureq to 3.6, kube to 5.3 and rustls to 0.23.49. The TLS clients use AWS-LC locally. The build without default features remains available. Update the test dependencies and Rust checkout builder.
 
 - `action.yml` installs revgate 0.6.0 by default. `action/install.sh` pins the SHA-256 of each 0.6.0 archive, and the pins of 0.3.0, 0.4.0, and 0.5.0 stay. The `action` job of CI runs the pinned 0.6.0 release.
 
