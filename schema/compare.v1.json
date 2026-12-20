@@ -42,6 +42,7 @@
         "latency": { "$ref": "#/$defs/latency" },
         "regressions": { "$ref": "#/$defs/regressions" },
         "warnings": { "$ref": "#/$defs/warnings" },
+        "coverage": { "$ref": "#/$defs/coverage" },
         "policy": { "$ref": "#/$defs/policy" },
         "evidence": { "$ref": "#/$defs/evidence" },
         "cluster": { "$ref": "#/$defs/cluster" },
@@ -80,6 +81,7 @@
         "candidate": { "$ref": "#/$defs/tally" },
         "max_delta_pp": { "$ref": "#/$defs/max_delta_pp" },
         "max_p95_increase_pct": { "$ref": "#/$defs/max_p95_increase_pct" },
+        "coverage": { "$ref": "#/$defs/coverage" },
         "policy": { "$ref": "#/$defs/policy" },
         "evidence": { "$ref": "#/$defs/evidence" },
         "cluster": { "$ref": "#/$defs/cluster" },
@@ -147,6 +149,7 @@
                   "latency": { "$ref": "#/$defs/latency" },
                   "regressions": { "$ref": "#/$defs/regressions" },
                   "warnings": { "$ref": "#/$defs/warnings" },
+                  "coverage": { "$ref": "#/$defs/coverage" },
                   "policy": { "$ref": "#/$defs/policy" },
                   "evidence": { "$ref": "#/$defs/evidence" }
                 },
@@ -168,6 +171,7 @@
                   "metrics_settled": { "const": false },
                   "baseline": { "$ref": "#/$defs/tally" },
                   "candidate": { "$ref": "#/$defs/tally" },
+                  "coverage": { "$ref": "#/$defs/coverage" },
                   "policy": { "$ref": "#/$defs/policy" },
                   "evidence": { "$ref": "#/$defs/evidence" }
                 }
@@ -222,7 +226,7 @@
     },
     "rate_from": {
       "description": "Present when --rate-from metrics counted the requests of each revision from the cumulative histogram http.server.request.duration in the window of the spans of the run. The tallies and expected_per_revision then count requests, and the evidence and the latency still come from the spans. Absent when the spans counted them.",
-      "const": "metrics"
+      "enum": ["metrics", "prometheus"]
     },
     "gate": {
       "description": "Present only in the report of revgate gate: the action after the verdict, and the test requests that gate sent to the Service before compare. The Deployment changed only when applied is true.",
@@ -358,6 +362,18 @@
       "maxItems": 2,
       "uniqueItems": true,
       "items": { "enum": ["http_5xx_rate", "p95_latency"] }
+    },
+    "coverage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["source", "traces", "baseline_pods", "candidate_pods", "reason"],
+      "properties": {
+        "source": { "const": "prometheus" },
+        "traces": { "const": "not_requested" },
+        "baseline_pods": { "type": "integer", "minimum": 1 },
+        "candidate_pods": { "type": "integer", "minimum": 1 },
+        "reason": { "enum": ["complete", "missing_series", "empty_denominator", "scrape_gap", "counter_reset"] }
+      }
     },
     "policy": {
       "type": "object",

@@ -616,3 +616,20 @@ revgate compare --namespace demo --deployment checkout --route 'GET /checkout' -
 ```
 
 At zero failures on both sides the bounds support these margins. Change the allowance to 0.05 pp and the relative bound is unresolved. The absolute check alone needs at least 2,995 zero-failure requests at 0.1%. Read policy.confidence separately from the existing warning interval. Gate accepts --strict for the difference alone. Missing probe responses prevent writes even without --strict. The Action forwards strict=true to a compatible binary. MCP takes strict as a JSON boolean and the ceiling as the decimal string max_5xx_pct.
+
+## Aligned Prometheus counters
+
+With a local Prometheus serving the aligned contract, run
+
+```sh
+revgate compare --namespace demo --deployment checkout --route 'GET /checkout' --baseline blue --candidate green --expected-per-revision 10000 --live 15m --until 2026-01-01T00:00:00Z --prometheus-url http://127.0.0.1:9090 --baseline-pods a,b --candidate-pods c,d --max-delta-pp 0.02
+```
+
+Map each route template to two series per pod, for example
+
+```text
+http_requests_total{namespace="demo",deployment="checkout",revision="green",pod_uid="c",method="GET",route="/checkout",status="5xx"} 6
+http_requests_total{namespace="demo",deployment="checkout",revision="green",pod_uid="c",method="GET",route="/checkout",status="other"} 8994
+```
+
+Replace the sample UIDs with the exact inventory. Optional job and instance labels cannot introduce another series for the same key. With 10,000 each, 5 versus 6 failures passes. Remove the 5xx series for d and coverage.reason becomes missing_series (exit 3). A partial query fails with exit 4. The v1 extension adds rate_from=prometheus and per-route coverage with traces=not_requested. No trace connection is made. Both ceiling and strict checks consume these counts. This source is available only in compare through the CLI. Gate, MCP and the tagged Action do not expose live counters.

@@ -441,6 +441,15 @@ pub struct CompareArgs {
     /// Needs `--store imbh`.
     #[arg(long, value_name = "DURATION", value_parser = parse_live, conflicts_with = "max_p95_increase_pct")]
     pub live: Option<Duration>,
+    /// Read aligned minute counters from this Prometheus origin without traces.
+    #[arg(long,requires_all=["live","until","baseline_pods","candidate_pods"],conflicts_with_all=["imbh_url","imbh_ca_file","rate_from","clickhouse_url","tempo_url"],value_parser=SecretUrlParser::<crate::prometheus::Endpoint>(PhantomData))]
+    pub prometheus_url: Option<crate::prometheus::Endpoint>,
+    /// Comma-separated expected baseline pod UIDs.
+    #[arg(long, requires = "prometheus_url")]
+    pub baseline_pods: Option<crate::prometheus::Pods>,
+    /// Comma-separated expected candidate pod UIDs.
+    #[arg(long, requires = "prometheus_url")]
+    pub candidate_pods: Option<crate::prometheus::Pods>,
     /// The end of the window of `--live`, an RFC 3339 time with an offset such as
     /// `2026-12-05T10:00:00+09:00`. Without it, the window ends when the command starts.
     #[arg(long, value_name = "TIME")]
@@ -840,6 +849,21 @@ impl Command {
             return Ok(());
         };
         let conflict = |message| Cli::command().error(ErrorKind::ArgumentConflict, message);
+        if let (Some(base), Some(cand), Some(until), Some(live)) = (
+            &args.baseline_pods,
+            &args.candidate_pods,
+            args.until,
+            args.live,
+        ) {
+            if base.overlaps(cand) {
+                return Err(conflict("pod UID sets must be disjoint"));
+            }
+            if until.unix_nanos() % 60_000_000_000 != 0 || live.as_nanos() % 60_000_000_000 != 0 {
+                return Err(conflict(
+                    "Prometheus requires a whole-minute duration and UTC minute boundary",
+                ));
+            }
+        }
         if args.until.is_some() && args.live.is_none() {
             return Err(
                 Cli::command().error(ErrorKind::MissingRequiredArgument, "--until needs --live")
@@ -1145,6 +1169,9 @@ impl Cli {
         let command = tool_command();
         let mut cli =
             Self::parse_from_command(command, argv).map_err(|error| error.render().to_string())?;
+        if matches!(&cli.command,Command::Compare(args) if args.prometheus_url.is_some()) {
+            return Err("Prometheus is unavailable in MCP tools".to_owned());
+        }
         if let Some(own) = cli.command.store_mut() {
             *own = store.clone();
         }
@@ -1174,7 +1201,15 @@ fn tool_command() -> clap::Command {
 /// fixes when it starts: the output format, which is always JSON, the Kubernetes mode, and the
 /// help.
 #[cfg(feature = "mcp")]
-const NOT_IN_TOOLS: [&str; 4] = ["output", "cluster", "kube_context", "help"];
+const NOT_IN_TOOLS: [&str; 7] = [
+    "prometheus_url",
+    "baseline_pods",
+    "candidate_pods",
+    "output",
+    "cluster",
+    "kube_context",
+    "help",
+];
 
 /// The tools of the MCP server, made from the subcommands of the same name: each flag that is
 /// shown in `--help` and not fixed by the server is an argument.

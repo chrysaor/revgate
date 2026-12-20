@@ -70,7 +70,7 @@ fn compare(args: &CompareArgs) -> Report {
             return report::cluster_failed(&error);
         }
     };
-    let client = open(&args.store);
+    let mut coverage = None;
     let timeout = args.timeout.saturating_sub(started.elapsed());
     let metrics = || {
         imbh::Client::new(
@@ -91,6 +91,7 @@ fn compare(args: &CompareArgs) -> Report {
     };
     let (polled, window) = match sample {
         Sample::Run(run_id) => {
+            let client = open(&args.store);
             let query = args.span_query(run_id, baseline, candidate);
             let polled = match args.rate_from {
                 RateFrom::Spans => store::poll(
@@ -117,7 +118,6 @@ fn compare(args: &CompareArgs) -> Report {
             (polled, None)
         }
         Sample::Live(window) => {
-            let metrics = metrics();
             let query = LiveQuery {
                 namespace: args.namespace.clone(),
                 deployment: args.deployment.clone(),
@@ -126,14 +126,26 @@ fn compare(args: &CompareArgs) -> Report {
                 candidate,
                 window,
             };
-            let polled = store::poll_live(
-                |query, timeout| metrics.live_spans(query, timeout),
-                |query, timeout| metrics.live_counts(query, timeout).inspect(&mut record),
-                &query,
-                args.expected_per_revision,
-                timeout,
-                args.poll_interval,
-            );
+            let polled = if let (Some(endpoint), Some(base), Some(cand)) = (
+                &args.prometheus_url,
+                &args.baseline_pods,
+                &args.candidate_pods,
+            ) {
+                revgate::prometheus::read(endpoint, base, cand, &query, timeout).map(|result| {
+                    coverage = Some(result.coverage);
+                    result.observations
+                })
+            } else {
+                let metrics = metrics();
+                store::poll_live(
+                    |query, timeout| metrics.live_spans(query, timeout),
+                    |query, timeout| metrics.live_counts(query, timeout).inspect(&mut record),
+                    &query,
+                    args.expected_per_revision,
+                    timeout,
+                    args.poll_interval,
+                )
+            };
             (polled, Some(window))
         }
     };
@@ -158,6 +170,9 @@ fn compare(args: &CompareArgs) -> Report {
             )
             .with_unsettled(&unsettled)
             .with_cluster(cluster);
+            if let (Some(window), Some(coverage)) = (window, coverage) {
+                return judged.prometheus(coverage).live(window);
+            }
             match (window, args.rate_from) {
                 (Some(window), _) => judged.counted_by_metrics().live(window),
                 (None, RateFrom::Spans) => judged,

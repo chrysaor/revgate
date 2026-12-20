@@ -369,6 +369,7 @@ fn evidence_rows(evidence: &[EvidenceOutput]) -> Vec<Vec<Cell>> {
 /// What the text of one verdict shows: the verdict of a route, its counts, and the values
 /// of the run.
 struct Judged<'a> {
+    coverage: Option<&'a super::CoverageOutput>,
     metrics_settled: Option<bool>,
     policy: Option<&'a super::PolicyOutput>,
     status: Status,
@@ -398,6 +399,7 @@ impl Counted {
     fn of(rate_from: Option<RateSource>, shown: bool) -> Self {
         match rate_from {
             None => Self::Spans,
+            Some(RateSource::Prometheus) => Self::Requests { shown: false },
             Some(RateSource::Metrics) => Self::Requests { shown },
         }
     }
@@ -445,6 +447,7 @@ fn compare(page: &mut Page, output: &CompareOutput) {
             resolution: output.resolution.as_ref(),
             max_p95_increase_pct: output.max_p95_increase_pct,
             latency: output.latency.as_ref(),
+            coverage: output.coverage.as_deref(),
             policy: output.policy.as_deref(),
             evidence: &output.evidence,
             cluster: output.cluster.as_deref(),
@@ -590,6 +593,15 @@ fn judged(page: &mut Page, output: &Judged<'_>) {
     );
     page.blank();
     let mut facts = Vec::new();
+    if let Some(c) = output.coverage {
+        facts.push(vec![
+            left("Prometheus"),
+            left(format!(
+                "{} ({} baseline pods, {} candidate pods), traces not requested",
+                c.reason, c.baseline_pods, c.candidate_pods
+            )),
+        ]);
+    }
     if let Some(p) = output.policy {
         if p.probes_complete == Some(false) {
             facts.push(vec![
@@ -785,7 +797,7 @@ fn routes(page: &mut Page, output: &RoutesOutput) {
         .as_ref()
         .map(cluster_facts)
         .unwrap_or_default();
-    if output.rate_from.is_some() {
+    if output.rate_from == Some(RateSource::Metrics) {
         facts.push(rate_from_fact());
     }
     facts.extend(output.live.as_ref().map(window_fact));
@@ -811,6 +823,7 @@ fn routes(page: &mut Page, output: &RoutesOutput) {
                 resolution: route.resolution.as_ref(),
                 max_p95_increase_pct: output.max_p95_increase_pct,
                 latency: route.latency.as_ref(),
+                coverage: route.coverage.as_deref(),
                 policy: route.policy.as_deref(),
                 evidence: &route.evidence,
                 cluster: None,
@@ -1370,6 +1383,8 @@ fn compare_next(revisions: &[&RevisionOutput], rerun: &Rerun) -> Vec<Next> {
 
 fn next(output: &Output, rerun: &Rerun) -> Vec<Next> {
     match output {
+        Output::Compare(output) if output.coverage.is_some() => vec![],
+        Output::Routes(output) if output.rate_from == Some(RateSource::Prometheus) => vec![],
         Output::Compare(output) => {
             let doctor =
                 (output.status == Status::Inconclusive).then(|| doctor_next(rerun, route(rerun)));

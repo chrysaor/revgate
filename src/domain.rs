@@ -427,7 +427,29 @@ pub struct RevisionTally {
     pub http_5xx: u64,
 }
 
+#[derive(Clone, Debug)]
+pub struct Coverage {
+    pub reason: &'static str,
+    pub baseline_pods: usize,
+    pub candidate_pods: usize,
+}
+
 impl RevisionTally {
+    pub fn merge_replicas(&mut self, counts: &[(u64, u64)]) -> Option<()> {
+        let (observed, http_5xx) =
+            counts
+                .iter()
+                .try_fold((0u64, 0u64), |(n, f), &(other, errors)| {
+                    Some((
+                        n.checked_add(other)?.checked_add(errors)?,
+                        f.checked_add(errors)?,
+                    ))
+                })?;
+        self.observed = observed;
+        self.http_5xx = http_5xx;
+        Some(())
+    }
+
     pub fn count(revision: &Revision, spans: &[ServerSpan]) -> Self {
         let mine = spans.iter().filter(|s| &s.revision == revision);
         let (observed, http_5xx) =
