@@ -1031,9 +1031,9 @@ journeys() {
 		"$bin" revisions --imbh-url "$imbh_url" --namespace demo --deployment checkout --run-id "$revisions_run" \
 			--route 'GET /checkout' --timeout 30s >"$dir/stdout.json" 2>"$dir/stderr.txt" && revisions_status=0 || revisions_status=$?
 		echo "$revisions_status" >"$dir/exit-code.txt"
-		$traffic revisions "$imbh_url" "$revisions_run" --route 'GET /checkout' --report "$dir/stdout.json" \
-			--exit-code "$dir/exit-code.txt" --order "$baseline,$candidate" --replicasets "$dir/replicasets.txt" \
-			"$dir/before.jsonl" "$dir/during.jsonl" >"$dir/check.txt" && verdict_status=0 || verdict_status=$?
+		$traffic revisions "$imbh_url" "$revisions_run" "$dir/before.jsonl" "$dir/during.jsonl" \
+			--route 'GET /checkout' --report "$dir/stdout.json" --exit-code "$dir/exit-code.txt" \
+			--order "$baseline,$candidate" --replicasets "$dir/replicasets.txt" >"$dir/check.txt" && verdict_status=0 || verdict_status=$?
 		record kind-revisions "$verdict_status" "$dir"
 		cluster_revisions "$revisions_run" "$dir" "$baseline,$candidate"
 	else
