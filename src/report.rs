@@ -206,6 +206,8 @@ pub struct CompareOutput {
     latency: Option<LatencyChecks>,
     #[serde(skip_serializing_if = "Option::is_none")]
     policy: Option<Box<PolicyOutput>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    coverage: Option<Box<CoverageOutput>>,
     evidence: Vec<EvidenceOutput>,
     #[serde(skip_serializing_if = "Option::is_none")]
     cluster: Option<Box<ClusterSidesOutput>>,
@@ -217,12 +219,22 @@ pub struct CompareOutput {
     gate: Option<Box<GateOutput>>,
 }
 
+#[derive(Debug, Serialize)]
+struct CoverageOutput {
+    source: &'static str,
+    traces: &'static str,
+    reason: &'static str,
+    baseline_pods: usize,
+    candidate_pods: usize,
+}
+
 /// Where the requests of a `compare` were counted, when not from the spans.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RateSource {
     /// The cumulative histogram `http.server.request.duration`.
     Metrics,
+    Prometheus,
 }
 
 /// The window of live traffic that `compare --live` judged, as RFC 3339 times in UTC.
@@ -282,6 +294,8 @@ pub struct RouteOutput {
     latency: Option<LatencyChecks>,
     #[serde(skip_serializing_if = "Option::is_none")]
     policy: Option<Box<PolicyOutput>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    coverage: Option<Box<CoverageOutput>>,
     evidence: Vec<EvidenceOutput>,
     #[serde(skip)]
     kind: Kind,
@@ -466,6 +480,33 @@ impl Report {
         match &mut self.output {
             Output::Compare(compare) => compare.rate_from = Some(RateSource::Metrics),
             Output::Routes(routes) => routes.rate_from = Some(RateSource::Metrics),
+            _ => {}
+        }
+        self
+    }
+
+    #[must_use]
+    pub fn prometheus(mut self, coverage: Vec<crate::domain::Coverage>) -> Self {
+        let mut fields = coverage.into_iter().map(|c| {
+            Box::new(CoverageOutput {
+                source: "prometheus",
+                traces: "not_requested",
+                reason: c.reason,
+                baseline_pods: c.baseline_pods,
+                candidate_pods: c.candidate_pods,
+            })
+        });
+        match &mut self.output {
+            Output::Compare(o) => {
+                o.rate_from = Some(RateSource::Prometheus);
+                o.coverage = fields.next();
+            }
+            Output::Routes(o) => {
+                o.rate_from = Some(RateSource::Prometheus);
+                for r in &mut o.routes {
+                    r.coverage = fields.next();
+                }
+            }
             _ => {}
         }
         self
@@ -696,6 +737,7 @@ fn one_route(
             resolution: resolution.map(resolution_output),
             latency,
             policy: None,
+            coverage: None,
             evidence: evidence_output(evidence),
             cluster: None,
             gate: None,
@@ -722,6 +764,7 @@ fn route_output(
         delta_pp,
         resolution: resolution.map(resolution_output),
         latency: latency_checks(judged),
+        coverage: None,
         policy: assessment.map(|a| Box::new(a.into())),
         evidence: evidence_output(&judged.evidence),
         kind,

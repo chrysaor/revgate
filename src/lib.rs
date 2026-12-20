@@ -10,6 +10,7 @@ pub mod domain;
 pub mod imbh;
 #[cfg(feature = "mcp")]
 pub mod mcp;
+pub mod prometheus;
 pub mod report;
 pub mod rows;
 pub mod send;
