@@ -344,6 +344,12 @@ fn parity(rows: Vec<Value>, flags: &[&str], code: i32) {
     assert_eq!(actual, execute_source(&server, flags, code, true));
     for query in server.clickhouse_queries() {
         assert!(query.sql.starts_with("SELECT "));
+        for metric in [
+            "http_request_duration_seconds_bucket",
+            "http_request_duration_seconds_count",
+        ] {
+            assert_eq!(query.sql.contains(metric), flags.contains(&"--deadline-ms"));
+        }
         assert!(!query.sql.contains("checkout"));
         assert_eq!(query.param("table"), Some("snapshots"));
         assert_eq!(query.param("start"), Some("1767224700"));
@@ -402,4 +408,76 @@ fn clickhouse_partial_answers_fail_closed() {
                 .contains("secret")
         );
     }
+}
+
+#[test]
+fn clickhouse_deadline_parity() {
+    let flags = ["--deadline-ms", "2000", "--min-within-pct", "99"];
+    parity(histogram(90), &flags, 0);
+    parity(histogram(89), &flags, 1);
+    parity(
+        histogram(89),
+        &[
+            "--deadline-ms",
+            "2000",
+            "--min-within-pct",
+            "99",
+            "--route",
+            "GET /empty",
+        ],
+        1,
+    );
+    for i in 0..6 {
+        let mut rows = histogram(90);
+        match i {
+            0..=2 => {
+                rows.remove(i + 1);
+            }
+            3 => rows[1]["values"][7][1] = json!("0"),
+            4 => rows.push(rows[1].clone()),
+            _ => rows[2]["values"][15][1] = json!("1001"),
+        }
+        parity(rows, &flags, if i < 4 { 3 } else { 4 });
+    }
+}
+
+#[test]
+fn clickhouse_requires_complete_explicit_live_options() {
+    let server = FakeImbh::serving(vec![]);
+    for (skip, extra) in [
+        ("--until", vec![]),
+        ("--baseline-pods", vec![]),
+        ("--candidate-pods", vec![]),
+        ("--store", vec![]),
+        ("--clickhouse-metrics-table", vec![]),
+        ("", vec!["--strict"]),
+        ("", vec!["--rate-from", "metrics"]),
+        ("", vec!["--clickhouse-table", "otel_traces"]),
+    ] {
+        let mut args = vec!["compare".to_owned()];
+        for (flag, value) in [
+            ("--namespace", "demo"),
+            ("--deployment", "checkout"),
+            ("--route", "GET /checkout"),
+            ("--baseline", "blue"),
+            ("--candidate", "green"),
+            ("--expected-per-revision", "1000"),
+            ("--live", "15m"),
+            ("--until", "2026-01-01T00:00:00Z"),
+            ("--store", "clickhouse"),
+            ("--clickhouse-url", server.url.as_str()),
+            ("--clickhouse-metrics-table", "snapshots"),
+            ("--baseline-pods", "a,b"),
+            ("--candidate-pods", "c,d"),
+            ("--deadline-ms", "2000"),
+            ("--min-within-pct", "99"),
+        ] {
+            if flag != skip {
+                args.extend([flag, value].map(String::from));
+            }
+        }
+        args.extend(extra.into_iter().map(String::from));
+        assert_eq!(run_with_env(&args, &[]).status.code(), Some(2), "{args:?}");
+    }
+    assert_eq!(server.request_count(), 0);
 }

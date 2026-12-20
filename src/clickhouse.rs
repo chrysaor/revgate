@@ -461,6 +461,7 @@ impl Client {
         &self,
         q: &store::LiveQuery,
         timeout: Duration,
+        histogram: bool,
     ) -> Result<Vec<crate::aligned::Series>, QueryError> {
         #[derive(Deserialize)]
         struct Snapshot {
@@ -476,12 +477,18 @@ impl Client {
             failure: Option<String>,
         }
         let bad = || QueryError::new("ClickHouse metrics query failed".into());
+        let metrics = if histogram {
+            "AND metric IN ('http_requests_total','http_request_duration_seconds_bucket','http_request_duration_seconds_count') "
+        } else {
+            "AND metric='http_requests_total' "
+        };
         let parts = [
             "SELECT metric AS __name__, namespace, deployment, revision, pod_uid, method, route, status, nullIf(m.le,'') AS le, ",
             "arraySort(groupArray((toFloat64(ts),toString(value)))) AS points ",
             "FROM {database:Identifier}.{table:Identifier} AS m WHERE namespace={namespace:String} AND deployment={deployment:String} ",
             "AND revision IN ({baseline:String},{candidate:String}) AND concat(method,' ',route) IN {routes:Array(String)} ",
-            "AND ts BETWEEN {start:Int64} AND {end:Int64} AND metric='http_requests_total' ",
+            "AND ts BETWEEN {start:Int64} AND {end:Int64} ",
+            metrics,
             "GROUP BY metric, namespace, deployment, revision, pod_uid, method, route, status, m.le LIMIT 4097 ",
             "SETTINGS skip_unavailable_shards=0, result_overflow_mode='throw', read_overflow_mode='throw', group_by_overflow_mode='throw', timeout_overflow_mode='throw'",
         ];

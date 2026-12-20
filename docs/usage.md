@@ -674,3 +674,5 @@ revgate compare --namespace demo --deployment checkout --route 'GET /checkout' -
 ```
 
 Replace the Pod UIDs with the actual sets. A missing 5xx series for d yields missing_series and exit 3. Query errors exit 4. No trace fallback occurs. The absolute ceiling and strict comparison use the same validated counts.
+
+For the same deadline check as Prometheus, include http_request_duration_seconds_count with empty le and http_request_duration_seconds_bucket with le in seconds, including +Inf. Match every request counter by revision, Pod UID, route, method, status and timestamp. Append `--deadline-ms 2000 --min-within-pct 99` to the ClickHouse example. With 10,000 candidate requests, 9,900 within two seconds meets the deadline and 9,899 regresses. A missing two-second bucket holds the deadline verdict. Strict mode and deadlines cannot be combined.

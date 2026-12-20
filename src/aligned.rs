@@ -258,7 +258,7 @@ pub fn read(
         Source::Prometheus(endpoint) => {
             crate::prometheus::fetch(endpoint, q, timeout, deadline.is_some())?
         }
-        Source::Clickhouse(client) => client.snapshots(q, timeout)?,
+        Source::Clickhouse(client) => client.snapshots(q, timeout, deadline.is_some())?,
     };
     if series.len() > 4096 {
         return Err(invalid());

@@ -447,7 +447,7 @@ pub struct CompareArgs {
     #[arg(long,requires_all=["live","until","baseline_pods","candidate_pods"],conflicts_with_all=["imbh_url","imbh_ca_file","rate_from","clickhouse_url","tempo_url"],value_parser=SecretUrlParser::<crate::aligned::Endpoint>(PhantomData))]
     pub prometheus_url: Option<crate::aligned::Endpoint>,
     /// Exact classic histogram deadline in milliseconds.
-    #[arg(long,requires_all=["prometheus_url","min_within_pct"],conflicts_with="strict")]
+    #[arg(long,requires_all=["live","min_within_pct"],conflicts_with="strict")]
     pub deadline_ms: Option<NonZeroU64>,
     /// Minimum percentage of candidate requests within the deadline.
     #[arg(long, requires = "deadline_ms")]
@@ -876,9 +876,14 @@ impl Command {
         }
         if !ch
             && args.prometheus_url.is_none()
-            && (args.baseline_pods.is_some() || args.candidate_pods.is_some())
+            && (args.baseline_pods.is_some()
+                || args.candidate_pods.is_some()
+                || args.deadline_ms.is_some()
+                || args.min_within_pct.is_some())
         {
-            return Err(conflict("pod sets need an aligned metrics source"));
+            return Err(conflict(
+                "pod sets and deadlines need an aligned metrics source",
+            ));
         }
         if args.deadline_ms.is_some_and(|ms| ms.get() == u64::MAX) {
             return Err(conflict("deadline must be below the infinite bucket"));
