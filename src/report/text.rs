@@ -1627,6 +1627,81 @@ mod tests {
     }
 
     #[test]
+    fn mutation_gate_distinguishes_compare_only_and_incomplete_probes() {
+        use crate::domain::GateAction::{Nothing, Resume, Undo};
+        use crate::verdict::Policy;
+        let floor = NonZeroU64::new(100).unwrap();
+        for len in [1, 2] {
+            for regression in [false, true] {
+                let make_routes = |floor| {
+                    let mut routes = vec![];
+                    for name in ["GET /a", "POST /b"].into_iter().take(len) {
+                        let cand = tally(NEWER, 200, if regression { 40 } else { 0 });
+                        let verdict = crate::verdict::judge(
+                            &tally(OLDER, 200, 2),
+                            &cand,
+                            floor,
+                            "15".parse().unwrap(),
+                        );
+                        routes.push(route_verdict(name, verdict, cand));
+                    }
+                    routes
+                };
+                let routes = make_routes(floor);
+                let compare = |policy| {
+                    report::compare_with_policy(&routes, floor, "15".parse().unwrap(), None, policy)
+                };
+                let short_floor = NonZeroU64::new(500).unwrap();
+                let short_routes = make_routes(short_floor);
+                let short =
+                    report::compare(&short_routes, short_floor, "15".parse().unwrap(), None);
+                let text = render(&short, &rerun(), false);
+                assert!(text.contains("revgate doctor"), "{text}");
+                let normal = if regression { Undo } else { Resume };
+                let default = compare(Policy::default());
+                assert_eq!(default.gate_action(), normal);
+                let text = render(&default, &rerun(), false);
+                assert!(text.contains("the 5xx rate of the candidate"), "{text}");
+                assert!(!text.contains("per-route checks"), "{text}");
+                assert!(!text.contains("combined checks"), "{text}");
+                let strict = compare(Policy {
+                    strict: true,
+                    ..Policy::default()
+                });
+                assert_eq!(strict.gate_action(), normal);
+                assert!(!render(&strict, &rerun(), false).contains("unanswered"));
+                for policy in [
+                    Policy {
+                        ceiling: Some("25".parse().unwrap()),
+                        ..Policy::default()
+                    },
+                    Policy {
+                        incomplete_probes: true,
+                        ..Policy::default()
+                    },
+                ] {
+                    let output = compare(policy);
+                    assert_eq!(output.gate_action(), Nothing);
+                    let text = render(&output, &rerun(), false);
+                    assert_eq!(
+                        text.contains("some requested probes were unanswered"),
+                        policy.incomplete_probes,
+                        "{text}"
+                    );
+                    assert!(
+                        text.contains(if len == 1 {
+                            "per-route checks"
+                        } else {
+                            "combined checks across 2 routes"
+                        }),
+                        "{text}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn several_routes_show_the_worst_first_and_each_route_as_it_would_show_alone() {
         let pass = route_verdict(
             "GET /",
