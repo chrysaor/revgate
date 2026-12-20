@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -20,7 +21,9 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       code: ${{ steps.diff.outputs.code }}
-      rust: ${{ steps.diff.outputs.rust }}
+      mode: ${{ steps.diff.outputs.mode }}
+      shards: ${{ steps.diff.outputs.shards }}
+      count: ${{ steps.diff.outputs.count }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -29,7 +32,10 @@ jobs:
       - id: diff
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
-        run: scripts/ci-changes.sh "$BASE" >>"$GITHUB_OUTPUT"
+          HEAD_BRANCH: ${{ github.head_ref }}
+        run: |
+          scripts/ci-changes.sh "$BASE" >>"$GITHUB_OUTPUT"
+          python3 -I scripts/mutation-plan.py "$BASE" "$HEAD_BRANCH" >>"$GITHUB_OUTPUT"
 
   check:
     strategy:
@@ -85,21 +91,38 @@ jobs:
 
   mutants:
     needs: changes
-    if: ${{ needs.changes.outputs.rust == 'true' }}
+    if: ${{ needs.changes.outputs.mode != 'none' }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+        shard: ${{ fromJSON(needs.changes.outputs.shards) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+          fetch-depth: 0
       - run: rustup toolchain install stable --profile minimal
       - run: scripts/ci-install.sh cargo-mutants
-      - run: scripts/mutants.sh --shard "$SHARD/16"
+      - name: Run mutation shard
         env:
           SHARD: ${{ matrix.shard }}
+          COUNT: ${{ needs.changes.outputs.count }}
+          MODE: ${{ needs.changes.outputs.mode }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -- --sharding round-robin --shard "$SHARD/$COUNT"
+          case "$MODE" in
+            diff)
+              patch="$RUNNER_TEMP/mutations.diff"
+              git diff --no-renames --no-color "$BASE"...HEAD -- src >"$patch"
+              test -s "$patch"
+              set -- "$@" --in-diff "$patch"
+              ;;
+            full) ;;
+            *) exit 1 ;;
+          esac
+          scripts/mutants.sh "$@"
 
   imbh:
     needs: changes

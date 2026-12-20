@@ -4,7 +4,13 @@ set -eu
 self="$(cd "$(dirname -- "$0")" && pwd)/$(basename -- "$0")"
 cd "$(dirname -- "$self")/.."
 
-name="${REVGATE_KIND_NAME:-revgate-kind}"
+suite="${2:-rust}"
+if [ "${1:-}" = collector ]; then suite=collector; fi
+case "$suite" in
+rust) name="${REVGATE_KIND_NAME:-revgate-kind}" ;;
+collector) name="${REVGATE_KIND_NAME:-revgate-kind-collector}" ;;
+*) echo "unknown kind suite: $suite" >&2; exit 2 ;;
+esac
 k8s="${REVGATE_KIND_K8S:-1.37.0}"
 imbh_port="${REVGATE_KIND_IMBH_PORT:-14329}"
 app_port="${REVGATE_KIND_APP_PORT:-14330}"
@@ -17,8 +23,6 @@ kubeconfig="${TMPDIR:-/tmp}/revgate-kind-$name.kubeconfig"
 gate_kubeconfig="${TMPDIR:-/tmp}/revgate-kind-$name-gate.kubeconfig"
 manifest=deploy/kind/demo.yaml
 app_image="$(sed -n 's/^ *image: \(revgate-checkout:.*\)$/\1/p' "$manifest")"
-collector_manifest=deploy/kind/collector.yaml
-java_image="$(sed -n 's/^ *image: \(revgate-spring-example:.*\)$/\1/p' "$collector_manifest")"
 app_version="$(sed -n 's/^version = "\(.*\)"$/\1/p' examples/checkout/Cargo.toml)"
 bin=target/debug/revgate
 cluster_bin=target/kubernetes/debug/revgate
@@ -42,11 +46,9 @@ usage() {
 	cat <<EOF
 usage: scripts/verify-kind <command>
 
-  launch     build revgate, the checkout image, and the Spring Boot image, create kind cluster
-             $name (Kubernetes $k8s), deploy imbhd at $imbh_url and checkout at $app_url, and
-             deploy an OpenTelemetry Collector with the k8sattributes and transform processors
-             and the unchanged Spring Boot app checkout-java at $java_url, build the image of the
-             analysis Job of examples/rollout/argo-rollouts, and install Argo Rollouts v1.10.2 with
+  launch     build revgate and the Rust checkout image, create kind cluster
+             $name (Kubernetes $k8s), deploy imbhd at $imbh_url and checkout at $app_url,
+             build the Argo Rollouts analysis Job and install Argo Rollouts v1.10.2 with
              the Rollout checkout-canary
   doctor     check that the cluster is ours and that both services answer
   journeys   roll out revisions of checkout, send requests, judge them with revgate, read
@@ -57,15 +59,15 @@ usage: scripts/verify-kind <command>
              kubectl and jq of the host for a rollout that continues, one that it undoes, and one
              that it holds, run revgate gate with the narrow Role of examples/rollout/gate-rbac.yaml
              on a paused rollout as a dry run, then for a regression that it undoes and a pass that
-             it resumes, judge two revisions of checkout-java from the attributes that the
-             Collector adds, and run the analysis step of checkout-canary for a canary that is
+             it resumes, and run the analysis step of checkout-canary for a canary that is
              promoted, one that is aborted on a regression, and one that is aborted without a verdict
   action-runs
              roll out a baseline of checkout and two candidates, one that fails no request and
              one that fails 10 of 100, send 100 requests of a run to each side, and print the
              revisions, the run IDs, and the URL of imbhd as key=value lines for the action job
              of CI
-  all        launch, journeys, cleanup
+  all        launch, Rust rollout journeys, cleanup
+  collector  run the separate Spring Boot and OpenTelemetry Collector journey and clean up
   cleanup    delete the kind cluster that launch created
 
 environment: REVGATE_KIND_K8S (1.37.0 or 1.35.8), REVGATE_KIND_NAME, REVGATE_KIND_IMBH_PORT, REVGATE_KIND_APP_PORT,
@@ -174,8 +176,15 @@ launch() {
 	cargo build --quiet --locked
 	cargo build --quiet --locked --features kubernetes --target-dir target/kubernetes
 	docker build --quiet --tag "$app_image" examples/checkout >/dev/null
-	docker build --quiet --tag "$java_image" examples/spring-boot >/dev/null
-	docker build --quiet --tag "$judge_image" --file examples/rollout/argo-rollouts/Dockerfile . >/dev/null
+	if [ "$suite" = collector ]; then
+		collector_manifest=deploy/kind/collector.yaml
+		java_image="$(sed -n 's/^ *image: \(revgate-spring-example:.*\)$/\1/p' "$collector_manifest")"
+		docker build --quiet --tag "$java_image" examples/spring-boot >/dev/null
+		extra_image="$java_image"
+	else
+		docker build --quiet --tag "$judge_image" --file examples/rollout/argo-rollouts/Dockerfile . >/dev/null
+		extra_image="$judge_image"
+	fi
 	if cluster_exists; then
 		if ! ours; then
 			echo "a kind cluster named $name exists and launch did not create it"
@@ -201,17 +210,28 @@ nodes:
       - containerPort: 30080
         hostPort: $app_port
         listenAddress: 127.0.0.1
+EOF
+		if [ "$suite" = collector ]; then
+			cat >>"$cluster_config" <<EOF
       - containerPort: 30081
         hostPort: $java_port
         listenAddress: 127.0.0.1
 EOF
+		fi
 		kind create cluster --name "$name" --image "$node_image" --config "$cluster_config" \
 			--kubeconfig "$kubeconfig" --wait 180s
 		rm -f "$cluster_config"
 	fi
-	kind load docker-image "$app_image" "$java_image" "$judge_image" --name "$name"
+	kind load docker-image "$app_image" "$extra_image" --name "$name"
 	node_kubectl apply --filename - <"$manifest"
-	node_kubectl apply --filename - <"$collector_manifest"
+	if [ "$suite" = collector ]; then
+		node_kubectl apply --filename - <"$collector_manifest"
+		node_kubectl --namespace demo rollout status deployment/otel-collector --timeout=180s
+		node_kubectl --namespace demo rollout status deployment/checkout-java --timeout=180s
+		wait_for "imbhd at $imbh_url" imbh_answers
+		wait_for "checkout-java at $java_url" java_answers
+		return
+	fi
 	argo_rollouts_install="$(mktemp)"
 	curl --fail --silent --show-error --location --output "$argo_rollouts_install" "$argo_rollouts_url"
 	if [ "$(python3 -I -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$argo_rollouts_install")" != "$argo_rollouts_sha256" ]; then
@@ -227,13 +247,10 @@ EOF
 	node_kubectl apply --filename - <"$argo_rollouts_manifest"
 	node_kubectl --namespace demo rollout status deployment/imbhd --timeout=180s
 	node_kubectl --namespace demo rollout status deployment/checkout --timeout=180s
-	node_kubectl --namespace demo rollout status deployment/otel-collector --timeout=180s
-	node_kubectl --namespace demo rollout status deployment/checkout-java --timeout=180s
 	wait_for_canary promoted ""
 	wait_for "imbhd at $imbh_url" imbh_answers
 	wait_for "checkout at $app_url" app_answers
-	wait_for "checkout-java at $java_url" java_answers
-	echo "launch: kind cluster $name (Kubernetes $(server_version)) serves imbhd at $imbh_url, checkout at $app_url, and checkout-java at $java_url"
+	echo "launch: kind cluster $name (Kubernetes $(server_version)) serves imbhd at $imbh_url and checkout at $app_url"
 }
 
 doctor() {
@@ -840,8 +857,6 @@ PY
 
 journeys() {
 	require_ours
-	trap restore_rollout EXIT
-	trap 'exit 1' INT TERM
 	root="$(evidence_dir kind-journeys)"
 	summary="$root/summary.txt"
 	rollouts="$root/rollouts.txt"
@@ -852,6 +867,14 @@ journeys() {
 	suffix="$(date -u +%Y%m%dT%H%M%S)"
 	node_kubectl get node "$node" --output wide >"$root/cluster.txt"
 	echo "node image: $node_image" >>"$root/cluster.txt"
+	if [ "$suite" = collector ]; then
+		collector_journey
+		echo "evidence in $root"
+		[ "$failed" -eq 0 ]
+		return
+	fi
+	trap restore_rollout EXIT
+	trap 'exit 1' INT TERM
 	node_kubectl --namespace demo patch deployment checkout --type merge \
 		--patch '{"spec":{"paused":false,"minReadySeconds":0,"progressDeadlineSeconds":600}}' >/dev/null
 
@@ -1008,9 +1031,9 @@ journeys() {
 		"$bin" revisions --imbh-url "$imbh_url" --namespace demo --deployment checkout --run-id "$revisions_run" \
 			--route 'GET /checkout' --timeout 30s >"$dir/stdout.json" 2>"$dir/stderr.txt" && revisions_status=0 || revisions_status=$?
 		echo "$revisions_status" >"$dir/exit-code.txt"
-		$traffic revisions "$imbh_url" "$revisions_run" --route 'GET /checkout' --report "$dir/stdout.json" \
-			--exit-code "$dir/exit-code.txt" --order "$baseline,$candidate" --replicasets "$dir/replicasets.txt" \
-			"$dir/before.jsonl" "$dir/during.jsonl" >"$dir/check.txt" && verdict_status=0 || verdict_status=$?
+		$traffic revisions "$imbh_url" "$revisions_run" "$dir/before.jsonl" "$dir/during.jsonl" \
+			--route 'GET /checkout' --report "$dir/stdout.json" --exit-code "$dir/exit-code.txt" \
+			--order "$baseline,$candidate" --replicasets "$dir/replicasets.txt" >"$dir/check.txt" && verdict_status=0 || verdict_status=$?
 		record kind-revisions "$verdict_status" "$dir"
 		cluster_revisions "$revisions_run" "$dir" "$baseline,$candidate"
 	else
@@ -1069,7 +1092,6 @@ journeys() {
 	hold_rollout FAIL_PERCENT=10 ROLLOUT=9
 	gate_journey kind-gate-resume resume i=50
 
-	collector_journey
 	canary_journeys
 
 	echo "journeys: $count, failed: $failed, kubernetes: $(server_version), node image: $node_image" | tee -a "$summary"
@@ -1126,12 +1148,16 @@ launch) launch ;;
 doctor) doctor ;;
 journeys) journeys ;;
 action-runs) action_runs ;;
-all)
-	"$self" launch && all_status=0 || all_status=$?
-	if [ "$all_status" -eq 0 ]; then
-		"$self" journeys && all_status=0 || all_status=$?
+all | collector)
+	if [ "$suite" = collector ] && cluster_exists; then
+		echo "kind cluster $name already exists, left alone" >&2
+		exit 1
 	fi
-	"$self" cleanup && cleanup_status=0 || cleanup_status=$?
+	"$self" launch "$suite" && all_status=0 || all_status=$?
+	if [ "$all_status" -eq 0 ]; then
+		"$self" journeys "$suite" && all_status=0 || all_status=$?
+	fi
+	"$self" cleanup "$suite" && cleanup_status=0 || cleanup_status=$?
 	if [ "$all_status" -eq 0 ]; then
 		all_status="$cleanup_status"
 	fi
