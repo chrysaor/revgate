@@ -2952,6 +2952,32 @@ mod live {
     }
 
     #[test]
+    fn imbh_live_rejects_replica_and_deadline_options_before_querying() {
+        let imbh = FakeImbh::serving(vec![]);
+        for flags in [
+            vec!["--baseline-pods", "a"],
+            vec!["--candidate-pods", "b"],
+            vec!["--deadline-ms", "2000", "--min-within-pct", "99"],
+        ] {
+            let mut args = live_args(&imbh.url);
+            args.extend(flags.into_iter().map(String::from));
+            refused(
+                &args,
+                "pod sets and deadlines need an aligned metrics source",
+            );
+        }
+        for (flag, value, required) in [
+            ("--deadline-ms", "2000", "--min-within-pct"),
+            ("--min-within-pct", "99", "--deadline-ms"),
+        ] {
+            let mut args = live_args(&imbh.url);
+            args.extend([flag, value].map(String::from));
+            refused(&args, required);
+        }
+        assert_eq!(imbh.request_count(), 0);
+    }
+
+    #[test]
     fn a_run_id_and_a_live_window_exclude_each_other() {
         let url = "http://127.0.0.1:9";
         let mut both = live_args(url);
