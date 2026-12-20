@@ -1624,6 +1624,188 @@ mod tests {
     }
 
     #[test]
+    fn mutation_ceiling_is_compare_only_for_one_or_many_routes() {
+        use crate::domain::{GateAction, Percentage};
+        use crate::verdict::Policy;
+        let ceiling = "99.99".parse::<Percentage>().unwrap();
+        assert_eq!(ceiling.value(), 99.99);
+        let floor = NonZeroU64::new(100).unwrap();
+        let routes: Vec<_> = ["GET /a", "POST /b"]
+            .into_iter()
+            .map(|name| {
+                let candidate = tally(NEWER, 200, 0);
+                let verdict = crate::verdict::judge(
+                    &tally(OLDER, 200, 2),
+                    &candidate,
+                    floor,
+                    "15".parse().unwrap(),
+                );
+                route_verdict(name, verdict, candidate)
+            })
+            .collect();
+        for len in [1, 2] {
+            let output = report::compare_with_policy(
+                &routes[..len],
+                floor,
+                "15".parse().unwrap(),
+                None,
+                Policy {
+                    ceiling: Some(ceiling),
+                    ..Policy::default()
+                },
+            );
+            assert_eq!(output.status, Status::Pass);
+            assert_eq!(output.gate_action(), GateAction::Nothing);
+            let text = render(&output, &rerun(), false);
+            assert!(
+                text.contains(if len == 1 {
+                    "per-route checks"
+                } else {
+                    "combined checks across 2 routes"
+                }),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn mutation_gate_distinguishes_compare_only_and_incomplete_probes() {
+        use crate::domain::GateAction::{Nothing, Resume, Undo};
+        use crate::verdict::Policy;
+        let floor = NonZeroU64::new(100).unwrap();
+        for len in [1, 2] {
+            for regression in [false, true] {
+                let make_routes = |floor| {
+                    let mut routes = vec![];
+                    for name in ["GET /a", "POST /b"].into_iter().take(len) {
+                        let cand = tally(NEWER, 200, if regression { 40 } else { 0 });
+                        let verdict = crate::verdict::judge(
+                            &tally(OLDER, 200, 2),
+                            &cand,
+                            floor,
+                            "15".parse().unwrap(),
+                        );
+                        routes.push(route_verdict(name, verdict, cand));
+                    }
+                    routes
+                };
+                let routes = make_routes(floor);
+                let compare = |policy| {
+                    report::compare_with_policy(&routes, floor, "15".parse().unwrap(), None, policy)
+                };
+                let short_floor = NonZeroU64::new(500).unwrap();
+                let short_routes = make_routes(short_floor);
+                let short =
+                    report::compare(&short_routes, short_floor, "15".parse().unwrap(), None);
+                let text = render(&short, &rerun(), false);
+                assert!(text.contains("revgate doctor"), "{text}");
+                let normal = if regression { Undo } else { Resume };
+                let default = compare(Policy::default());
+                assert_eq!(default.gate_action(), normal);
+                let text = render(&default, &rerun(), false);
+                assert!(text.contains("the 5xx rate of the candidate"), "{text}");
+                assert!(!text.contains("per-route checks"), "{text}");
+                assert!(!text.contains("combined checks"), "{text}");
+                let strict = compare(Policy {
+                    strict: true,
+                    ..Policy::default()
+                });
+                assert_eq!(strict.gate_action(), normal);
+                assert!(!render(&strict, &rerun(), false).contains("unanswered"));
+                for policy in [
+                    Policy {
+                        ceiling: Some("25".parse().unwrap()),
+                        ..Policy::default()
+                    },
+                    Policy {
+                        incomplete_probes: true,
+                        ..Policy::default()
+                    },
+                ] {
+                    let output = compare(policy);
+                    assert_eq!(output.gate_action(), Nothing);
+                    let text = render(&output, &rerun(), false);
+                    assert_eq!(
+                        text.contains("some requested probes were unanswered"),
+                        policy.incomplete_probes,
+                        "{text}"
+                    );
+                    assert!(
+                        text.contains(if len == 1 {
+                            "per-route checks"
+                        } else {
+                            "combined checks across 2 routes"
+                        }),
+                        "{text}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mutation_aligned_deadlines_never_request_traces_or_change_rollouts() {
+        use crate::domain::{Coverage, DeadlineSample, GateAction};
+        for len in [1, 2] {
+            let label = "Prometheus";
+            for status in [Status::Pass, Status::Regression, Status::Inconclusive] {
+                let floor = NonZeroU64::new(100).unwrap();
+                let routes: Vec<_> = ["GET /a", "POST /b"]
+                    .into_iter()
+                    .take(len)
+                    .map(|name| {
+                        let cand = tally(
+                            NEWER,
+                            200,
+                            if status == Status::Regression { 40 } else { 0 },
+                        );
+                        route_verdict(
+                            name,
+                            crate::verdict::judge(
+                                &tally(OLDER, 200, 2),
+                                &cand,
+                                floor,
+                                "5".parse().unwrap(),
+                            ),
+                            cand,
+                        )
+                    })
+                    .collect();
+                let coverage = Coverage {
+                    reason: "complete",
+                    baseline_pods: 1,
+                    candidate_pods: 1,
+                    deadline: Some(DeadlineSample {
+                        milliseconds: NonZeroU64::new(2000).unwrap(),
+                        minimum: "99".parse().unwrap(),
+                        baseline: Ok(200),
+                        candidate: if status == Status::Inconclusive {
+                            Err("missing_deadline_bucket")
+                        } else {
+                            Ok(200)
+                        },
+                    }),
+                };
+                let output = report::compare(&routes, floor, "5".parse().unwrap(), None)
+                    .prometheus(vec![coverage; len]);
+                assert_eq!(output.status, status);
+                assert_eq!(output.gate_action(), GateAction::Nothing);
+                let text = render(&output, &rerun(), false);
+                assert!(text.contains(label), "{text}");
+                assert!(
+                    text.contains(if len == 1 {
+                        "per-route checks"
+                    } else {
+                        "combined checks across 2 routes"
+                    }),
+                    "{text}"
+                );
+                assert!(!text.contains("revgate doctor"), "{text}");
+            }
+        }
+    }
+
+    #[test]
     fn several_routes_show_the_worst_first_and_each_route_as_it_would_show_alone() {
         let pass = route_verdict(
             "GET /",

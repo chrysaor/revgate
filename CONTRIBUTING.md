@@ -26,7 +26,7 @@ Then check that the tests notice a change in the code. It needs cargo-mutants 27
 scripts/mutants.sh
 ```
 
-The script must report zero missed mutants. CI selects changed lines for ordinary source PRs and runs the full suite on main and release branches as described in [Mutation tests](docs/testing.md#mutation-tests).
+The script must report zero missed mutants. CI selects changed lines for ordinary source PRs and main pushes and runs the full suite nightly and before releases as described in [Mutation tests](docs/testing.md#mutation-tests).
 
 A new dependency must pass `cargo deny check`, which `cargo install cargo-deny --version 0.20.2 --locked` installs. `deny.toml` lists the allowed licenses.
 
@@ -86,7 +86,7 @@ Only a maintainer releases.
 1. Set the version in `Cargo.toml`, run `cargo check` to update `Cargo.lock`, and move the Unreleased section of `CHANGELOG.md` under the version and the date.
 2. Review the tests of the release, as [Test review before a release](docs/testing.md#test-review-before-a-release) describes. Fix each defect it finds in the same pull request or in one that merges first, and write the result in the description of the release pull request.
 3. Merge that change, then push the tag `v<version>` on `main`.
-4. The `release` workflow checks that the tag matches the crate version, creates the GitHub release, and attaches one archive and its SHA-256 for each of `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, and `aarch64-apple-darwin`.
+4. The `release` workflow requires a successful full mutation run on the tag, checks that the tag matches the crate version, creates the GitHub release, and attaches one archive and its SHA-256 for each of `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, and `aarch64-apple-darwin`.
 5. Run `cargo publish --locked`. crates.io never removes a published version, so do this last.
 6. Add the SHA-256 of each archive to the table in `action/install.sh`, set the default `version` of `action.yml` to the release, and check each hash against the `.sha256` file of the release and the hash that the build log of the `release` workflow printed. Until that change merges, the action installs the release before.
 
