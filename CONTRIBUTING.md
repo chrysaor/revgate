@@ -45,6 +45,8 @@ REVGATE_KIND_K8S=1.35.8 scripts/verify-kind all
 
 CI runs both.
 
+For a change to the Java agent example or Collector enrichment, run `scripts/verify-kind collector` separately. The **Java and Collector integration** workflow also supports manual runs. The default Rust rollout jobs do not build Spring Boot.
+
 ## Rules
 
 - Everything in the repository is English: code, docs, commit messages, and pull request text.

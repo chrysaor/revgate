@@ -10,7 +10,7 @@
 | `revgate.run_id` | Span | The `transform` processor, from the request header that the agent captures. |
 | `http.response.status_code` | Span | The agent. |
 
-[`deploy/kind/collector.yaml`](../deploy/kind/collector.yaml) is a complete setup: a Collector with both processors, its RBAC, and the Spring Boot app of [`examples/spring-boot`](../examples/spring-boot) with no OpenTelemetry code and no `pod-template-hash` in its environment. The journey `kind-collector` of `scripts/verify-kind` rolls that app from one revision to another, sends 100 requests to each with `revgate send`, and checks that `compare` reports the regression, that `doctor` passes every check, and that `revisions` lists the `pod-template-hash` labels of both ReplicaSets.
+[`deploy/kind/collector.yaml`](../deploy/kind/collector.yaml) is a complete setup: a Collector with both processors, its RBAC, and the Spring Boot app of [`examples/spring-boot`](../examples/spring-boot) with no OpenTelemetry code and no `pod-template-hash` in its environment. The separate journey `kind-collector` of `scripts/verify-kind collector` rolls that app from one revision to another, sends 100 requests to each with `revgate send`, and checks that `compare` reports the regression, that `doctor` passes every check, and that `revisions` lists the `pod-template-hash` labels of both ReplicaSets.
 
 ## The resource attributes: `k8s_attributes`
 

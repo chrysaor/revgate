@@ -30,7 +30,7 @@ The image sets these variables, and the deployment sets the rest:
 
 ## Run it in Kubernetes
 
-[`deploy/kind/collector.yaml`](../../deploy/kind/collector.yaml) deploys this image as the Deployment `checkout-java`, with a Collector that runs the `k8s_attributes` and `transform` processors. The Deployment sets no OpenTelemetry resource attribute and reads no label through the Downward API. `scripts/verify-kind all` builds the image, deploys both, and runs the journey `kind-collector`.
+[`deploy/kind/collector.yaml`](../../deploy/kind/collector.yaml) deploys this image as the Deployment `checkout-java`, with a Collector that runs the `k8s_attributes` and `transform` processors. The Deployment sets no OpenTelemetry resource attribute and reads no label through the Downward API. `scripts/verify-kind collector` builds the image, deploys both, and runs the journey `kind-collector`.
 
 ## Run it with Docker
 
