@@ -369,6 +369,7 @@ fn evidence_rows(evidence: &[EvidenceOutput]) -> Vec<Vec<Cell>> {
 /// What the text of one verdict shows: the verdict of a route, its counts, and the values
 /// of the run.
 struct Judged<'a> {
+    metrics_settled: Option<bool>,
     policy: Option<&'a super::PolicyOutput>,
     status: Status,
     expected_per_revision: u64,
@@ -437,6 +438,7 @@ fn compare(page: &mut Page, output: &CompareOutput) {
             status: output.status,
             expected_per_revision: output.expected_per_revision,
             max_delta_pp: output.max_delta_pp,
+            metrics_settled: output.metrics_settled,
             baseline: &output.baseline,
             candidate: &output.candidate,
             delta_pp: output.delta_pp,
@@ -541,6 +543,9 @@ fn latency_summary(status: Status, checks: &LatencyChecks) -> String {
 
 fn judged(page: &mut Page, output: &Judged<'_>) {
     let summary = match (output.status, output.delta_pp, output.latency) {
+        _ if output.metrics_settled == Some(false) => {
+            "metrics did not reach the end of the window".to_owned()
+        }
         _ if output.policy.is_some() => "per-route checks".to_owned(),
         (status, _, Some(checks)) => latency_summary(status, checks),
         (Status::Regression, _, _) => {
@@ -709,6 +714,13 @@ fn routes(page: &mut Page, output: &RoutesOutput) {
     let judged_latency = output.max_p95_increase_pct.is_some();
     let unit = Counted::of(output.rate_from, false).unit();
     let summary = match (output.status, judged_latency) {
+        _ if output
+            .routes
+            .iter()
+            .any(|r| r.metrics_settled == Some(false)) =>
+        {
+            "some metric windows are incomplete".to_owned()
+        }
         _ if output.routes.iter().any(|r| r.policy.is_some()) => {
             format!("combined checks across {total} routes")
         }
@@ -786,6 +798,7 @@ fn routes(page: &mut Page, output: &RoutesOutput) {
                 status: route.status,
                 expected_per_revision: output.expected_per_revision,
                 max_delta_pp: output.max_delta_pp,
+                metrics_settled: route.metrics_settled,
                 baseline: &route.baseline,
                 candidate: &route.candidate,
                 delta_pp: route.delta_pp,

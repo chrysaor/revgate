@@ -31,6 +31,7 @@
         "schema_version": { "const": 1 },
         "status": { "enum": ["pass", "regression", "inconclusive"] },
         "expected_per_revision": { "$ref": "#/$defs/expected_per_revision" },
+        "metrics_settled": { "const": false },
         "baseline": { "$ref": "#/$defs/tally" },
         "candidate": { "$ref": "#/$defs/tally" },
         "delta_pp": { "$ref": "#/$defs/delta_pp" },
@@ -74,6 +75,7 @@
         "status": { "const": "inconclusive" },
         "reason": { "enum": ["insufficient_spans"] },
         "expected_per_revision": { "$ref": "#/$defs/expected_per_revision" },
+        "metrics_settled": { "const": false },
         "baseline": { "$ref": "#/$defs/tally" },
         "candidate": { "$ref": "#/$defs/tally" },
         "max_delta_pp": { "$ref": "#/$defs/max_delta_pp" },
@@ -136,6 +138,7 @@
                 "properties": {
                   "route": { "$ref": "#/$defs/route" },
                   "status": { "enum": ["pass", "regression", "inconclusive"] },
+                  "metrics_settled": { "const": false },
                   "baseline": { "$ref": "#/$defs/tally" },
                   "candidate": { "$ref": "#/$defs/tally" },
                   "delta_pp": { "$ref": "#/$defs/delta_pp" },
@@ -162,6 +165,7 @@
                   "route": { "$ref": "#/$defs/route" },
                   "status": { "const": "inconclusive" },
                   "reason": { "enum": ["insufficient_spans"] },
+                  "metrics_settled": { "const": false },
                   "baseline": { "$ref": "#/$defs/tally" },
                   "candidate": { "$ref": "#/$defs/tally" },
                   "policy": { "$ref": "#/$defs/policy" },
@@ -382,7 +386,11 @@
       "description": "Without latency, a compared verdict is a pass or a regression. With it, the status is regression when a check regressed, otherwise inconclusive when the latency is inconclusive, otherwise pass.",
       "allOf": [
         {
-          "if": { "not": { "anyOf": [{ "required": ["latency"] }, { "required": ["policy"] }] } },
+          "if": { "required": ["metrics_settled"] },
+          "then": { "properties": { "status": { "enum": ["inconclusive", "regression"] } } }
+        },
+        {
+          "if": { "not": { "anyOf": [{ "required": ["metrics_settled"] }, { "required": ["latency"] }, { "required": ["policy"] }] } },
           "then": { "properties": { "status": { "enum": ["pass", "regression"] } } }
         },
         {
@@ -399,6 +407,7 @@
         {
           "if": {
             "required": ["regressions", "latency"],
+            "not": { "required": ["metrics_settled"] },
             "properties": { "regressions": { "maxItems": 0 }, "latency": { "properties": { "status": { "const": "pass" } } } }
           },
           "then": { "properties": { "status": { "const": "pass" } } }

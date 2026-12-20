@@ -79,6 +79,16 @@ fn compare(args: &CompareArgs) -> Report {
             args.store.attributes(),
         )
     };
+    let mut unsettled = Vec::new();
+    let mut record = |counts: &Vec<revgate::domain::CountedRequests>| {
+        unsettled = args
+            .routes
+            .as_slice()
+            .iter()
+            .filter(|route| counts.iter().any(|c| !c.settled && &c.route == *route))
+            .cloned()
+            .collect();
+    };
     let (polled, window) = match sample {
         Sample::Run(run_id) => {
             let query = args.span_query(run_id, baseline, candidate);
@@ -94,7 +104,9 @@ fn compare(args: &CompareArgs) -> Report {
                     let metrics = metrics();
                     store::poll_counted(
                         client.as_ref(),
-                        |query, timeout| metrics.request_counts(query, timeout),
+                        |query, timeout| {
+                            metrics.request_counts(query, timeout).inspect(&mut record)
+                        },
                         &query,
                         args.expected_per_revision,
                         timeout,
@@ -116,7 +128,7 @@ fn compare(args: &CompareArgs) -> Report {
             };
             let polled = store::poll_live(
                 |query, timeout| metrics.live_spans(query, timeout),
-                |query, timeout| metrics.live_counts(query, timeout),
+                |query, timeout| metrics.live_counts(query, timeout).inspect(&mut record),
                 &query,
                 args.expected_per_revision,
                 timeout,
@@ -143,6 +155,7 @@ fn compare(args: &CompareArgs) -> Report {
                     both: args.ceiling_scope.as_deref() == Some("both"),
                 },
             )
+            .with_unsettled(&unsettled)
             .with_cluster(cluster);
             match (window, args.rate_from) {
                 (Some(window), _) => judged.counted_by_metrics().live(window),

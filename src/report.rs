@@ -193,6 +193,8 @@ pub struct CompareOutput {
     #[serde(skip_serializing_if = "Option::is_none")]
     reason: Option<Reason>,
     expected_per_revision: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    metrics_settled: Option<bool>,
     baseline: TallyOutput,
     candidate: TallyOutput,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -272,6 +274,8 @@ pub struct RouteOutput {
     status: Status,
     #[serde(skip_serializing_if = "Option::is_none")]
     reason: Option<Reason>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    metrics_settled: Option<bool>,
     baseline: TallyOutput,
     candidate: TallyOutput,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -442,6 +446,36 @@ pub struct Report {
 }
 
 impl Report {
+    /// A partial metric window can show a breach but cannot establish a pass.
+    #[must_use]
+    pub fn with_unsettled(mut self, routes: &[crate::domain::Route]) -> Self {
+        if routes.is_empty() {
+            return self;
+        }
+        match &mut self.output {
+            Output::Compare(o) => {
+                o.metrics_settled = Some(false);
+                if o.status == Status::Pass {
+                    o.status = Status::Inconclusive;
+                }
+                self.status = o.status;
+            }
+            Output::Routes(o) => {
+                for route in &mut o.routes {
+                    if routes.iter().any(|r| r.as_str() == route.route) {
+                        route.metrics_settled = Some(false);
+                        route.kind = route.kind.max(Kind::Inconclusive);
+                        route.status = kind_status(route.kind);
+                    }
+                }
+                o.status = kind_status(worst(o.routes.iter().map(|r| r.kind)));
+                self.status = o.status;
+            }
+            _ => {}
+        }
+        self
+    }
+
     /// The report of `compare` with the ReplicaSet of each side that the Kubernetes mode read.
     /// Another report, or `None`, leaves the report as it is.
     #[must_use]
@@ -688,6 +722,7 @@ fn one_route(
             status,
             reason,
             expected_per_revision: expected_per_revision.get(),
+            metrics_settled: None,
             baseline: tally_output(baseline),
             candidate: tally_output(candidate),
             delta_pp,
@@ -717,6 +752,7 @@ fn route_output(
         route: judged.route.as_str().to_owned(),
         status: kind_status(kind),
         reason,
+        metrics_settled: None,
         baseline: tally_output(&judged.baseline),
         candidate: tally_output(&judged.candidate),
         delta_pp,
