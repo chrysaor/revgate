@@ -26,7 +26,7 @@ Then check that the tests notice a change in the code. It needs cargo-mutants 27
 scripts/mutants.sh
 ```
 
-The script must report zero missed mutants. CI runs it too.
+The script must report zero missed mutants. CI selects changed lines for ordinary source PRs and runs the full suite on main and release branches as described in [Mutation tests](docs/testing.md#mutation-tests).
 
 A new dependency must pass `cargo deny check`, which `cargo install cargo-deny --version 0.20.2 --locked` installs. `deny.toml` lists the allowed licenses.
 
