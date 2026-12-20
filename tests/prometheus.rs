@@ -695,3 +695,25 @@ fn mutation_empty_denominator_is_not_a_zero_error_rate() {
         assert_eq!(result.get("delta_pp").is_none(), empty);
     }
 }
+
+#[test]
+fn incomplete_metric_windows_do_not_suggest_trace_diagnostics() {
+    for multiple in [false, true] {
+        let data = matrix(fixture(9999, 6));
+        let server = FakeImbh::start(move |_| (200, data.to_string()));
+        let mut flags = vec!["--output", "text"];
+        if multiple {
+            flags.extend(["--route", "POST /cart"]);
+        }
+        let out = run_with_env(&source_args(&server, &flags, false), &[]);
+        assert_eq!(
+            out.status.code(),
+            Some(3),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let text = common::text_stdout(&out);
+        assert!(text.contains("Prometheus"), "{text}");
+        assert!(!text.contains("revgate doctor"), "{text}");
+    }
+}

@@ -95,9 +95,9 @@ The rule is zero missed mutants. A missed mutant is fixed by a test that fails o
 
 Mutation tests prove that the tests notice a change in behavior. They do not prove that the behavior is right.
 
-CI runs the full suite in 16 round-robin shards on pushes to main, manual runs and release PRs (branches starting with `release/` or `chore/release-`). A PR that changes the mutation runner, installer or exclusions, deletes a source or test file, or removes lines in integration tests or after the first Rust test marker in a source file also runs the full suite. The required ci job waits for the selected shards.
+The shared `mutations.yml` workflow runs the full suite in 16 round-robin shards every day at 02:00 Korea Standard Time (17:00 UTC on the preceding day). A manual CI run, a release PR (`release/*` or `chore/release-` followed by a version), or changes to the mutation runner, installer or exclusions also select all 16 shards. A tag must pass the full suite on its own commit before the release workflow creates a release or uploads files. Nightly results cannot substitute for this check.
 
-Other PRs with changes under src use four shards of `--in-diff` against the merge base. PRs with no source changes left after the full-suite checks skip mutation jobs. The ordinary test suite still runs. Added lines that weaken an existing test or changes in dependencies can affect unchanged code, which the diff run does not test. Require the full run before publishing. Use the manual ci workflow for a full run on any branch.
+Ordinary PRs and main pushes use four shards of `--in-diff` for Rust source changes, including edits alongside existing tests. A PR compares its merge base to the checked-out revision. A push compares the previous main tip to the new one. A missing or all-zero base or a divergent push selects the full suite. Unresolvable Git revisions fail the check. If no Rust source changed, ordinary PRs and pushes skip the shards. Test and dependency changes can weaken coverage in unchanged code, which only the full run checks. The required ci job waits for the mutation result even when no shards were selected.
 
 ### The build without TLS
 
@@ -129,7 +129,7 @@ The script also starts `grafana/tempo:3.1.1`, and the Collector exports every sp
 
 ## What CI runs
 
-`scripts/ci-changes.sh` reads the files that a pull request changes. A pull request that changes only documentation skips the real `imbhd`, kind, action, and mutation jobs. The mutation job also needs a change to the crate, its tests, or its configuration. A push to `main` runs every job.
+`scripts/ci-changes.sh` reads the files that a pull request changes. A pull request that changes only documentation skips the real `imbhd`, kind, action, and mutation jobs. Pushes to `main` retain the integration jobs. The [mutation plan](#mutation-tests) independently selects the mutation scope.
 
 The `ci` job waits for every other job and fails when one of them failed or was cancelled. It is the only required check of `main`, because GitHub reports a skipped matrix job under a name without its matrix value, and a required check with the full name would never arrive.
 
