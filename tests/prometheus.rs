@@ -27,7 +27,7 @@ fn fixture(n: u64, f: u64) -> Vec<Value> {
 fn matrix(rows: Vec<Value>) -> Value {
     json!({"status":"success","data":{"resultType":"matrix","result":rows}})
 }
-fn execute(server: &FakeImbh, extra: &[&str], code: i32) -> Value {
+fn source_args(server: &FakeImbh, extra: &[&str]) -> Vec<String> {
     let mut args = [
         "compare",
         "--namespace",
@@ -58,6 +58,10 @@ fn execute(server: &FakeImbh, extra: &[&str], code: i32) -> Value {
     .map(String::from)
     .to_vec();
     args.extend(extra.iter().map(|s| s.to_string()));
+    args
+}
+fn execute(server: &FakeImbh, extra: &[&str], code: i32) -> Value {
+    let args = source_args(server, extra);
     let out = run_with_env(&args, &[("REVGATE_PROMETHEUS_TOKEN", "redaction-sentinel")]);
     for stream in [&out.stdout, &out.stderr] {
         assert!(!String::from_utf8_lossy(stream).contains("redaction-sentinel"));
@@ -141,4 +145,190 @@ fn shared_policy_and_deadline() {
         (200, matrix(fixture(10000, 6)).to_string())
     });
     execute(&slow, &["--timeout", "50ms"], 4);
+}
+
+#[test]
+fn mutation_trusted_origins_with_and_without_tls() {
+    use revgate::prometheus::Endpoint;
+    assert_eq!(
+        "https://metrics.example".parse::<Endpoint>().is_ok(),
+        cfg!(feature = "tls")
+    );
+    for invalid in [
+        "http://metrics.example",
+        "http://127.0.0.1/path",
+        "http://user@127.0.0.1",
+        "http://127.0.0.1/?x=1",
+        "http://127.0.0.1/#a",
+    ] {
+        assert!(invalid.parse::<Endpoint>().is_err(), "{invalid}");
+    }
+    for valid in ["http://127.0.0.1:9090", "http://[::1]:9090/"] {
+        assert!(valid.parse::<Endpoint>().is_ok(), "{valid}");
+    }
+}
+
+#[test]
+fn mutation_distinct_pods() {
+    use revgate::prometheus::Pods;
+    let pods = (0..256)
+        .map(|n| format!("uid-{n}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    assert!(pods.parse::<Pods>().is_ok());
+    assert!("x".repeat(128).parse::<Pods>().is_ok());
+    for invalid in [
+        "x".repeat(129),
+        format!("{pods},more"),
+        "a,a".into(),
+        "a,".into(),
+        "bad!".into(),
+    ] {
+        assert!(invalid.parse::<Pods>().is_err());
+    }
+    let server = FakeImbh::serving(vec![]);
+    let mut args = source_args(&server, &[]);
+    let idx = args.iter().position(|v| v == "c,d").unwrap();
+    args[idx] = "b,c".into();
+    let out = run_with_env(&args, &[]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("disjoint"));
+    assert_eq!(server.request_count(), 0);
+}
+
+#[test]
+fn mutation_exact_selector_and_token_validation() {
+    let data = matrix(fixture(10000, 6)).to_string();
+    let server = FakeImbh::start(move |_| (200, data.clone()));
+    for bad in ["", "a b", "bad\ntoken"] {
+        let out = run_with_env(
+            &source_args(&server, &[]),
+            &[("REVGATE_PROMETHEUS_TOKEN", bad)],
+        );
+        assert_eq!(out.status.code(), Some(4));
+    }
+    assert_eq!(server.request_count(), 0);
+    execute(&server, &[], 0);
+    let requests = server.get_requests();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].1.contains(&(
+        "query".into(),
+        r#"http_requests_total{namespace="demo",deployment="checkout"}[901s]"#.into()
+    )));
+}
+
+#[test]
+fn mutation_bad_labels_and_imprecise_samples_fail_closed() {
+    for (key, value) in [
+        ("job", ""),
+        ("instance", ""),
+        ("method", "GET POST"),
+        ("method", ""),
+        ("route", "bad"),
+        ("status", "unknown"),
+    ] {
+        let mut rows = fixture(10000, 6);
+        rows[0]["metric"][key] = json!(value);
+        check(matrix(rows), &[], 4);
+    }
+    let mut rows = fixture(10000, 6);
+    rows[0]["values"][15][1] = json!("9007199254740992");
+    check(matrix(rows), &[], 4);
+    for key in ["warnings", "infos"] {
+        let mut data = matrix(fixture(10000, 6));
+        data[key] = json!(["partial"]);
+        check(data, &[], 4);
+    }
+    for field in ["status", "resultType"] {
+        let mut data = matrix(fixture(10000, 6));
+        if field == "status" {
+            data[field] = json!("error");
+        } else {
+            data["data"][field] = json!("vector");
+        }
+        check(data, &[], 4);
+    }
+}
+
+#[test]
+fn mutation_series_and_response_size_limits() {
+    {
+        let mut rows = fixture(10000, 6);
+        let mut unused = rows[0].clone();
+        unused["metric"]["namespace"] = json!("unrelated");
+        unused["values"] = json!([]);
+        rows.resize(4096, unused.clone());
+        for code in [0, 4] {
+            let data = matrix(rows.clone());
+            let body = data.to_string();
+            let server = FakeImbh::start(move |_| (200, body.clone()));
+            execute(&server, &[], code);
+            rows.push(unused.clone());
+        }
+        let data = matrix(fixture(10000, 6));
+        let body = data.to_string();
+        let server = FakeImbh::start(move |i| {
+            let mut padded = body.clone();
+            padded.extend(std::iter::repeat_n(' ', 16_777_216 + i - padded.len()));
+            (200, padded)
+        });
+        execute(&server, &[], 0);
+        execute(&server, &[], 4);
+    }
+}
+
+#[test]
+fn mutation_empty_denominator_is_not_a_zero_error_rate() {
+    for (baseline, candidate) in [(10000, 10000), (0, 10000), (10000, 0), (0, 0)] {
+        let mut rows = fixture(10000, 6);
+        for row in &mut rows {
+            let total = if row["metric"]["revision"] == "green" {
+                candidate
+            } else {
+                baseline
+            };
+            if total == 0 {
+                for point in row["values"].as_array_mut().unwrap() {
+                    point[1] = json!("100");
+                }
+            }
+        }
+        let empty = baseline == 0 || candidate == 0;
+        let code = if empty { 3 } else { 0 };
+
+        let result = check(matrix(rows), &[], code);
+        assert_eq!(result["baseline"]["observed"], baseline);
+        assert_eq!(result["candidate"]["observed"], candidate);
+        assert_eq!(
+            result["coverage"]["reason"],
+            if empty {
+                "empty_denominator"
+            } else {
+                "complete"
+            }
+        );
+        assert_eq!(result.get("delta_pp").is_none(), empty);
+    }
+}
+
+#[test]
+fn incomplete_metric_windows_do_not_suggest_trace_diagnostics() {
+    for multiple in [false, true] {
+        let data = matrix(fixture(9999, 6));
+        let server = FakeImbh::start(move |_| (200, data.to_string()));
+        let mut flags = vec!["--output", "text"];
+        if multiple {
+            flags.extend(["--route", "POST /cart"]);
+        }
+        let out = run_with_env(&source_args(&server, &flags), &[]);
+        assert_eq!(
+            out.status.code(),
+            Some(3),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let text = common::text_stdout(&out);
+        assert!(text.contains("Prometheus"), "{text}");
+        assert!(!text.contains("revgate doctor"), "{text}");
+    }
 }

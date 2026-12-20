@@ -20,7 +20,8 @@ impl FromStr for Endpoint {
             return Err(error);
         }
         match uri.scheme_str() {
-            Some("https") if cfg!(feature = "tls") => {}
+            #[cfg(feature = "tls")]
+            Some("https") => {}
             Some("http") if matches!(uri.host(), Some("127.0.0.1" | "[::1]")) => {}
             _ => return Err(error),
         }
