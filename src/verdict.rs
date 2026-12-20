@@ -165,25 +165,31 @@ fn upper_pct(t: &RevisionTally) -> f64 {
     if k > EXACT_MAX {
         return 100.0 * (k as f64 / n + (20_f64.ln() / (2.0 * n)).sqrt()).min(1.0);
     }
-    let (mut lo, mut hi) = (0.0_f64, 1.0_f64);
-    for _ in 0..128 {
-        let p = (lo + hi) * 0.5;
-        if p == lo || p == hi {
-            break;
-        }
+    invert_lower_tail(|p| {
         let mut term = (n * (-p).ln_1p()).exp();
         let mut sum = term;
         for i in 1..=k {
             term *= ((t.observed - i + 1) as f64 / i as f64) * (p / (1.0 - p));
             sum += term;
         }
-        if sum > 0.05 {
+        sum
+    }) * 100.0
+}
+
+fn invert_lower_tail(mut tail: impl FnMut(f64) -> f64) -> f64 {
+    let (mut lo, mut hi) = (0.0_f64, 1.0_f64);
+    for _ in 0..128 {
+        let p = (lo + hi) * 0.5;
+        if p == lo || p == hi {
+            break;
+        }
+        if tail(p) > 0.05 {
             lo = p;
         } else {
             hi = p;
         }
     }
-    hi * 100.0
+    hi
 }
 
 impl Policy {
@@ -681,6 +687,97 @@ mod tests {
             revision: revision.parse().unwrap(),
             observed,
             http_5xx,
+        }
+    }
+
+    #[test]
+    fn mutation_exact_tail_stops_at_adjacent_probabilities() {
+        for threshold in [0.5_f64, 0.5_f64.next_up()] {
+            let mut evaluated = std::collections::BTreeSet::new();
+            let upper = invert_lower_tail(|p: f64| {
+                assert!(evaluated.insert(p.to_bits()));
+                if p < threshold {
+                    0.1
+                } else if p == threshold {
+                    0.05
+                } else {
+                    0.01
+                }
+            });
+            assert_eq!(upper, threshold);
+        }
+    }
+
+    #[test]
+    fn mutation_confidence_boundaries() {
+        assert_eq!("100".parse::<Percentage>().unwrap().value(), 100.0);
+        assert!("101".parse::<Percentage>().is_err());
+        assert_eq!("99.99".parse::<Percentage>().unwrap().value(), 99.99);
+        for (k, expected) in [
+            (2, 0.6282284546723427),
+            (64, 7.82153559715572),
+            (65, 10.370227560204949),
+            (999, 100.0),
+        ] {
+            let actual = upper_pct(&tally("a", 1000, k));
+            assert!((actual - expected).abs() < 1e-10, "{k}: {actual}");
+        }
+    }
+
+    #[test]
+    fn mutation_strict_both_requires_independent_baseline_support() {
+        let floor = NonZeroU64::new(1000).unwrap();
+        let margin = "10".parse().unwrap();
+        let baseline = tally("base", 2000, 0);
+        let candidate = tally("cand", 3000, 0);
+        let route = RouteVerdict {
+            route: "GET /".parse().unwrap(),
+            verdict: judge(&baseline, &candidate, floor, margin),
+            baseline,
+            candidate,
+            latency: None,
+            evidence: vec![],
+        };
+        for (both, limit, want) in [
+            (false, "0.1", Kind::Pass),
+            (true, "0.1", Kind::Inconclusive),
+            (true, "0.15", Kind::Pass),
+            (true, "0.09", Kind::Inconclusive),
+        ] {
+            let policy = Policy {
+                strict: true,
+                both,
+                ceiling: Some(limit.parse().unwrap()),
+                incomplete_probes: false,
+            };
+            let assessment = policy.assess(&route, floor, margin).unwrap();
+            assert_eq!(assessment.kind, want, "{both} {limit}");
+            assert_eq!(
+                assessment.confidence.unwrap().baseline_upper_pct.is_some(),
+                both
+            );
+        }
+    }
+
+    #[test]
+    fn mutation_deadline_rejects_impossible_counts() {
+        for (base, cand) in [(1001, 1000), (1000, 1001)] {
+            let sample = crate::domain::DeadlineSample {
+                milliseconds: NonZeroU64::new(2000).unwrap(),
+                minimum: "99".parse().unwrap(),
+                baseline: Ok(base),
+                candidate: Ok(cand),
+            };
+            let outcome = judge_deadline(&sample, 1000, 1000, 1000);
+            assert_eq!(outcome.kind, Kind::Inconclusive);
+            assert_eq!(
+                if base > 1000 {
+                    outcome.baseline_reason
+                } else {
+                    outcome.candidate_reason
+                },
+                "invalid_count"
+            );
         }
     }
 
