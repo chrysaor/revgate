@@ -40,16 +40,21 @@ impl FakeImbh {
         accept: impl Fn(TcpStream) -> io::Result<S> + Send + 'static,
         respond: impl Fn(usize) -> (u16, String) + Send + 'static,
     ) -> Self {
-        Self::serve(scheme, accept, move |index, _| respond(index))
+        Self::serve(scheme, accept, "", move |index, _| respond(index))
     }
 
     pub fn routing(respond: impl Fn(&str) -> (u16, String) + Send + 'static) -> Self {
-        Self::serve("http", Ok, move |_, request_line| respond(request_line))
+        Self::serve("http", Ok, "", move |_, request_line| respond(request_line))
+    }
+
+    pub fn with_header(header: &'static str, body: String) -> Self {
+        Self::serve("http", Ok, header, move |_, _| (200, body.clone()))
     }
 
     fn serve<S: Read + Write>(
         scheme: &str,
         accept: impl Fn(TcpStream) -> io::Result<S> + Send + 'static,
+        header: &'static str,
         respond: impl Fn(usize, &str) -> (u16, String) + Send + 'static,
     ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -72,7 +77,7 @@ impl FakeImbh {
                 };
                 let (status, body) = respond(index, &request_line);
                 let head = format!(
-                    "HTTP/1.1 {status} Fake\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    "HTTP/1.1 {status} Fake\r\n{header}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     body.len()
                 );
                 let _ = stream.write_all(head.as_bytes());
@@ -299,6 +304,7 @@ pub fn on_terminal(args: &[String], vars: &[(&str, &str)]) -> (Option<i32>, Stri
 pub fn with_env<'a>(command: &'a mut Command, vars: &[(&str, &str)]) -> &'a mut Command {
     warm_up();
     command
+        .env_remove("REVGATE_PROMETHEUS_TOKEN")
         .env_remove("REVGATE_IMBH_URL")
         .env_remove("REVGATE_IMBH_CA_FILE")
         .env_remove("REVGATE_STORE")
