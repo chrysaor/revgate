@@ -16,7 +16,7 @@ cargo test --locked --features kubernetes
 cargo clippy --all-targets --locked --features mcp -- --deny warnings
 cargo test --locked --features mcp --lib --bins --test mcp
 cargo clippy --all-targets --locked --no-default-features -- --deny warnings
-cargo test --locked --no-default-features --test compare --test send without_tls
+cargo test --locked --no-default-features --test compare --test send --test prometheus without_tls
 cargo fmt --check --manifest-path examples/checkout/Cargo.toml
 cargo clippy --all-targets --locked --manifest-path examples/checkout/Cargo.toml -- --deny warnings
 cargo test --locked --manifest-path examples/checkout/Cargo.toml
