@@ -1210,7 +1210,9 @@ fn tool_command() -> clap::Command {
 /// fixes when it starts: the output format, which is always JSON, the Kubernetes mode, and the
 /// help.
 #[cfg(feature = "mcp")]
-const NOT_IN_TOOLS: [&str; 7] = [
+const NOT_IN_TOOLS: [&str; 9] = [
+    "deadline_ms",
+    "min_within_pct",
     "prometheus_url",
     "baseline_pods",
     "candidate_pods",
