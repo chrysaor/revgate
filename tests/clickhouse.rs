@@ -123,6 +123,62 @@ fn json_stdout(output: &Output, schema: &str) -> Value {
 }
 
 #[test]
+fn clickhouse_ceiling_matrix() {
+    for (b, c, code) in [
+        (5, 10, 0),
+        (5, 11, 1),
+        (9, 11, 1),
+        (0, 6, 1),
+        (200, 200, 1),
+        (200, 1, 3),
+    ] {
+        let mut spans = rows(BASELINE, 10000, b);
+        spans.extend(rows(CANDIDATE, 10000, c));
+        let server = clickhouse(spans);
+        let mut args = with(
+            compare_args(&server.url),
+            "--expected-per-revision",
+            "10000",
+        );
+        args.extend(
+            [
+                "--max-delta-pp",
+                "0.05",
+                "--max-5xx-pct",
+                "0.1",
+                "--ceiling-scope",
+                "both",
+            ]
+            .map(String::from),
+        );
+        let output = run(&args, &[]);
+        assert_eq!(
+            output.status.code(),
+            Some(code),
+            "{}",
+            stdout_and_stderr(&output)
+        );
+        let report = json_stdout(&output, COMPARE_SCHEMA);
+        assert_eq!(
+            report["policy"]["candidate"],
+            if c > 10 {
+                "above_ceiling"
+            } else {
+                "within_ceiling"
+            }
+        );
+        assert_eq!(
+            report["policy"]["baseline"],
+            if b > 10 {
+                "unhealthy_baseline"
+            } else {
+                "within_ceiling"
+            }
+        );
+    }
+}
+
+#[test]
 fn compare_judges_the_rows_of_clickhouse_with_the_rules_of_imbh() {
     let mut served = rows(BASELINE, 100, 0);
     served.extend(rows(CANDIDATE, 100, 10));
