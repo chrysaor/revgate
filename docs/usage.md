@@ -633,3 +633,19 @@ http_requests_total{namespace="demo",deployment="checkout",revision="green",pod_
 ```
 
 Replace the sample UIDs with the exact inventory. Optional job and instance labels cannot introduce another series for the same key. With 10,000 each, 5 versus 6 failures passes. Remove the 5xx series for d and coverage.reason becomes missing_series (exit 3). A partial query fails with exit 4. The v1 extension adds rate_from=prometheus and per-route coverage with traces=not_requested. No trace connection is made. Both ceiling and strict checks consume these counts. This source is available only in compare through the CLI. Gate, MCP and the tagged Action do not expose live counters.
+
+## Live deadline buckets
+
+With the aligned counter and histogram mapping, run
+
+```sh
+revgate compare --namespace demo --deployment checkout --route 'GET /checkout' --baseline blue --candidate green --expected-per-revision 1000 --live 15m --until 2026-01-01T00:00:00Z --prometheus-url http://127.0.0.1:9090 --baseline-pods a,b --candidate-pods c,d --max-delta-pp 0.02 --deadline-ms 2000 --min-within-pct 99
+```
+
+The same live window applies to both revisions. With zero errors and 900/900 plus 90/100 the candidate meets the limit. Change the second replica to 89/100 and the deadline field in the v1 response shows the regression (exit 1).
+
+```json
+{"deadline":{"milliseconds":2000,"min_within_pct":99,"baseline":{"within":1000,"total":1000,"reason":"meets_minimum"},"candidate":{"within":989,"total":1000,"reason":"below_minimum"},"status":"regression","rate_status":"pass"}}
+```
+
+Use --deadline-ms and --min-within-pct together in CLI compare. Gate, Action and MCP do not expose this measurement. Treat exit 3, exit 4, other failures and missing output as holds.

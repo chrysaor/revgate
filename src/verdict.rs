@@ -266,6 +266,40 @@ impl Policy {
     }
 }
 
+#[derive(Debug)]
+pub struct DeadlineVerdict {
+    pub kind: Kind,
+    pub baseline_reason: &'static str,
+    pub candidate_reason: &'static str,
+}
+
+pub fn judge_deadline(
+    sample: &crate::domain::DeadlineSample,
+    baseline: u64,
+    candidate: u64,
+    floor: u64,
+) -> DeadlineVerdict {
+    let check = |count: Result<u64, &'static str>, total| match count {
+        Err(reason) => (Kind::Inconclusive, reason),
+        Ok(_) if total < floor || total == 0 => (Kind::Inconclusive, "insufficient"),
+        Ok(n) if n > total => (Kind::Inconclusive, "invalid_count"),
+        Ok(n) if sample.minimum.compare(n, total).is_lt() => (Kind::Regression, "below_minimum"),
+        Ok(_) => (Kind::Pass, "meets_minimum"),
+    };
+    let (b, baseline_reason) = check(sample.baseline, baseline);
+    let (c, candidate_reason) = check(sample.candidate, candidate);
+    let kind = if b == Kind::Inconclusive || c == Kind::Inconclusive {
+        Kind::Inconclusive
+    } else {
+        c
+    };
+    DeadlineVerdict {
+        kind,
+        baseline_reason,
+        candidate_reason,
+    }
+}
+
 /// The verdict of one route and the counts and evidence that it rests on. `verdict` judges
 /// the 5xx rate, and `latency` judges the p95 latency when a limit is given and the rate is
 /// conclusive.
@@ -642,6 +676,28 @@ mod tests {
             observed,
             http_5xx,
         }
+    }
+
+    #[test]
+    fn deadline_requires_complete_populations() {
+        let mut sample = crate::domain::DeadlineSample {
+            milliseconds: NonZeroU64::new(2000).unwrap(),
+            minimum: "99".parse().unwrap(),
+            baseline: Ok(990),
+            candidate: Ok(990),
+        };
+        assert_eq!(judge_deadline(&sample, 1000, 1000, 1000).kind, Kind::Pass);
+        sample.candidate = Ok(989);
+        assert_eq!(
+            judge_deadline(&sample, 1000, 1000, 1000).kind,
+            Kind::Regression
+        );
+        assert_eq!(
+            judge_deadline(&sample, 1000, 999, 1000).kind,
+            Kind::Inconclusive
+        );
+        sample.baseline = Ok(0);
+        assert_eq!(judge_deadline(&sample, 0, 1000, 1).kind, Kind::Inconclusive);
     }
 
     #[test]

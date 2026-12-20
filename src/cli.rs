@@ -444,6 +444,12 @@ pub struct CompareArgs {
     /// Read aligned minute counters from this Prometheus origin without traces.
     #[arg(long,requires_all=["live","until","baseline_pods","candidate_pods"],conflicts_with_all=["imbh_url","imbh_ca_file","rate_from","clickhouse_url","tempo_url"],value_parser=SecretUrlParser::<crate::prometheus::Endpoint>(PhantomData))]
     pub prometheus_url: Option<crate::prometheus::Endpoint>,
+    /// Exact classic histogram deadline in milliseconds.
+    #[arg(long,requires_all=["prometheus_url","min_within_pct"],conflicts_with="strict")]
+    pub deadline_ms: Option<NonZeroU64>,
+    /// Minimum percentage of candidate requests within the deadline.
+    #[arg(long, requires = "deadline_ms")]
+    pub min_within_pct: Option<crate::domain::Percentage>,
     /// Comma-separated expected baseline pod UIDs.
     #[arg(long, requires = "prometheus_url")]
     pub baseline_pods: Option<crate::prometheus::Pods>,
@@ -849,6 +855,9 @@ impl Command {
             return Ok(());
         };
         let conflict = |message| Cli::command().error(ErrorKind::ArgumentConflict, message);
+        if args.deadline_ms.is_some_and(|ms| ms.get() == u64::MAX) {
+            return Err(conflict("deadline must be below the infinite bucket"));
+        }
         if let (Some(base), Some(cand), Some(until), Some(live)) = (
             &args.baseline_pods,
             &args.candidate_pods,

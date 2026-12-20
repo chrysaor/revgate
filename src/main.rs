@@ -119,7 +119,15 @@ fn compare(args: &CompareArgs) -> Report {
                 &args.baseline_pods,
                 &args.candidate_pods,
             ) {
-                revgate::prometheus::read(endpoint, base, cand, &query, timeout).map(|result| {
+                revgate::prometheus::read(
+                    endpoint,
+                    base,
+                    cand,
+                    &query,
+                    timeout,
+                    args.deadline_ms.zip(args.min_within_pct),
+                )
+                .map(|result| {
                     coverage = Some(result.coverage);
                     result.observations
                 })

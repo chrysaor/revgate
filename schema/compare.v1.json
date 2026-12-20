@@ -41,6 +41,7 @@
         "latency": { "$ref": "#/$defs/latency" },
         "regressions": { "$ref": "#/$defs/regressions" },
         "warnings": { "$ref": "#/$defs/warnings" },
+        "deadline": { "$ref": "#/$defs/deadline" },
         "coverage": { "$ref": "#/$defs/coverage" },
         "policy": { "$ref": "#/$defs/policy" },
         "evidence": { "$ref": "#/$defs/evidence" },
@@ -79,6 +80,7 @@
         "candidate": { "$ref": "#/$defs/tally" },
         "max_delta_pp": { "$ref": "#/$defs/max_delta_pp" },
         "max_p95_increase_pct": { "$ref": "#/$defs/max_p95_increase_pct" },
+        "deadline": { "$ref": "#/$defs/deadline" },
         "coverage": { "$ref": "#/$defs/coverage" },
         "policy": { "$ref": "#/$defs/policy" },
         "evidence": { "$ref": "#/$defs/evidence" },
@@ -146,6 +148,7 @@
                   "latency": { "$ref": "#/$defs/latency" },
                   "regressions": { "$ref": "#/$defs/regressions" },
                   "warnings": { "$ref": "#/$defs/warnings" },
+                  "deadline": { "$ref": "#/$defs/deadline" },
                   "coverage": { "$ref": "#/$defs/coverage" },
                   "policy": { "$ref": "#/$defs/policy" },
                   "evidence": { "$ref": "#/$defs/evidence" }
@@ -167,6 +170,7 @@
                   "reason": { "enum": ["insufficient_spans"] },
                   "baseline": { "$ref": "#/$defs/tally" },
                   "candidate": { "$ref": "#/$defs/tally" },
+                  "deadline": { "$ref": "#/$defs/deadline" },
                   "coverage": { "$ref": "#/$defs/coverage" },
                   "policy": { "$ref": "#/$defs/policy" },
                   "evidence": { "$ref": "#/$defs/evidence" }
@@ -359,6 +363,29 @@
       "uniqueItems": true,
       "items": { "enum": ["http_5xx_rate", "p95_latency"] }
     },
+    "deadline_side": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["within", "total", "reason"],
+      "properties": {
+        "within": { "type": ["integer", "null"], "minimum": 0 },
+        "total": { "type": "integer", "minimum": 0 },
+        "reason": { "enum": ["insufficient", "missing_population", "missing_count", "missing_infinite_bucket", "missing_deadline_bucket", "missing_series", "counter_reset", "scrape_gap", "invalid_count", "below_minimum", "meets_minimum"] }
+      }
+    },
+    "deadline": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["milliseconds", "min_within_pct", "baseline", "candidate", "status", "rate_status"],
+      "properties": {
+        "milliseconds": { "type": "integer", "minimum": 1 },
+        "min_within_pct": { "type": "number", "minimum": 0, "maximum": 100 },
+        "status": { "enum": ["pass", "regression", "inconclusive"] },
+        "rate_status": { "enum": ["pass", "regression", "inconclusive"] },
+        "baseline": { "$ref": "#/$defs/deadline_side" },
+        "candidate": { "$ref": "#/$defs/deadline_side" }
+      }
+    },
     "coverage": {
       "type": "object",
       "additionalProperties": false,
@@ -398,7 +425,7 @@
       "description": "Without latency, a compared verdict is a pass or a regression. With it, the status is regression when a check regressed, otherwise inconclusive when the latency is inconclusive, otherwise pass.",
       "allOf": [
         {
-          "if": { "not": { "anyOf": [{ "required": ["latency"] }, { "required": ["policy"] }] } },
+          "if": { "not": { "anyOf": [{ "required": ["latency"] }, { "required": ["policy"] }, { "required": ["deadline"] }] } },
           "then": { "properties": { "status": { "enum": ["pass", "regression"] } } }
         },
         {

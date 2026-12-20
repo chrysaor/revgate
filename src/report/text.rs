@@ -369,6 +369,7 @@ fn evidence_rows(evidence: &[EvidenceOutput]) -> Vec<Vec<Cell>> {
 /// What the text of one verdict shows: the verdict of a route, its counts, and the values
 /// of the run.
 struct Judged<'a> {
+    deadline: Option<&'a super::DeadlineOutput>,
     coverage: Option<&'a super::CoverageOutput>,
     policy: Option<&'a super::PolicyOutput>,
     status: Status,
@@ -445,6 +446,7 @@ fn compare(page: &mut Page, output: &CompareOutput) {
             resolution: output.resolution.as_ref(),
             max_p95_increase_pct: output.max_p95_increase_pct,
             latency: output.latency.as_ref(),
+            deadline: output.deadline.as_deref(),
             coverage: output.coverage.as_deref(),
             policy: output.policy.as_deref(),
             evidence: &output.evidence,
@@ -544,7 +546,7 @@ fn latency_summary(status: Status, checks: &LatencyChecks) -> String {
 
 fn judged(page: &mut Page, output: &Judged<'_>) {
     let summary = match (output.status, output.delta_pp, output.latency) {
-        _ if output.policy.is_some() => "per-route checks".to_owned(),
+        _ if output.policy.is_some() || output.deadline.is_some() => "per-route checks".to_owned(),
         (status, _, Some(checks)) => latency_summary(status, checks),
         (Status::Regression, _, _) => {
             "the 5xx rate of the candidate rose by more than the allowance".to_owned()
@@ -588,6 +590,26 @@ fn judged(page: &mut Page, output: &Judged<'_>) {
     );
     page.blank();
     let mut facts = Vec::new();
+    if let Some(d) = output.deadline {
+        facts.push(vec![
+            left("deadline"),
+            left(format!(
+                "{}% within {} ms ({:?}), rate {:?}",
+                d.min_within_pct, d.milliseconds, d.status, d.rate_status
+            )),
+        ]);
+        for (side, s) in [("baseline", &d.baseline), ("candidate", &d.candidate)] {
+            facts.push(vec![
+                left(side),
+                left(format!(
+                    "{}/{} {}",
+                    s.within.map_or_else(|| "-".into(), |n| n.to_string()),
+                    s.total,
+                    s.reason
+                )),
+            ]);
+        }
+    }
     if let Some(c) = output.coverage {
         facts.push(vec![
             left("Prometheus"),
@@ -721,7 +743,11 @@ fn routes(page: &mut Page, output: &RoutesOutput) {
     let judged_latency = output.max_p95_increase_pct.is_some();
     let unit = Counted::of(output.rate_from, false).unit();
     let summary = match (output.status, judged_latency) {
-        _ if output.routes.iter().any(|r| r.policy.is_some()) => {
+        _ if output
+            .routes
+            .iter()
+            .any(|r| r.policy.is_some() || r.deadline.is_some()) =>
+        {
             format!("combined checks across {total} routes")
         }
         (Status::Regression, false) => format!(
@@ -804,6 +830,7 @@ fn routes(page: &mut Page, output: &RoutesOutput) {
                 resolution: route.resolution.as_ref(),
                 max_p95_increase_pct: output.max_p95_increase_pct,
                 latency: route.latency.as_ref(),
+                deadline: route.deadline.as_deref(),
                 coverage: route.coverage.as_deref(),
                 policy: route.policy.as_deref(),
                 evidence: &route.evidence,

@@ -41,7 +41,11 @@ fn execute(server: &FakeImbh, extra: &[&str], code: i32) -> Value {
         "--candidate",
         "green",
         "--expected-per-revision",
-        "10000",
+        if extra.contains(&"--deadline-ms") {
+            "1000"
+        } else {
+            "10000"
+        },
         "--max-delta-pp",
         "0.02",
         "--live",
@@ -141,4 +145,157 @@ fn shared_policy_and_deadline() {
         (200, matrix(fixture(10000, 6)).to_string())
     });
     execute(&slow, &["--timeout", "50ms"], 4);
+}
+
+fn histogram(within: u64) -> Vec<Value> {
+    let mut rows = vec![];
+    for (rev, pod, total, fast) in [
+        ("blue", "a", 900, 900),
+        ("blue", "b", 100, 100),
+        ("green", "c", 900, 900),
+        ("green", "d", 100, within),
+    ] {
+        for status in ["other", "5xx"] {
+            let (n, k) = if status == "other" {
+                (total, fast)
+            } else {
+                (0, 0)
+            };
+            rows.push(series(rev, pod, status, n));
+            for (le, count) in [("2.0", k), ("+Inf", n), ("", n)] {
+                let mut row = series(rev, pod, status, count);
+                if le == "2.0" {
+                    for (i, point) in row["values"].as_array_mut().unwrap().iter_mut().enumerate() {
+                        point[1] = json!((100 + (n * i as u64 / 15).min(k)).to_string());
+                    }
+                }
+                row["metric"]["__name__"] = if le.is_empty() {
+                    json!("http_request_duration_seconds_count")
+                } else {
+                    row["metric"]["le"] = json!(le);
+                    json!("http_request_duration_seconds_bucket")
+                };
+                rows.push(row);
+            }
+        }
+    }
+    rows
+}
+fn latency(rows: Vec<Value>, pct: &str, extra: &[&str], code: i32) -> Value {
+    let mut flags = vec!["--deadline-ms", "2000", "--min-within-pct", pct];
+    flags.extend_from_slice(extra);
+    check(matrix(rows), &flags, code)
+}
+#[test]
+fn weighted_deadline() {
+    for (fast, pct, code) in [
+        (90, "99", 0),
+        (89, "99", 1),
+        (0, "0", 0),
+        (100, "100", 0),
+        (99, "100", 1),
+    ] {
+        let report = latency(histogram(fast), pct, &[], code);
+        assert_eq!(report["candidate"]["http_5xx"], 0);
+        assert_eq!(report["deadline"]["candidate"]["within"], 900 + fast);
+        assert_eq!(report["deadline"]["candidate"]["total"], 1000);
+    }
+}
+#[test]
+fn invalid_histograms_block_promotion() {
+    for i in 0..7 {
+        let mut rows = histogram(90);
+        match i {
+            0 => {
+                rows.remove(1);
+            }
+            1 => {
+                rows[1]["metric"]["le"] = json!("5");
+            }
+            2 => {
+                rows[1]["values"][5][1] = json!("0");
+            }
+            3 => {
+                rows[1]["values"].as_array_mut().unwrap().pop();
+            }
+            4 => {
+                rows.push(rows[1].clone());
+            }
+            5 => {
+                rows[3]["values"][15][1] = json!("1001");
+            }
+            _ => {
+                rows[1]["metric"]["__name__"] = json!("http_request_duration_milliseconds_bucket");
+            }
+        }
+        latency(rows, "99", &[], if i < 4 { 3 } else { 4 });
+    }
+}
+
+#[test]
+fn missing_route_does_not_mask_a_known_latency_regression() {
+    let report = latency(histogram(89), "99", &["--route", "GET /empty"], 1);
+    assert_eq!(report["routes"][0]["deadline"]["status"], "regression");
+    assert_eq!(report["routes"][1]["deadline"]["status"], "inconclusive");
+    assert_eq!(report["routes"][1]["coverage"]["reason"], "missing_series");
+    let mut rows = histogram(90);
+    rows[1]["values"][15][1] = json!("1001");
+    latency(rows, "99", &[], 4);
+}
+
+#[test]
+fn unsupported_combinations_do_not_query() {
+    let server = FakeImbh::serving(vec![]);
+    for extra in [
+        vec![
+            "--strict",
+            "--deadline-ms",
+            "2000",
+            "--min-within-pct",
+            "99",
+        ],
+        vec!["--deadline-ms", "2000"],
+        vec!["--min-within-pct", "99"],
+        vec![
+            "--deadline-ms",
+            "18446744073709551615",
+            "--min-within-pct",
+            "99",
+        ],
+        vec!["--max-p95-increase-pct", "5"],
+    ] {
+        let mut args = vec![
+            "compare",
+            "--namespace",
+            "demo",
+            "--deployment",
+            "checkout",
+            "--route",
+            "GET /checkout",
+            "--baseline",
+            "blue",
+            "--candidate",
+            "green",
+            "--expected-per-revision",
+            "1",
+            "--live",
+            "15m",
+            "--until",
+            "2026-01-01T00:00:00Z",
+            "--prometheus-url",
+            &server.url,
+            "--baseline-pods",
+            "a,b",
+            "--candidate-pods",
+            "c,d",
+        ];
+        args.extend(extra);
+        assert_eq!(
+            run_with_env(&args.into_iter().map(String::from).collect::<Vec<_>>(), &[])
+                .status
+                .code(),
+            Some(2)
+        );
+    }
+    assert_eq!(server.request_count(), 0);
 }
