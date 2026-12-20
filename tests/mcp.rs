@@ -479,6 +479,7 @@ mod server {
             "output",
             "cluster",
             "kube_context",
+            "clickhouse_metrics_table",
             "prometheus_url",
             "baseline_pods",
             "candidate_pods",
@@ -630,6 +631,7 @@ mod server {
         let text = "must be a string";
         let wrong = [
             ("imbh_url", json!("http://127.0.0.1:1"), unknown),
+            ("clickhouse_metrics_table", json!("snapshots"), unknown),
             ("prometheus_url", json!("http://127.0.0.1:9090"), unknown),
             ("baseline_pods", json!("a"), unknown),
             ("candidate_pods", json!("b"), unknown),
