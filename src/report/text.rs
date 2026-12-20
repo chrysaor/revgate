@@ -587,6 +587,23 @@ fn judged(page: &mut Page, output: &Judged<'_>) {
     let mut facts = Vec::new();
     if let Some(p) = output.policy {
         facts.push(vec![left("relative"), left(format!("{:?}", p.relative))]);
+        if let Some(c) = &p.confidence {
+            facts.push(vec![
+                left("confidence"),
+                left(format!("{} {}", c.reason, c.method)),
+            ]);
+            if let Some(upper) = c.delta_upper_pp {
+                facts.push(vec![left("delta upper"), left(format!("{upper} pp"))]);
+            }
+            for (side, bound) in [
+                ("baseline upper", c.baseline_upper_pct),
+                ("candidate upper", c.candidate_upper_pct),
+            ] {
+                if let Some(x) = bound {
+                    facts.push(vec![left(side), left(format!("{x}%"))]);
+                }
+            }
+        }
         if let Some(limit) = p.ceiling_pct {
             facts.push(vec![
                 left("5xx ceiling"),

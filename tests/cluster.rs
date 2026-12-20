@@ -1091,6 +1091,26 @@ mod gate {
     }
 
     #[test]
+    fn strict_small_sample_never_writes() {
+        for dry in [false, true] {
+            let imbh = store(0, true);
+            let app = app();
+            let api = cluster(&[4], (200, ""));
+            let config = kubeconfig("gate-strict", &[("fake", &api.url)], "fake");
+            let mut extra = vec!["--strict"];
+            if dry {
+                extra.push("--dry-run");
+            }
+            let output = run(&gate(&imbh, &app, &extra), &config, &[]);
+            assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
+            let found = report(&output);
+            assert_eq!(found["gate"]["action"], "none");
+            assert_eq!(found["policy"]["confidence"]["reason"], "unresolved");
+            assert!(puts(&api).is_empty());
+        }
+    }
+
+    #[test]
     fn a_pass_resumes_the_rollout() {
         let imbh = store(0, true);
         let app = app();

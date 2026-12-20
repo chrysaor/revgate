@@ -150,7 +150,18 @@ struct LatencyChecks {
 }
 
 #[derive(Debug, Serialize)]
+struct ConfidenceOutput {
+    method: &'static str,
+    delta_upper_pp: Option<f64>,
+    baseline_upper_pct: Option<f64>,
+    candidate_upper_pct: Option<f64>,
+    reason: &'static str,
+}
+
+#[derive(Debug, Serialize)]
 struct PolicyOutput {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    confidence: Option<ConfidenceOutput>,
     relative: Status,
     ceiling_pct: Option<f64>,
     baseline: &'static str,
@@ -160,6 +171,13 @@ struct PolicyOutput {
 impl From<crate::verdict::Assessment> for PolicyOutput {
     fn from(a: crate::verdict::Assessment) -> Self {
         Self {
+            confidence: a.confidence.map(|c| ConfidenceOutput {
+                method: "fixed_one_sided_95_delta_hoeffding_absolute_cp_through_64_else_hoeffding",
+                reason: c.reason,
+                delta_upper_pp: c.delta_upper_pp,
+                baseline_upper_pct: c.baseline_upper_pct,
+                candidate_upper_pct: c.candidate_upper_pct,
+            }),
             relative: kind_status(a.relative),
             ceiling_pct: a.ceiling_pct,
             baseline: a.baseline,
@@ -737,7 +755,7 @@ pub fn compare_with_policy(
     policy: crate::verdict::Policy,
 ) -> Report {
     if let [one] = judged {
-        let assessment = policy.assess(one, expected_per_revision);
+        let assessment = policy.assess(one, expected_per_revision, max_delta_pp);
         let mut report = one_route(
             kind_status(assessment.as_ref().map_or_else(|| one.kind(), |a| a.kind)),
             &one.verdict,
@@ -753,7 +771,12 @@ pub fn compare_with_policy(
     }
     let routes: Vec<_> = judged
         .iter()
-        .map(|route| route_output(route, policy.assess(route, expected_per_revision)))
+        .map(|route| {
+            route_output(
+                route,
+                policy.assess(route, expected_per_revision, max_delta_pp),
+            )
+        })
         .collect();
     let status = kind_status(worst(routes.iter().map(|r| r.kind)));
     Report {

@@ -128,6 +128,7 @@ pub enum Check {
 pub struct Policy {
     pub ceiling: Option<Percentage>,
     pub both: bool,
+    pub strict: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -135,20 +136,75 @@ pub struct Assessment {
     pub kind: Kind,
     pub relative: Kind,
     pub ceiling_pct: Option<f64>,
+    pub confidence: Option<Confidence>,
     pub baseline: &'static str,
     pub candidate: &'static str,
 }
 
+#[derive(Clone, Debug)]
+pub struct Confidence {
+    pub delta_upper_pp: Option<f64>,
+    pub baseline_upper_pct: Option<f64>,
+    pub candidate_upper_pct: Option<f64>,
+    pub reason: &'static str,
+}
+
+pub const EXACT_MAX: u64 = 64;
+
+fn upper_pct(t: &RevisionTally) -> f64 {
+    let n = t.observed as f64;
+    let k = t.http_5xx;
+    if k == t.observed {
+        return 100.0;
+    }
+    if k == 0 {
+        return -100.0 * (0.05_f64.ln() / n).exp_m1();
+    }
+    if k > EXACT_MAX {
+        return 100.0 * (k as f64 / n + (20_f64.ln() / (2.0 * n)).sqrt()).min(1.0);
+    }
+    let (mut lo, mut hi) = (0.0_f64, 1.0_f64);
+    for _ in 0..128 {
+        let p = (lo + hi) * 0.5;
+        if p == lo || p == hi {
+            break;
+        }
+        let mut term = (n * (-p).ln_1p()).exp();
+        let mut sum = term;
+        for i in 1..=k {
+            term *= ((t.observed - i + 1) as f64 / i as f64) * (p / (1.0 - p));
+            sum += term;
+        }
+        if sum > 0.05 {
+            lo = p;
+        } else {
+            hi = p;
+        }
+    }
+    hi * 100.0
+}
+
 impl Policy {
-    pub fn assess(self, route: &RouteVerdict, floor: NonZeroU64) -> Option<Assessment> {
-        let limit = self.ceiling?;
+    pub fn assess(
+        self,
+        route: &RouteVerdict,
+        floor: NonZeroU64,
+        margin: MaxDeltaPp,
+    ) -> Option<Assessment> {
+        if self.ceiling.is_none() && !self.strict {
+            return None;
+        }
         let check = |t: &RevisionTally, breach| {
-            if !t.is_sufficient(floor) {
-                "insufficient"
-            } else if limit.compare(t.http_5xx, t.observed).is_gt() {
-                breach
+            if let Some(limit) = self.ceiling {
+                if !t.is_sufficient(floor) {
+                    "insufficient"
+                } else if limit.compare(t.http_5xx, t.observed).is_gt() {
+                    breach
+                } else {
+                    "within_ceiling"
+                }
             } else {
-                "within_ceiling"
+                "unchecked"
             }
         };
         let baseline = if self.both {
@@ -164,10 +220,46 @@ impl Policy {
         if candidate == "above_ceiling" && route.verdict.kind() != Kind::Inconclusive {
             kind = Kind::Regression;
         }
+        let confidence = self.strict.then(|| {
+            let mut result = Confidence {
+                delta_upper_pp: None,
+                baseline_upper_pct: None,
+                candidate_upper_pct: None,
+                reason: "insufficient",
+            };
+            let delta = match route.verdict {
+                Verdict::Inconclusive { .. } => return result,
+                Verdict::Pass { delta_pp, .. } | Verdict::Regression { delta_pp, .. } => delta_pp,
+            };
+            let inv = 1.0 / route.baseline.observed as f64 + 1.0 / route.candidate.observed as f64;
+            let upper = (delta + 100.0 * (20_f64.ln() * inv / 2.0).sqrt()).min(100.0);
+            result.delta_upper_pp = Some(upper);
+            let mut supported = upper <= margin.nearest_f64();
+            if let Some(limit) = self.ceiling {
+                let cand = upper_pct(&route.candidate);
+                result.candidate_upper_pct = Some(cand);
+                supported &= cand <= limit.value();
+                if self.both {
+                    let base = upper_pct(&route.baseline);
+                    result.baseline_upper_pct = Some(base);
+                    supported &= base <= limit.value();
+                }
+            }
+            result.reason = if kind != Kind::Pass {
+                "observed_breach"
+            } else if supported {
+                "supported"
+            } else {
+                kind = Kind::Inconclusive;
+                "unresolved"
+            };
+            result
+        });
         Some(Assessment {
+            confidence,
             kind,
             relative: route.verdict.kind(),
-            ceiling_pct: Some(limit.value()),
+            ceiling_pct: self.ceiling.map(Percentage::value),
             baseline,
             candidate,
         })
@@ -553,6 +645,28 @@ mod tests {
     }
 
     #[test]
+    fn fixed_look_upper_bounds() {
+        for (n, k, want) in [
+            (2000, 0, 0.149674),
+            (3000, 0, 0.099808),
+            (3000, 1, 0.15803018274587746),
+            (10000, 1, 0.04742976591654569),
+        ] {
+            assert!((upper_pct(&tally("a", n, k)) - want).abs() < 0.000001);
+        }
+        for (n, k, pass) in [
+            (2994, 0, false),
+            (2995, 0, true),
+            (3000, 1, false),
+            (3000, 4, false),
+            (u64::MAX, 1, true),
+            (u64::MAX, u64::MAX, false),
+        ] {
+            assert_eq!(upper_pct(&tally("a", n, k)) <= 0.1, pass);
+        }
+    }
+
+    #[test]
     fn inclusive_ceiling_and_delta() {
         for bad in ["-1", "101", "NaN", "inf", "1.", "100.000000001"] {
             assert!(bad.parse::<Percentage>().is_err());
@@ -590,15 +704,22 @@ mod tests {
             let policy = Policy {
                 ceiling: Some("0.1".parse().unwrap()),
                 both: true,
+                strict: false,
             };
-            assert_eq!(policy.assess(&route, floor).unwrap().kind, want);
+            assert_eq!(
+                policy
+                    .assess(&route, floor, "0.05".parse().unwrap())
+                    .unwrap()
+                    .kind,
+                want
+            );
             if b == 200 && c == 1 {
                 assert_eq!(
                     Policy {
                         both: false,
                         ..policy
                     }
-                    .assess(&route, floor)
+                    .assess(&route, floor, "0.05".parse().unwrap())
                     .unwrap()
                     .kind,
                     Kind::Pass

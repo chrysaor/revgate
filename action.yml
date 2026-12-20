@@ -35,6 +35,10 @@ inputs:
   ceiling-scope:
     description: candidate or both.
     required: false
+  strict:
+    description: Require one-sided fixed-look confidence with a compatible binary.
+    required: false
+    default: "false"
   timeout:
     description: Time limit of compare, such as 30s or 2m. Empty leaves the default of compare, 30s.
     required: false
@@ -93,5 +97,6 @@ runs:
         REVGATE_ACTION_MAX_DELTA_PP: ${{ inputs.max-delta-pp }}
         REVGATE_ACTION_MAX_5XX_PCT: ${{ inputs.max-5xx-pct }}
         REVGATE_ACTION_CEILING_SCOPE: ${{ inputs.ceiling-scope }}
+        REVGATE_ACTION_STRICT: ${{ inputs.strict }}
         REVGATE_ACTION_TIMEOUT: ${{ inputs.timeout }}
       run: python3 -I "$GITHUB_ACTION_PATH/action/compare.py"

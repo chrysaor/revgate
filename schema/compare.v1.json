@@ -361,9 +361,21 @@
       "required": ["relative", "ceiling_pct", "baseline", "candidate"],
       "properties": {
         "relative": { "enum": ["pass", "regression", "inconclusive"] },
-        "ceiling_pct": { "type": "number", "minimum": 0, "maximum": 100 },
+        "confidence": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["method", "reason", "delta_upper_pp", "baseline_upper_pct", "candidate_upper_pct"],
+          "properties": {
+            "method": { "const": "fixed_one_sided_95_delta_hoeffding_absolute_cp_through_64_else_hoeffding" },
+            "reason": { "enum": ["insufficient", "observed_breach", "supported", "unresolved"] },
+            "delta_upper_pp": { "type": ["number", "null"], "minimum": -100, "maximum": 100 },
+            "baseline_upper_pct": { "type": ["number", "null"], "minimum": 0, "maximum": 100 },
+            "candidate_upper_pct": { "type": ["number", "null"], "minimum": 0, "maximum": 100 }
+          }
+        },
+        "ceiling_pct": { "type": ["number", "null"], "minimum": 0, "maximum": 100 },
         "baseline": { "enum": ["unchecked", "insufficient", "unhealthy_baseline", "within_ceiling"] },
-        "candidate": { "enum": ["insufficient", "above_ceiling", "within_ceiling"] }
+        "candidate": { "enum": ["unchecked", "insufficient", "above_ceiling", "within_ceiling"] }
       }
     },
     "status_of_the_checks": {
