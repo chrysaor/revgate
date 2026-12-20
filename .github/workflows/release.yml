@@ -13,8 +13,13 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  create:
+  mutations:
     if: github.ref_type == 'tag'
+    uses: ./.github/workflows/mutations.yml
+
+  create:
+    needs: mutations
+    if: github.ref_type == 'tag' && needs.mutations.result == 'success'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -36,7 +41,7 @@ jobs:
 
   build:
     needs: create
-    if: ${{ !cancelled() && (needs.create.result == 'success' || needs.create.result == 'skipped') }}
+    if: ${{ !cancelled() && (needs.create.result == 'success' || (github.ref_type != 'tag' && needs.create.result == 'skipped')) }}
     permissions:
       contents: write
     strategy:
