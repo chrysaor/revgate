@@ -400,7 +400,9 @@ impl Counted {
     fn of(rate_from: Option<RateSource>, shown: bool) -> Self {
         match rate_from {
             None => Self::Spans,
-            Some(RateSource::Prometheus) => Self::Requests { shown: false },
+            Some(RateSource::Prometheus | RateSource::Clickhouse) => {
+                Self::Requests { shown: false }
+            }
             Some(RateSource::Metrics) => Self::Requests { shown },
         }
     }
@@ -617,7 +619,11 @@ fn judged(page: &mut Page, output: &Judged<'_>) {
     }
     if let Some(c) = output.coverage {
         facts.push(vec![
-            left("Prometheus"),
+            left(if c.source == "clickhouse" {
+                "ClickHouse"
+            } else {
+                "Prometheus"
+            }),
             left(format!(
                 "{} ({} baseline pods, {} candidate pods), traces not requested",
                 c.reason, c.baseline_pods, c.candidate_pods
@@ -1411,7 +1417,14 @@ fn compare_next(revisions: &[&RevisionOutput], rerun: &Rerun) -> Vec<Next> {
 fn next(output: &Output, rerun: &Rerun) -> Vec<Next> {
     match output {
         Output::Compare(output) if output.coverage.is_some() => vec![],
-        Output::Routes(output) if output.rate_from == Some(RateSource::Prometheus) => vec![],
+        Output::Routes(output)
+            if matches!(
+                output.rate_from,
+                Some(RateSource::Prometheus | RateSource::Clickhouse)
+            ) =>
+        {
+            vec![]
+        }
         Output::Compare(output) => {
             let doctor =
                 (output.status == Status::Inconclusive).then(|| doctor_next(rerun, route(rerun)));

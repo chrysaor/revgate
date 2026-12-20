@@ -433,6 +433,15 @@ impl Client {
     /// Sends the SQL as the body of a POST, the values as `param_<name>`, and the
     /// credentials as `X-ClickHouse-User` and `X-ClickHouse-Key`.
     fn post(&self, statement: Statement, timeout: Duration) -> Result<String, QueryError> {
+        store::send(
+            STORE,
+            &self.url,
+            self.request(&statement),
+            &statement.sql,
+            timeout,
+        )
+    }
+    fn request(&self, statement: &Statement) -> ureq::RequestBuilder<ureq::typestate::WithBody> {
         let mut request = self
             .agent
             .post(&self.url)
@@ -446,7 +455,84 @@ impl Client {
         if let Some(password) = &self.login.password {
             request = request.header("X-ClickHouse-Key", password);
         }
-        store::send(STORE, &self.url, request, &statement.sql, timeout)
+        request
+    }
+    pub(crate) fn snapshots(
+        &self,
+        q: &store::LiveQuery,
+        timeout: Duration,
+    ) -> Result<Vec<crate::aligned::Series>, QueryError> {
+        #[derive(Deserialize)]
+        struct Snapshot {
+            points: Vec<(f64, String)>,
+            #[serde(flatten)]
+            metric: crate::aligned::Labels,
+        }
+        #[derive(Deserialize)]
+        struct Response {
+            data: Vec<Snapshot>,
+            rows: usize,
+            #[serde(default, rename = "exception")]
+            failure: Option<String>,
+        }
+        let bad = || QueryError::new("ClickHouse metrics query failed".into());
+        let parts = [
+            "SELECT metric AS __name__, namespace, deployment, revision, pod_uid, method, route, status, nullIf(m.le,'') AS le, ",
+            "arraySort(groupArray((toFloat64(ts),toString(value)))) AS points ",
+            "FROM {database:Identifier}.{table:Identifier} AS m WHERE namespace={namespace:String} AND deployment={deployment:String} ",
+            "AND revision IN ({baseline:String},{candidate:String}) AND concat(method,' ',route) IN {routes:Array(String)} ",
+            "AND ts BETWEEN {start:Int64} AND {end:Int64} AND metric='http_requests_total' ",
+            "GROUP BY metric, namespace, deployment, revision, pod_uid, method, route, status, m.le LIMIT 4097 ",
+            "SETTINGS skip_unavailable_shards=0, result_overflow_mode='throw', read_overflow_mode='throw', group_by_overflow_mode='throw', timeout_overflow_mode='throw'",
+        ];
+        let statement = Statement::new(&self.table, &parts)
+            .with("namespace", q.namespace.as_str())
+            .with("deployment", q.deployment.as_str())
+            .with("baseline", q.baseline.as_str())
+            .with("candidate", q.candidate.as_str())
+            .with(
+                "start",
+                &(q.window.start().unix_nanos() / 1_000_000_000).to_string(),
+            )
+            .with(
+                "end",
+                &(q.window.end().unix_nanos() / 1_000_000_000).to_string(),
+            )
+            .with_array("routes", q.routes.as_slice().iter().map(|r| r.as_str()));
+        let mut response = self
+            .request(&statement)
+            .query("wait_end_of_query", "1")
+            .config()
+            .max_redirects(0)
+            .timeout_global(Some(timeout))
+            .build()
+            .send(&statement.sql)
+            .map_err(|_| bad())?;
+        if response.status().as_u16() != 200
+            || response
+                .headers()
+                .contains_key("X-ClickHouse-Exception-Code")
+        {
+            return Err(bad());
+        }
+        let bytes = response
+            .body_mut()
+            .with_config()
+            .limit(16 * 1024 * 1024)
+            .read_to_vec()
+            .map_err(|_| bad())?;
+        let answer: Response = serde_json::from_slice(&bytes).map_err(|_| bad())?;
+        if answer.failure.is_some() || answer.rows != answer.data.len() || answer.rows > 4096 {
+            return Err(bad());
+        }
+        Ok(answer
+            .data
+            .into_iter()
+            .map(|row| crate::aligned::Series {
+                metric: row.metric,
+                values: row.points,
+            })
+            .collect())
     }
 }
 

@@ -288,6 +288,7 @@ pub enum RateSource {
     /// The cumulative histogram `http.server.request.duration`.
     Metrics,
     Prometheus,
+    Clickhouse,
 }
 
 /// The window of live traffic that `compare --live` judged, as RFC 3339 times in UTC.
@@ -573,11 +574,15 @@ impl Report {
     }
 
     #[must_use]
-    pub fn prometheus(mut self, coverage: Vec<crate::domain::Coverage>) -> Self {
+    pub fn aligned(mut self, source: RateSource, coverage: Vec<crate::domain::Coverage>) -> Self {
         let mut fields = coverage.into_iter().map(|c| {
             (
                 Box::new(CoverageOutput {
-                    source: "prometheus",
+                    source: match source {
+                        RateSource::Clickhouse => "clickhouse",
+                        RateSource::Prometheus => "prometheus",
+                        RateSource::Metrics => "metrics",
+                    },
                     traces: "not_requested",
                     reason: c.reason,
                     baseline_pods: c.baseline_pods,
@@ -586,10 +591,10 @@ impl Report {
                 c.deadline,
             )
         });
-        let mismatch = || query_failed("Prometheus route coverage mismatch");
+        let mismatch = || query_failed("Aligned metric route coverage mismatch");
         match &mut self.output {
             Output::Compare(o) => {
-                o.rate_from = Some(RateSource::Prometheus);
+                o.rate_from = Some(source);
                 let Some((coverage, sample)) = fields.next() else {
                     return mismatch();
                 };
@@ -613,7 +618,7 @@ impl Report {
                 }
             }
             Output::Routes(o) => {
-                o.rate_from = Some(RateSource::Prometheus);
+                o.rate_from = Some(source);
                 for r in &mut o.routes {
                     let Some((coverage, sample)) = fields.next() else {
                         return mismatch();
@@ -670,12 +675,14 @@ impl Report {
                     })
             }
             Output::Routes(o) => {
-                o.rate_from == Some(RateSource::Prometheus)
-                    || o.routes.iter().any(|r| {
-                        r.policy.as_ref().is_some_and(|p| {
-                            p.ceiling_pct.is_some() || p.probes_complete == Some(false)
-                        })
+                matches!(
+                    o.rate_from,
+                    Some(RateSource::Prometheus | RateSource::Clickhouse)
+                ) || o.routes.iter().any(|r| {
+                    r.policy.as_ref().is_some_and(|p| {
+                        p.ceiling_pct.is_some() || p.probes_complete == Some(false)
                     })
+                })
             }
             _ => false,
         };

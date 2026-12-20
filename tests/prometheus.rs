@@ -28,6 +28,9 @@ fn matrix(rows: Vec<Value>) -> Value {
     json!({"status":"success","data":{"resultType":"matrix","result":rows}})
 }
 fn execute(server: &FakeImbh, extra: &[&str], code: i32) -> Value {
+    execute_source(server, extra, code, false)
+}
+fn execute_source(server: &FakeImbh, extra: &[&str], code: i32, ch: bool) -> Value {
     let mut args = [
         "compare",
         "--namespace",
@@ -52,7 +55,11 @@ fn execute(server: &FakeImbh, extra: &[&str], code: i32) -> Value {
         "15m",
         "--until",
         "2026-01-01T00:00:00Z",
-        "--prometheus-url",
+        if ch {
+            "--clickhouse-url"
+        } else {
+            "--prometheus-url"
+        },
         &server.url,
         "--baseline-pods",
         "a,b",
@@ -61,8 +68,25 @@ fn execute(server: &FakeImbh, extra: &[&str], code: i32) -> Value {
     ]
     .map(String::from)
     .to_vec();
+    if ch {
+        args.extend(
+            [
+                "--store",
+                "clickhouse",
+                "--clickhouse-metrics-table",
+                "snapshots",
+            ]
+            .map(String::from),
+        );
+    }
     args.extend(extra.iter().map(|s| s.to_string()));
-    let out = run_with_env(&args, &[("REVGATE_PROMETHEUS_TOKEN", "redaction-sentinel")]);
+    let out = run_with_env(
+        &args,
+        &[
+            ("REVGATE_PROMETHEUS_TOKEN", "redaction-sentinel"),
+            ("REVGATE_CLICKHOUSE_PASSWORD", "redaction-sentinel"),
+        ],
+    );
     for stream in [&out.stdout, &out.stderr] {
         assert!(!String::from_utf8_lossy(stream).contains("redaction-sentinel"));
     }
@@ -298,4 +322,84 @@ fn unsupported_combinations_do_not_query() {
         );
     }
     assert_eq!(server.request_count(), 0);
+}
+
+fn clickhouse_rows(rows: Vec<Value>) -> Value {
+    let data: Vec<_> = rows
+        .into_iter()
+        .map(|row| {
+            let mut record = row["metric"].clone();
+            record["points"] = row["values"].clone();
+            record
+        })
+        .collect();
+    json!({"rows":data.len(),"data":data})
+}
+
+fn parity(rows: Vec<Value>, flags: &[&str], code: i32) {
+    let mut expected = check(matrix(rows.clone()), flags, code);
+    let data = clickhouse_rows(rows);
+    let server = FakeImbh::start(move |_| (200, data.to_string()));
+    let actual = execute_source(&server, flags, code, true);
+    assert_eq!(actual, execute_source(&server, flags, code, true));
+    for query in server.clickhouse_queries() {
+        assert!(query.sql.starts_with("SELECT "));
+        assert!(!query.sql.contains("checkout"));
+        assert_eq!(query.param("table"), Some("snapshots"));
+        assert_eq!(query.param("start"), Some("1767224700"));
+        assert_eq!(query.param("end"), Some("1767225600"));
+        assert_eq!(query.header("x-clickhouse-key"), Some("redaction-sentinel"));
+    }
+    if code != 4 {
+        expected["rate_from"] = json!("clickhouse");
+        if let Some(routes) = expected.get_mut("routes").and_then(Value::as_array_mut) {
+            for route in routes {
+                route["coverage"]["source"] = json!("clickhouse");
+            }
+        } else {
+            expected["coverage"]["source"] = json!("clickhouse");
+        }
+        assert_eq!(actual, expected);
+    }
+}
+
+#[test]
+fn clickhouse_counter_parity() {
+    for (n, f, code) in [(10000, 6, 0), (10000, 9, 1), (9999, 6, 3)] {
+        parity(fixture(n, f), &[], code);
+    }
+    parity(fixture(10000, 6), &["--strict"], 3);
+    parity(fixture(10000, 6), &["--max-5xx-pct", "0.05"], 1);
+    for i in 0..4 {
+        let mut rows = fixture(10000, 6);
+        match i {
+            0 => rows.truncate(4),
+            1 => {
+                rows[1]["values"].as_array_mut().unwrap().remove(6);
+            }
+            2 => rows[1]["values"][7][1] = json!("0"),
+            _ => {
+                rows.pop();
+            }
+        }
+        parity(rows, &[], 3);
+    }
+}
+#[test]
+fn clickhouse_partial_answers_fail_closed() {
+    let mut data = clickhouse_rows(fixture(10000, 6));
+    data["rows"] = json!(9);
+    for (status, body) in [
+        (200, data.to_string()),
+        (200, "secret".into()),
+        (401, "secret".into()),
+        (302, "secret".into()),
+    ] {
+        let server = FakeImbh::start(move |_| (status, body.clone()));
+        assert!(
+            !execute_source(&server, &[], 4, true)
+                .to_string()
+                .contains("secret")
+        );
+    }
 }

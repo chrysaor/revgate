@@ -5,6 +5,7 @@ use std::io::{BufRead, Read};
 use std::process::ExitCode;
 use std::time::Instant;
 
+use revgate::aligned::{self, Source};
 #[cfg(feature = "kubernetes")]
 use revgate::cli::GateArgs;
 use revgate::cli::{self, RateFrom, Sample, StoreArgs, StoreKind};
@@ -22,6 +23,7 @@ use revgate::domain::{ClusterView, GateAction, GateRun};
 use revgate::imbh;
 #[cfg(feature = "mcp")]
 use revgate::mcp;
+use revgate::report::RateSource;
 use revgate::report::text::Rerun;
 use revgate::report::{
     self, COMPARE_SCHEMA, DOCTOR_SCHEMA, EXIT_INTERNAL, REVISIONS_SCHEMA, Report, SEND_SCHEMA,
@@ -126,34 +128,49 @@ fn compare(args: &CompareArgs) -> Report {
                 candidate,
                 window,
             };
-            let polled = if let (Some(endpoint), Some(base), Some(cand)) = (
-                &args.prometheus_url,
-                &args.baseline_pods,
-                &args.candidate_pods,
-            ) {
-                revgate::prometheus::read(
-                    endpoint,
-                    base,
-                    cand,
-                    &query,
-                    timeout,
-                    args.deadline_ms.zip(args.min_within_pct),
-                )
-                .map(|result| {
-                    coverage = Some(result.coverage);
-                    result.observations
-                })
-            } else {
-                let metrics = metrics();
-                store::poll_live(
-                    |query, timeout| metrics.live_spans(query, timeout),
-                    |query, timeout| metrics.live_counts(query, timeout).inspect(&mut record),
-                    &query,
-                    args.expected_per_revision,
-                    timeout,
-                    args.poll_interval,
-                )
-            };
+            let polled =
+                if let (Some(base), Some(cand)) = (&args.baseline_pods, &args.candidate_pods) {
+                    let client;
+                    let (source, rate) = if let Some(table) = &args.clickhouse_metrics_table {
+                        client = clickhouse::Client::new(
+                            &args.store.clickhouse_url,
+                            args.store.clickhouse_ca_file.as_ref(),
+                            clickhouse::Table {
+                                database: args.store.clickhouse_database.clone(),
+                                table: table.clone(),
+                            },
+                            args.store.attributes(),
+                            args.store.clickhouse_login.clone(),
+                        );
+                        (Source::Clickhouse(&client), RateSource::Clickhouse)
+                    } else if let Some(endpoint) = &args.prometheus_url {
+                        (Source::Prometheus(endpoint), RateSource::Prometheus)
+                    } else {
+                        return report::query_failed("missing metrics source");
+                    };
+                    aligned::read(
+                        source,
+                        base,
+                        cand,
+                        &query,
+                        timeout,
+                        args.deadline_ms.zip(args.min_within_pct),
+                    )
+                    .map(|result| {
+                        coverage = Some((rate, result.coverage));
+                        result.observations
+                    })
+                } else {
+                    let metrics = metrics();
+                    store::poll_live(
+                        |query, timeout| metrics.live_spans(query, timeout),
+                        |query, timeout| metrics.live_counts(query, timeout).inspect(&mut record),
+                        &query,
+                        args.expected_per_revision,
+                        timeout,
+                        args.poll_interval,
+                    )
+                };
             (polled, Some(window))
         }
     };
@@ -178,8 +195,8 @@ fn compare(args: &CompareArgs) -> Report {
             )
             .with_unsettled(&unsettled)
             .with_cluster(cluster);
-            if let (Some(window), Some(coverage)) = (window, coverage) {
-                return judged.prometheus(coverage).live(window);
+            if let (Some(window), Some((rate, coverage))) = (window, coverage) {
+                return judged.aligned(rate, coverage).live(window);
             }
             match (window, args.rate_from) {
                 (Some(window), _) => judged.counted_by_metrics().live(window),

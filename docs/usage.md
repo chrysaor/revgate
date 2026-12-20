@@ -649,3 +649,28 @@ The same live window applies to both revisions. With zero errors and 900/900 plu
 ```
 
 Use --deadline-ms and --min-within-pct together in CLI compare. Gate, Action and MCP do not expose this measurement. Treat exit 3, exit 4, other failures and missing output as holds.
+
+## Aligned ClickHouse counters
+
+Supply a table or view in the configured ClickHouse database (default otel) with this schema.
+
+```sql
+CREATE TABLE otel.snapshots
+(
+    ts Int64, namespace String, deployment String, revision String,
+    pod_uid String, method String, route String, status String,
+    metric String, le String, value UInt64
+)
+ENGINE = MergeTree
+ORDER BY (namespace, deployment, revision, method, route, pod_uid, metric, status, le, ts)
+```
+
+Use Unix seconds for ts and cumulative integer values. Export http_requests_total with empty le and both status groups (5xx and other), including zeroes, on the same UTC minute grid as Prometheus. Map method and route separately, for example GET and /checkout. Use an isolated workload namespace, immutable revision labels, a complete Pod UID inventory and a finalized ingestion window. Never copy a stale value to fill a gap. This mapping needs a separate metrics feed or view. The default otel_traces table remains available for tagged runs.
+
+Use a SELECT-only account via REVGATE_CLICKHOUSE_USER and REVGATE_CLICKHOUSE_PASSWORD. Use HTTPS with an optional --clickhouse-ca-file or local loopback HTTP. With populated snapshots, run
+
+```sh
+revgate compare --namespace demo --deployment checkout --route 'GET /checkout' --baseline blue --candidate green --expected-per-revision 10000 --live 15m --until 2026-01-01T00:00:00Z --store clickhouse --clickhouse-url http://127.0.0.1:8123 --clickhouse-metrics-table snapshots --baseline-pods a,b --candidate-pods c,d --max-delta-pp 0.02
+```
+
+Replace the Pod UIDs with the actual sets. A missing 5xx series for d yields missing_series and exit 3. Query errors exit 4. No trace fallback occurs. The absolute ceiling and strict comparison use the same validated counts.

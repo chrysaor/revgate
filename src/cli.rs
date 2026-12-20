@@ -436,14 +436,16 @@ pub struct CompareArgs {
     #[arg(long, required_unless_present = "live", conflicts_with = "live")]
     pub run_id: Option<RunId>,
     /// Judge the live traffic of both revisions over this duration, such as `10m`, from `1s`
-    /// to `24h`, in place of a test run. The requests come from HTTP request metrics, as with
-    /// `--rate-from metrics`, and the evidence from the failed candidate spans of the window.
-    /// Needs `--store imbh`.
+    /// to `24h`, in place of a test run. Only IMBH also reads failed candidate spans.
+    /// Use IMBH or an explicit aligned metrics source.
     #[arg(long, value_name = "DURATION", value_parser = parse_live, conflicts_with = "max_p95_increase_pct")]
     pub live: Option<Duration>,
+    /// ClickHouse table of aligned minute counters for --store clickhouse --live.
+    #[arg(long,requires_all=["live","until","baseline_pods","candidate_pods"],conflicts_with_all=["prometheus_url","imbh_url","imbh_ca_file","rate_from","clickhouse_table","tempo_url"])]
+    pub clickhouse_metrics_table: Option<Identifier>,
     /// Read aligned minute counters from this Prometheus origin without traces.
-    #[arg(long,requires_all=["live","until","baseline_pods","candidate_pods"],conflicts_with_all=["imbh_url","imbh_ca_file","rate_from","clickhouse_url","tempo_url"],value_parser=SecretUrlParser::<crate::prometheus::Endpoint>(PhantomData))]
-    pub prometheus_url: Option<crate::prometheus::Endpoint>,
+    #[arg(long,requires_all=["live","until","baseline_pods","candidate_pods"],conflicts_with_all=["imbh_url","imbh_ca_file","rate_from","clickhouse_url","tempo_url"],value_parser=SecretUrlParser::<crate::aligned::Endpoint>(PhantomData))]
+    pub prometheus_url: Option<crate::aligned::Endpoint>,
     /// Exact classic histogram deadline in milliseconds.
     #[arg(long,requires_all=["prometheus_url","min_within_pct"],conflicts_with="strict")]
     pub deadline_ms: Option<NonZeroU64>,
@@ -451,11 +453,11 @@ pub struct CompareArgs {
     #[arg(long, requires = "deadline_ms")]
     pub min_within_pct: Option<crate::domain::Percentage>,
     /// Comma-separated expected baseline pod UIDs.
-    #[arg(long, requires = "prometheus_url")]
-    pub baseline_pods: Option<crate::prometheus::Pods>,
+    #[arg(long, requires = "live")]
+    pub baseline_pods: Option<crate::aligned::Pods>,
     /// Comma-separated expected candidate pod UIDs.
-    #[arg(long, requires = "prometheus_url")]
-    pub candidate_pods: Option<crate::prometheus::Pods>,
+    #[arg(long, requires = "live")]
+    pub candidate_pods: Option<crate::aligned::Pods>,
     /// The end of the window of `--live`, an RFC 3339 time with an offset such as
     /// `2026-12-05T10:00:00+09:00`. Without it, the window ends when the command starts.
     #[arg(long, value_name = "TIME")]
@@ -848,13 +850,36 @@ const KUBERNETES: bool = cfg!(feature = "kubernetes");
 const NO_KUBERNETES: &str = "--cluster and REVGATE_CLUSTER need the Kubernetes mode: this build of revgate has no Kubernetes support";
 
 impl Command {
-    /// Checks that `--rate-from metrics` and `--live` read `imbhd`, the only store with
-    /// metrics that revgate reads, and that the window of `--live` ends by `now`.
+    /// Checks the metric source, replica inventory and live window before any query.
     fn check_metrics(&self, now: Timestamp) -> Result<(), clap::Error> {
         let Self::Compare(args) = self else {
             return Ok(());
         };
         let conflict = |message| Cli::command().error(ErrorKind::ArgumentConflict, message);
+        let ch = args.clickhouse_metrics_table.is_some();
+        if ch && args.store.store != StoreKind::Clickhouse {
+            return Err(conflict(
+                "--clickhouse-metrics-table needs --store clickhouse",
+            ));
+        }
+        if ch
+            && args
+                .store
+                .clickhouse_url
+                .as_str()
+                .parse::<crate::aligned::Endpoint>()
+                .is_err()
+        {
+            return Err(conflict(
+                "ClickHouse metrics require an HTTPS origin or loopback HTTP origin",
+            ));
+        }
+        if !ch
+            && args.prometheus_url.is_none()
+            && (args.baseline_pods.is_some() || args.candidate_pods.is_some())
+        {
+            return Err(conflict("pod sets need an aligned metrics source"));
+        }
         if args.deadline_ms.is_some_and(|ms| ms.get() == u64::MAX) {
             return Err(conflict("deadline must be below the infinite bucket"));
         }
@@ -869,7 +894,7 @@ impl Command {
             }
             if until.unix_nanos() % 60_000_000_000 != 0 || live.as_nanos() % 60_000_000_000 != 0 {
                 return Err(conflict(
-                    "Prometheus requires a whole-minute duration and UTC minute boundary",
+                    "Aligned metrics require a whole-minute duration and UTC minute boundary",
                 ));
             }
         }
@@ -879,8 +904,10 @@ impl Command {
             );
         }
         if args.store.store != StoreKind::Imbh {
-            if args.live.is_some() {
-                return Err(conflict("--live needs --store imbh"));
+            if args.live.is_some() && !ch {
+                return Err(conflict(
+                    "--live needs --store imbh or an explicit ClickHouse metrics table",
+                ));
             }
             if args.rate_from == RateFrom::Metrics {
                 return Err(conflict("--rate-from metrics needs --store imbh"));
@@ -1210,7 +1237,8 @@ fn tool_command() -> clap::Command {
 /// fixes when it starts: the output format, which is always JSON, the Kubernetes mode, and the
 /// help.
 #[cfg(feature = "mcp")]
-const NOT_IN_TOOLS: [&str; 9] = [
+const NOT_IN_TOOLS: [&str; 10] = [
+    "clickhouse_metrics_table",
     "deadline_ms",
     "min_within_pct",
     "prometheus_url",

@@ -230,7 +230,7 @@
     },
     "rate_from": {
       "description": "Present when --rate-from metrics counted the requests of each revision from the cumulative histogram http.server.request.duration in the window of the spans of the run. The tallies and expected_per_revision then count requests, and the evidence and the latency still come from the spans. Absent when the spans counted them.",
-      "enum": ["metrics", "prometheus"]
+      "enum": ["metrics", "prometheus", "clickhouse"]
     },
     "gate": {
       "description": "Present only in the report of revgate gate: the action after the verdict, and the test requests that gate sent to the Service before compare. The Deployment changed only when applied is true.",
@@ -395,7 +395,7 @@
       "additionalProperties": false,
       "required": ["source", "traces", "baseline_pods", "candidate_pods", "reason"],
       "properties": {
-        "source": { "const": "prometheus" },
+        "source": { "enum": ["prometheus", "clickhouse"] },
         "traces": { "const": "not_requested" },
         "baseline_pods": { "type": "integer", "minimum": 1 },
         "candidate_pods": { "type": "integer", "minimum": 1 },
