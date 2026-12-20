@@ -150,6 +150,8 @@ fn compare(args: &CompareArgs) -> Report {
                 args.max_delta_pp,
                 args.max_p95_increase_pct,
                 revgate::verdict::Policy {
+                    incomplete_probes: false,
+                    strict: args.strict,
                     ceiling: args.ceiling,
                     both: args.ceiling_scope.as_deref() == Some("both"),
                 },
@@ -269,7 +271,7 @@ fn gate(args: &GateArgs) -> Report {
         left(9),
         args.poll_interval,
     ) {
-        Ok(observations) => report::compare(
+        Ok(observations) => report::compare_with_policy(
             &judge_routes(
                 observations,
                 args.expected_per_revision,
@@ -279,6 +281,11 @@ fn gate(args: &GateArgs) -> Report {
             args.expected_per_revision,
             args.max_delta_pp,
             args.max_p95_increase_pct,
+            revgate::verdict::Policy {
+                strict: args.strict,
+                incomplete_probes: !tally.is_complete(),
+                ..Default::default()
+            },
         )
         .with_cluster(Some(sides)),
         Err(error) => {

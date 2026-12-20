@@ -3101,3 +3101,30 @@ fn ceiling_blocks_equal_unhealthy_revisions() {
             .contains("unhealthy_baseline")
     );
 }
+
+#[test]
+fn strict_decisions_repeat_and_never_hide_a_regression() {
+    for (failures, margin, code, reason) in [
+        (0, "5", 3, "unresolved"),
+        (0, "20", 0, "supported"),
+        (8, "5", 1, "observed_breach"),
+    ] {
+        let mut spans = rows(BASELINE, 100, |_| false);
+        spans.extend(rows(CANDIDATE, 100, |i| i < failures));
+        let imbh = FakeImbh::serving(spans);
+        let mut args = with(base_args(Some(&imbh.url)), "--max-delta-pp", margin);
+        args.push("--strict".into());
+        let output = run(&args);
+        assert_eq!(output.status.code(), Some(code));
+        let report = json_stdout(&output);
+        assert_eq!(report["policy"]["confidence"]["reason"], reason);
+        assert_eq!(report, json_stdout(&run(&args)));
+        args.extend(["--route", "GET /missing"].map(String::from));
+        let mixed = run(&with(args, "--timeout", "500ms"));
+        assert_eq!(mixed.status.code(), Some(if code == 1 { 1 } else { 3 }));
+        assert_eq!(
+            json_stdout(&mixed)["routes"][1]["policy"]["confidence"]["reason"],
+            "insufficient"
+        );
+    }
+}

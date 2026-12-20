@@ -606,3 +606,13 @@ revgate compare --namespace demo --deployment checkout --route 'GET /checkout' -
 ```
 
 If IMBH has not exported the whole window at timeout, metrics_settled=false blocks promotion even without a ceiling. Use the same limits with --live 15m in place of --run-id smoke. At 10,000 per side, 5 and 10 failures pass. With 9 and 11, the delta passes and policy.candidate is above_ceiling. With 200 and 1, policy.baseline is unhealthy_baseline and promotion requires operator review. The default scope checks only the candidate. The Action forwards max-5xx-pct and ceiling-scope with a compatible binary. MCP rejects unknown tool arguments.
+
+## Fixed-look confidence policy
+
+For an independent tagged sample use
+
+```sh
+revgate compare --namespace demo --deployment checkout --route 'GET /checkout' --baseline blue --candidate green --expected-per-revision 10000 --run-id smoke --strict --max-delta-pp 2 --max-5xx-pct 0.1
+```
+
+At zero failures on both sides the bounds support these margins. Change the allowance to 0.05 pp and the relative bound is unresolved. The absolute check alone needs at least 2,995 zero-failure requests at 0.1%. Read policy.confidence separately from the existing warning interval. Gate accepts --strict for the difference alone. Missing probe responses prevent writes even without --strict. The Action forwards strict=true to a compatible binary. MCP takes strict as a JSON boolean and the ceiling as the decimal string max_5xx_pct.

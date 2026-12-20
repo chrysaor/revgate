@@ -463,6 +463,9 @@ pub struct CompareArgs {
     /// with at most 9 digits after the point.
     #[arg(long, default_value = "5")]
     pub max_delta_pp: MaxDeltaPp,
+    /// Require one-sided 95% support at a single fixed look.
+    #[arg(long, conflicts_with = "max_p95_increase_pct")]
+    pub strict: bool,
     /// Inclusive HTTP 5xx percentage ceiling on each route.
     #[arg(long = "max-5xx-pct", conflicts_with = "max_p95_increase_pct")]
     pub ceiling: Option<crate::domain::Percentage>,
@@ -579,6 +582,9 @@ pub struct GateArgs {
     /// with at most 9 digits after the point.
     #[arg(long, default_value = "5")]
     pub max_delta_pp: MaxDeltaPp,
+    /// Require one-sided 95% support at a single fixed look.
+    #[arg(long, conflicts_with = "max_p95_increase_pct")]
+    pub strict: bool,
     /// Largest allowed increase of the p95 latency of the spans without a 5xx on each route,
     /// in percent of the baseline p95, such as `20` or `12.5`, with at most 9 digits after the
     /// point. Without it, latency is not judged.
@@ -1202,6 +1208,7 @@ pub fn tools() -> Vec<mcp::Tool> {
 #[cfg(feature = "mcp")]
 fn tool_param(arg: &clap::Arg) -> Option<mcp::Param> {
     let kind = match arg.get_action() {
+        ArgAction::SetTrue => mcp::Kind::Boolean,
         ArgAction::Append => mcp::Kind::List,
         ArgAction::Set
             if arg.get_value_parser().type_id() == std::any::TypeId::of::<NonZeroU64>() =>

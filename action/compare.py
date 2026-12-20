@@ -31,6 +31,11 @@ def arguments(binary, env):
         for each in values:
             if each:
                 args += [flag, each]
+    strict = env.get("REVGATE_ACTION_STRICT", "false")
+    if strict == "true":
+        args.append("--strict")
+    elif strict != "false":
+        raise ValueError("strict must be true or false")
     return args
 
 

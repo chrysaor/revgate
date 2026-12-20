@@ -128,27 +128,91 @@ pub enum Check {
 pub struct Policy {
     pub ceiling: Option<Percentage>,
     pub both: bool,
+    pub strict: bool,
+    pub incomplete_probes: bool,
 }
 
 #[derive(Debug, Clone)]
 pub struct Assessment {
+    pub incomplete_probes: bool,
     pub kind: Kind,
     pub relative: Kind,
     pub ceiling_pct: Option<f64>,
+    pub confidence: Option<Confidence>,
     pub baseline: &'static str,
     pub candidate: &'static str,
 }
 
+#[derive(Clone, Debug)]
+pub struct Confidence {
+    pub delta_upper_pp: Option<f64>,
+    pub baseline_upper_pct: Option<f64>,
+    pub candidate_upper_pct: Option<f64>,
+    pub reason: &'static str,
+}
+
+pub const EXACT_MAX: u64 = 64;
+
+fn upper_pct(t: &RevisionTally) -> f64 {
+    let n = t.observed as f64;
+    let k = t.http_5xx;
+    if k == t.observed {
+        return 100.0;
+    }
+    if k == 0 {
+        return -100.0 * (0.05_f64.ln() / n).exp_m1();
+    }
+    if k > EXACT_MAX {
+        return 100.0 * (k as f64 / n + (20_f64.ln() / (2.0 * n)).sqrt()).min(1.0);
+    }
+    invert_lower_tail(|p| {
+        let mut term = (n * (-p).ln_1p()).exp();
+        let mut sum = term;
+        for i in 1..=k {
+            term *= ((t.observed - i + 1) as f64 / i as f64) * (p / (1.0 - p));
+            sum += term;
+        }
+        sum
+    }) * 100.0
+}
+
+fn invert_lower_tail(mut tail: impl FnMut(f64) -> f64) -> f64 {
+    let (mut lo, mut hi) = (0.0_f64, 1.0_f64);
+    for _ in 0..128 {
+        let p = (lo + hi) * 0.5;
+        if p == lo || p == hi {
+            break;
+        }
+        if tail(p) > 0.05 {
+            lo = p;
+        } else {
+            hi = p;
+        }
+    }
+    hi
+}
+
 impl Policy {
-    pub fn assess(self, route: &RouteVerdict, floor: NonZeroU64) -> Option<Assessment> {
-        let limit = self.ceiling?;
+    pub fn assess(
+        self,
+        route: &RouteVerdict,
+        floor: NonZeroU64,
+        margin: MaxDeltaPp,
+    ) -> Option<Assessment> {
+        if self.ceiling.is_none() && !self.strict && !self.incomplete_probes {
+            return None;
+        }
         let check = |t: &RevisionTally, breach| {
-            if !t.is_sufficient(floor) {
-                "insufficient"
-            } else if limit.compare(t.http_5xx, t.observed).is_gt() {
-                breach
+            if let Some(limit) = self.ceiling {
+                if !t.is_sufficient(floor) {
+                    "insufficient"
+                } else if limit.compare(t.http_5xx, t.observed).is_gt() {
+                    breach
+                } else {
+                    "within_ceiling"
+                }
             } else {
-                "within_ceiling"
+                "unchecked"
             }
         };
         let baseline = if self.both {
@@ -164,10 +228,50 @@ impl Policy {
         if candidate == "above_ceiling" && route.verdict.kind() != Kind::Inconclusive {
             kind = Kind::Regression;
         }
+        let confidence = self.strict.then(|| {
+            let mut result = Confidence {
+                delta_upper_pp: None,
+                baseline_upper_pct: None,
+                candidate_upper_pct: None,
+                reason: "insufficient",
+            };
+            let delta = match route.verdict {
+                Verdict::Inconclusive { .. } => return result,
+                Verdict::Pass { delta_pp, .. } | Verdict::Regression { delta_pp, .. } => delta_pp,
+            };
+            let inv = 1.0 / route.baseline.observed as f64 + 1.0 / route.candidate.observed as f64;
+            let upper = (delta + 100.0 * (20_f64.ln() * inv / 2.0).sqrt()).min(100.0);
+            result.delta_upper_pp = Some(upper);
+            let mut supported = upper <= margin.nearest_f64();
+            if let Some(limit) = self.ceiling {
+                let cand = upper_pct(&route.candidate);
+                result.candidate_upper_pct = Some(cand);
+                supported &= cand <= limit.value();
+                if self.both {
+                    let base = upper_pct(&route.baseline);
+                    result.baseline_upper_pct = Some(base);
+                    supported &= base <= limit.value();
+                }
+            }
+            result.reason = if kind != Kind::Pass {
+                "observed_breach"
+            } else if supported {
+                "supported"
+            } else {
+                kind = Kind::Inconclusive;
+                "unresolved"
+            };
+            result
+        });
+        if self.incomplete_probes {
+            kind = kind.max(Kind::Inconclusive);
+        }
         Some(Assessment {
+            incomplete_probes: self.incomplete_probes,
+            confidence,
             kind,
             relative: route.verdict.kind(),
-            ceiling_pct: Some(limit.value()),
+            ceiling_pct: self.ceiling.map(Percentage::value),
             baseline,
             candidate,
         })
@@ -553,6 +657,97 @@ mod tests {
     }
 
     #[test]
+    fn mutation_exact_tail_stops_at_adjacent_probabilities() {
+        for threshold in [0.5_f64, 0.5_f64.next_up()] {
+            let mut evaluated = std::collections::BTreeSet::new();
+            let upper = invert_lower_tail(|p: f64| {
+                assert!(evaluated.insert(p.to_bits()));
+                if p < threshold {
+                    0.1
+                } else if p == threshold {
+                    0.05
+                } else {
+                    0.01
+                }
+            });
+            assert_eq!(upper, threshold);
+        }
+    }
+
+    #[test]
+    fn mutation_confidence_boundaries() {
+        assert_eq!("100".parse::<Percentage>().unwrap().value(), 100.0);
+        assert!("101".parse::<Percentage>().is_err());
+        assert_eq!("99.99".parse::<Percentage>().unwrap().value(), 99.99);
+        for (k, expected) in [
+            (2, 0.6282284546723427),
+            (64, 7.82153559715572),
+            (65, 10.370227560204949),
+            (999, 100.0),
+        ] {
+            let actual = upper_pct(&tally("a", 1000, k));
+            assert!((actual - expected).abs() < 1e-10, "{k}: {actual}");
+        }
+    }
+
+    #[test]
+    fn mutation_strict_both_requires_independent_baseline_support() {
+        let floor = NonZeroU64::new(1000).unwrap();
+        let margin = "10".parse().unwrap();
+        let baseline = tally("base", 2000, 0);
+        let candidate = tally("cand", 3000, 0);
+        let route = RouteVerdict {
+            route: "GET /".parse().unwrap(),
+            verdict: judge(&baseline, &candidate, floor, margin),
+            baseline,
+            candidate,
+            latency: None,
+            evidence: vec![],
+        };
+        for (both, limit, want) in [
+            (false, "0.1", Kind::Pass),
+            (true, "0.1", Kind::Inconclusive),
+            (true, "0.15", Kind::Pass),
+            (true, "0.09", Kind::Inconclusive),
+        ] {
+            let policy = Policy {
+                strict: true,
+                both,
+                ceiling: Some(limit.parse().unwrap()),
+                incomplete_probes: false,
+            };
+            let assessment = policy.assess(&route, floor, margin).unwrap();
+            assert_eq!(assessment.kind, want, "{both} {limit}");
+            assert_eq!(
+                assessment.confidence.unwrap().baseline_upper_pct.is_some(),
+                both
+            );
+        }
+    }
+
+    #[test]
+    fn fixed_look_upper_bounds() {
+        for (n, k, want) in [
+            (2000, 0, 0.149674),
+            (3000, 0, 0.099808),
+            (3000, 1, 0.15803018274587746),
+            (10000, 1, 0.04742976591654569),
+        ] {
+            assert!((upper_pct(&tally("a", n, k)) - want).abs() < 0.000001);
+        }
+        for (n, k, pass) in [
+            (2994, 0, false),
+            (2995, 0, true),
+            (3000, 1, false),
+            (3000, 4, false),
+            (u64::MAX, 1, true),
+            (u64::MAX, u64::MAX, false),
+        ] {
+            assert_eq!(upper_pct(&tally("a", n, k)) <= 0.1, pass);
+        }
+    }
+
+    #[test]
     fn inclusive_ceiling_and_delta() {
         for bad in ["-1", "101", "NaN", "inf", "1.", "100.000000001"] {
             assert!(bad.parse::<Percentage>().is_err());
@@ -590,15 +785,23 @@ mod tests {
             let policy = Policy {
                 ceiling: Some("0.1".parse().unwrap()),
                 both: true,
+                strict: false,
+                incomplete_probes: false,
             };
-            assert_eq!(policy.assess(&route, floor).unwrap().kind, want);
+            assert_eq!(
+                policy
+                    .assess(&route, floor, "0.05".parse().unwrap())
+                    .unwrap()
+                    .kind,
+                want
+            );
             if b == 200 && c == 1 {
                 assert_eq!(
                     Policy {
                         both: false,
                         ..policy
                     }
-                    .assess(&route, floor)
+                    .assess(&route, floor, "0.05".parse().unwrap())
                     .unwrap()
                     .kind,
                     Kind::Pass

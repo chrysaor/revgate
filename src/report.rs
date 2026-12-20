@@ -150,7 +150,20 @@ struct LatencyChecks {
 }
 
 #[derive(Debug, Serialize)]
+struct ConfidenceOutput {
+    method: &'static str,
+    delta_upper_pp: Option<f64>,
+    baseline_upper_pct: Option<f64>,
+    candidate_upper_pct: Option<f64>,
+    reason: &'static str,
+}
+
+#[derive(Debug, Serialize)]
 struct PolicyOutput {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    probes_complete: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    confidence: Option<ConfidenceOutput>,
     relative: Status,
     ceiling_pct: Option<f64>,
     baseline: &'static str,
@@ -160,6 +173,14 @@ struct PolicyOutput {
 impl From<crate::verdict::Assessment> for PolicyOutput {
     fn from(a: crate::verdict::Assessment) -> Self {
         Self {
+            probes_complete: a.incomplete_probes.then_some(false),
+            confidence: a.confidence.map(|c| ConfidenceOutput {
+                method: "fixed_one_sided_95_delta_hoeffding_absolute_cp_through_64_else_hoeffding",
+                reason: c.reason,
+                delta_upper_pp: c.delta_upper_pp,
+                baseline_upper_pct: c.baseline_upper_pct,
+                candidate_upper_pct: c.candidate_upper_pct,
+            }),
             relative: kind_status(a.relative),
             ceiling_pct: a.ceiling_pct,
             baseline: a.baseline,
@@ -507,11 +528,15 @@ impl Report {
     /// nothing on any other status.
     pub fn gate_action(&self) -> GateAction {
         let compare_only = match &self.output {
-            Output::Compare(o) => o.policy.as_ref().is_some_and(|p| p.ceiling_pct.is_some()),
-            Output::Routes(o) => o
-                .routes
-                .iter()
-                .any(|r| r.policy.as_ref().is_some_and(|p| p.ceiling_pct.is_some())),
+            Output::Compare(o) => o
+                .policy
+                .as_ref()
+                .is_some_and(|p| p.ceiling_pct.is_some() || p.probes_complete == Some(false)),
+            Output::Routes(o) => o.routes.iter().any(|r| {
+                r.policy
+                    .as_ref()
+                    .is_some_and(|p| p.ceiling_pct.is_some() || p.probes_complete == Some(false))
+            }),
             _ => false,
         };
         if compare_only {
@@ -773,7 +798,7 @@ pub fn compare_with_policy(
     policy: crate::verdict::Policy,
 ) -> Report {
     if let [one] = judged {
-        let assessment = policy.assess(one, expected_per_revision);
+        let assessment = policy.assess(one, expected_per_revision, max_delta_pp);
         let mut report = one_route(
             kind_status(assessment.as_ref().map_or_else(|| one.kind(), |a| a.kind)),
             &one.verdict,
@@ -789,7 +814,12 @@ pub fn compare_with_policy(
     }
     let routes: Vec<_> = judged
         .iter()
-        .map(|route| route_output(route, policy.assess(route, expected_per_revision)))
+        .map(|route| {
+            route_output(
+                route,
+                policy.assess(route, expected_per_revision, max_delta_pp),
+            )
+        })
         .collect();
     let status = kind_status(worst(routes.iter().map(|r| r.kind)));
     Report {
