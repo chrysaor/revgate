@@ -1,3 +1,5 @@
+<p align="center"><img src="https://raw.githubusercontent.com/chrysaor/revgate/main/assets/logo.svg" alt="revgate" width="300"></p>
+
 # revgate
 
 [![ci](https://github.com/chrysaor/revgate/actions/workflows/ci.yml/badge.svg)](https://github.com/chrysaor/revgate/actions/workflows/ci.yml)
