@@ -906,13 +906,33 @@ mod tests {
                 )],
             )
         };
-        let under = search((1..SEARCH_LIMIT).map(trace).collect());
-        assert_eq!(
-            parse_timed_spans(&names(), &under).unwrap().len(),
-            SEARCH_LIMIT - 1
-        );
-        let at = search((1..=SEARCH_LIMIT).map(trace).collect());
-        let error = parse_timed_spans(&names(), &at).unwrap_err();
+        use std::fmt::Write as _;
+        let template = trace(1).to_string();
+        let (prefix, suffix) = template.split_once(r#""traceID":"1""#).unwrap();
+        let mut body = String::from(r#"{"metrics":{"completedJobs":3,"totalJobs":3},"traces":["#);
+        for i in 1..=SEARCH_LIMIT {
+            if i > 1 {
+                body.push(',');
+            }
+            write!(body, r#"{prefix}"traceID":"{i:x}"{suffix}"#).unwrap();
+            if i == 16 {
+                let expected = search((1..=i).map(trace).collect());
+                assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(&format!("{body}]}}")).unwrap(),
+                    serde_json::from_str::<serde_json::Value>(&expected).unwrap()
+                );
+            }
+            if i == SEARCH_LIMIT - 1 {
+                body.push_str("]}");
+                assert_eq!(
+                    parse_timed_spans(&names(), &body).unwrap().len(),
+                    SEARCH_LIMIT - 1
+                );
+                body.truncate(body.len() - 2);
+            }
+        }
+        body.push_str("]}");
+        let error = parse_timed_spans(&names(), &body).unwrap_err();
         assert_eq!(
             error.to_string(),
             "Tempo returned 100000 traces, the most that revgate asks for, so the answer may be cut"
