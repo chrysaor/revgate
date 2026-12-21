@@ -127,6 +127,23 @@ The script also starts `grafana/tempo:3.1.1`, and the Collector exports every sp
 
 `scripts/check-action.py` runs `action/install.sh` and `action/compare.py`, the two steps of `action.yml`, as the runner would: with the inputs in the environment, a `GITHUB_OUTPUT` file, a fake `imbhd`, and release archives on `file://` URLs with a fake `uname` for each platform. It reads the log as the runner does and fails when the text of a store or a route issues a workflow command. It cannot run the action on a runner, so the `action` job of CI uses it with `uses: ./` on the kind reproduction and checks the outcome and the outputs of each use. `scripts/verify-kind action-runs` makes the runs that the job judges. [The design](design.md#the-github-action) lists what both check.
 
+## Mixed route snapshot measurement
+
+For #113, compare a source build at `865e991` with the exact method and path selectors. Use local Prometheus 3.16.0 and ClickHouse 26.10.12.13, the same debug build profile and the same synthetic samples. No production traffic or credentials are needed.
+
+1. Use GET /checkout and POST /checkout/submit with one Pod per revision, 10,000 requests each per route, 16 UTC minute snapshots, both status groups and classic histogram boundaries of 100 ms, 101 ms and +Inf. Require both p95 and p99 at 10%. All eligible observations fall in (100, 101] ms.
+2. Add 2,500 GET /checkout/submit counters and 2,500 GET /checkout/N counters with distinct unrelated Pod UIDs. Check the uncompressed response size and one HTTP request through a local proxy. For timing, connect directly, warm up once and measure 30 CLI invocations via macOS `/usr/bin/time -l`. Report nearest-rank wall time p95 and maximum peak resident bytes.
+3. Test separate fixtures with an unexpected Pod on a selected pair (exit 4), a missing point, reset and shifted timestamp (each exit 3) and a 10 percentage point error increase (exit 1). Confirm identical decisions and compare JSON after removing source identifiers on successful queries.
+
+| Source and workload | Response bytes before → after | CLI p95 ms before → after | Peak RSS bytes before → after |
+| --- | ---: | ---: | ---: |
+| Prometheus, 5,000 unrelated | 1,264,596 → 20,706 | 54.46 → 11.91 | 12,894,208 → 8,552,448 |
+| Prometheus, no unrelated | 20,666 → 20,666 | 11.56 → 12.33 | 8,568,832 → 8,552,448 |
+| ClickHouse, 5,000 unrelated | 37,623 → 37,622 | 15.48 → 15.95 | 8,585,216 → 8,519,680 |
+| ClickHouse, no unrelated | 37,581 → 37,581 | 18.06 → 16.50 | 8,634,368 → 8,568,832 |
+
+ClickHouse already filtered exact pairs in SQL. Its response includes variable query statistics. The mixed Prometheus subquery can cost more on small inputs. These local observations measure client cost for this fixture and give no guarantee about server CPU or production latency.
+
 ## What CI runs
 
 `scripts/ci-changes.sh` reads the files that a pull request changes. A pull request that changes only documentation skips the real `imbhd`, kind, action, and mutation jobs. Pushes to `main` retain the integration jobs. The [mutation plan](#mutation-tests) independently selects the mutation scope.

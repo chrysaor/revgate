@@ -68,21 +68,41 @@ pub(crate) fn fetch(
     } else {
         r#"__name__="http_requests_total""#
     };
-    let routes = query
-        .routes
-        .as_slice()
-        .iter()
-        .map(|r| r.as_str().split_once(' ').ok_or_else(invalid))
-        .collect::<Result<Vec<_>, _>>()?;
+    let mut groups = std::collections::BTreeMap::<_, std::collections::BTreeSet<_>>::new();
+    for route in query.routes.as_slice() {
+        let (method, path) = route.as_str().split_once(' ').ok_or_else(invalid)?;
+        groups.entry(method).or_default().insert(path);
+    }
     let revisions = alternatives([query.baseline.as_str(), query.candidate.as_str()]);
-    let methods = alternatives(routes.iter().map(|&(method, _)| method));
-    let paths = alternatives(routes.iter().map(|&(_, path)| path));
-    let selector = format!(
-        r#"{{{metric},namespace="{}",deployment="{}",revision=~"{revisions}",method=~"{methods}",route=~"{paths}"}}[{}s]"#,
-        query.namespace.as_str(),
-        query.deployment.as_str(),
-        end - start + 1
-    );
+    let select = |methods: String, paths: String| {
+        format!(
+            r#"{{{metric},namespace="{}",deployment="{}",revision=~"{revisions}",method=~"{methods}",route=~"{paths}"}}"#,
+            query.namespace.as_str(),
+            query.deployment.as_str()
+        )
+    };
+    let span = end - start + 1;
+    let first = groups.values().next().ok_or_else(invalid)?;
+    let selector = if groups.values().all(|paths| paths == first) {
+        let raw = select(
+            alternatives(groups.keys().copied()),
+            alternatives(first.iter().copied()),
+        );
+        format!("{raw}[{span}s]")
+    } else {
+        let mut grid = Vec::new();
+        let mut between = Vec::new();
+        for (method, paths) in groups {
+            let raw = select(alternatives([method]), alternatives(paths));
+            grid.push(format!("last_over_time({raw}[1ms])"));
+            between.push(format!("last_over_time({raw}[59999ms] offset -29999ms)"));
+        }
+        let grid = grid.join(" or ");
+        let between = between.join(" or ");
+        format!(
+            "((({grid}) and on() (vector(time() % 60) == 0)) or (({between}) and on() (vector(time() % 60) != 0)))[{span}s:30s]"
+        )
+    };
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .max_redirects(0)
         .timeout_global(Some(timeout))

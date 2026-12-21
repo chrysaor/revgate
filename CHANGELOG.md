@@ -22,6 +22,8 @@ This file lists the notable changes in each release. The format follows [Keep a 
 
 ### Changed
 
+- Query exact method and path pairs in one aligned Prometheus read. Mixed routes now require subqueries and negative offsets when their path sets differ.
+
 - Limit Prometheus reads to the selected revisions, methods and paths. Long selectors use form POST on the instant query endpoint.
 - The GitHub Action now installs revgate 0.7.0 by default and keeps the checksums for earlier versions.
 

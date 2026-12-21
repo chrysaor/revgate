@@ -941,7 +941,17 @@ fn selector_escapes_and_scopes_without_filtering_pods() {
     execute(&server, &["--route", r#"POST /pay.+"|\한"#], 3);
     let req = server.get_requests();
     let query = &req[0].1.iter().find(|(k, _)| k == "query").unwrap().1;
-    assert!(query.contains(r#"method=~"GET|POST",route=~"/checkout|/pay\\x{2e}\\x{2b}\\x{22}\\x{7c}\\x{5c}\\x{d55c}""#),"{query}");
+    assert!(
+        query.contains(r#"method=~"GET",route=~"/checkout""#),
+        "{query}"
+    );
+    assert!(!query.contains("GET|POST"), "{query}");
+    assert!(
+        query.contains(
+            r#"method=~"POST",route=~"/pay\\x{2e}\\x{2b}\\x{22}\\x{7c}\\x{5c}\\x{d55c}""#
+        ),
+        "{query}"
+    );
     assert!(!query.contains("pod_uid"));
 }
 
@@ -1233,4 +1243,84 @@ fn live_percentiles_refuse_unaligned_sources_before_reading() {
     let out = run_with_env(&args, &[]);
     assert_eq!(out.status.code(), Some(2));
     assert_eq!(server.request_count(), 0);
+}
+
+#[test]
+fn exact_mixed_route_snapshot_guards_the_minute_grid() {
+    let server = FakeImbh::start(|_| (200, matrix(vec![]).to_string()));
+    execute(
+        &server,
+        &[
+            "--route",
+            "GET /checkout/submit",
+            "--route",
+            "POST /checkout/submit",
+            "--max-p99-increase-pct",
+            "20",
+        ],
+        3,
+    );
+    let req = server.get_requests();
+    assert_eq!(req.len(), 1);
+    let query = &req[0].1.iter().find(|(k, _)| k == "query").unwrap().1;
+    let prefix = r#"{__name__=~"http_requests_total|http_request_duration_seconds_(count|bucket)",namespace="demo",deployment="checkout",revision=~"blue|green""#;
+    let get = format!(r#"{prefix},method=~"GET",route=~"/checkout|/checkout/submit"}}"#);
+    let post = format!(r#"{prefix},method=~"POST",route=~"/checkout/submit"}}"#);
+    for selector in [get, post] {
+        assert!(
+            query.contains(&format!("last_over_time({selector}[1ms])")),
+            "{query}"
+        );
+        assert!(
+            query.contains(&format!(
+                "last_over_time({selector}[59999ms] offset -29999ms)"
+            )),
+            "{query}"
+        );
+    }
+    assert!(query.contains("vector(time() % 60) == 0"), "{query}");
+    assert!(query.contains("vector(time() % 60) != 0"), "{query}");
+    assert!(query.ends_with("[901s:30s]"), "{query}");
+    assert!(!query.contains("pod_uid"));
+}
+
+#[test]
+fn common_paths_across_methods_keep_the_raw_selector() {
+    let server = FakeImbh::start(|_| (200, matrix(vec![]).to_string()));
+    execute(
+        &server,
+        &[
+            "--route",
+            "POST /checkout",
+            "--route",
+            "GET /checkout/submit",
+            "--route",
+            "POST /checkout/submit",
+        ],
+        3,
+    );
+    let requests = server.get_requests();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].1.contains(&("query".into(),r#"{__name__="http_requests_total",namespace="demo",deployment="checkout",revision=~"blue|green",method=~"GET|POST",route=~"/checkout|/checkout/submit"}[901s]"#.into())));
+}
+
+#[test]
+fn mixed_method_gap_markers_never_replace_missing_samples() {
+    for extra in [false, true] {
+        let mut rows = fixture(10000, 6);
+        let mut other = rows.clone();
+        for row in &mut other {
+            row["metric"]["method"] = json!("POST");
+            row["metric"]["route"] = json!("/checkout/submit");
+        }
+        let points = other[1]["values"].as_array_mut().unwrap();
+        if !extra {
+            points.remove(1);
+        }
+        points.insert(1, json!([END - 870, "101"]));
+        rows.extend(other);
+        let report = check(matrix(rows), &["--route", "POST /checkout/submit"], 3);
+        assert_eq!(report["routes"][0]["status"], "pass");
+        assert_eq!(report["routes"][1]["coverage"]["reason"], "scrape_gap");
+    }
 }
