@@ -491,9 +491,21 @@ pub struct CompareArgs {
     pub ceiling_scope: Option<String>,
     /// Largest allowed increase of the p95 latency of the spans without a 5xx on each route,
     /// in percent of the baseline p95, such as `20` or `12.5`, with at most 9 digits after the
-    /// point. Without it, latency is not judged.
+    /// point. Alone this retains the legacy small-sample warning.
     #[arg(long)]
     pub max_p95_increase_pct: Option<MaxP95IncreasePct>,
+    /// Require p95 with at least 72 non-5xx durations per revision and route.
+    #[arg(long, conflicts_with_all=["max_p95_increase_pct","report_p95_increase_pct","live"])]
+    pub require_p95_increase_pct: Option<MaxP95IncreasePct>,
+    /// Report p95 against this percentage without blocking promotion.
+    #[arg(long, conflicts_with_all=["max_p95_increase_pct","live"])]
+    pub report_p95_increase_pct: Option<MaxP95IncreasePct>,
+    /// Require p99 with at least 368 non-5xx durations per revision and route.
+    #[arg(long, conflicts_with_all=["report_p99_increase_pct","live"], value_parser=parse_p99)]
+    pub max_p99_increase_pct: Option<MaxP95IncreasePct>,
+    /// Report p99 against this percentage without blocking promotion.
+    #[arg(long, conflicts_with="live", value_parser=parse_p99)]
+    pub report_p99_increase_pct: Option<MaxP95IncreasePct>,
     /// Time limit for the whole command, such as `30s` or `2m`, at most `24h`.
     #[arg(long, default_value = "30s", value_parser = parse_timeout)]
     pub timeout: Duration,
@@ -511,7 +523,25 @@ pub struct CompareArgs {
     pub output: OutputFormat,
 }
 
+fn parse_p99(raw: &str) -> Result<MaxP95IncreasePct, String> {
+    raw.parse::<MaxP95IncreasePct>()
+        .map_err(|e| e.replacen("p95", "p99", 1))
+}
+
 impl CompareArgs {
+    pub fn percentiles(&self) -> Option<crate::verdict::Percentiles> {
+        let p99 = self.max_p99_increase_pct.or(self.report_p99_increase_pct);
+        let p95 = self
+            .require_p95_increase_pct
+            .or(self.report_p95_increase_pct);
+        (p99.is_some() || p95.is_some()).then(|| crate::verdict::Percentiles {
+            p95: p95
+                .or(self.max_p95_increase_pct)
+                .map(|limit| (limit, self.report_p95_increase_pct.is_none())),
+            p99: p99.map(|limit| (limit, self.report_p99_increase_pct.is_none())),
+        })
+    }
+
     /// The revisions given on the command line, which `Cli` checks are both given or both
     /// left out.
     pub fn given(&self) -> Option<(Revision, Revision)> {
@@ -547,9 +577,10 @@ impl CompareArgs {
             routes: self.routes.clone(),
             baseline,
             candidate,
-            durations: match self.max_p95_increase_pct {
-                Some(_) => DurationColumn::Read,
-                None => DurationColumn::Skip,
+            durations: if self.max_p95_increase_pct.is_some() || self.percentiles().is_some() {
+                DurationColumn::Read
+            } else {
+                DurationColumn::Skip
             },
         }
     }
@@ -856,6 +887,11 @@ impl Command {
             return Ok(());
         };
         let conflict = |message| Cli::command().error(ErrorKind::ArgumentConflict, message);
+        if args.percentiles().is_some() && args.rate_from == RateFrom::Metrics {
+            return Err(conflict(
+                "tagged percentile checks require --rate-from spans",
+            ));
+        }
         let ch = args.clickhouse_metrics_table.is_some();
         if ch && args.store.store != StoreKind::Clickhouse {
             return Err(conflict(

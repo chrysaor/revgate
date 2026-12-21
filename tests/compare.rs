@@ -3173,3 +3173,193 @@ fn strict_decisions_repeat_and_never_hide_a_regression() {
         );
     }
 }
+
+fn percentile_run(count: usize, baseline: u64, candidate: u64, flags: &[&str]) -> Output {
+    let mut spans = Vec::new();
+    for (revision, tail) in [(BASELINE, baseline), (CANDIDATE, candidate)] {
+        for i in 0..count {
+            let mut span = row(revision, i, json!(200));
+            span["duration_ns"] = json!(if i < count * 96 / 100 {
+                tail.min(100_000_000)
+            } else {
+                tail
+            });
+            spans.push(span);
+        }
+    }
+    let imbh = FakeImbh::serving(spans);
+    let mut args = with(
+        base_args(Some(&imbh.url)),
+        "--expected-per-revision",
+        &count.to_string(),
+    );
+    args.extend(flags.iter().map(|s| s.to_string()));
+    run_with_env(&args, &[])
+}
+
+#[test]
+fn tagged_percentiles_keep_separate_verdicts() {
+    let flags = [
+        "--max-p95-increase-pct",
+        "10",
+        "--max-p99-increase-pct",
+        "20",
+    ];
+    let out = percentile_run(400, 300_000_000, 450_000_000, &flags);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report = json_stdout(&out);
+    let checks = &report["policy"]["percentiles"];
+    assert_eq!(checks[0]["status"], "pass");
+    assert_eq!(checks[1]["status"], "regression");
+    assert_eq!(checks[1]["increase_pct"], 50.0);
+    assert_eq!(checks[1]["baseline_ns"], 300_000_000);
+    assert_eq!(checks[1]["candidate_ns"], 450_000_000);
+    assert_eq!(checks[1]["candidate_count"], 400);
+    assert_eq!(checks[1]["required"], true);
+}
+
+#[test]
+fn tagged_percentiles_compare_exactly_and_hold_below_the_floor() {
+    for (n, b, c, code) in [
+        (368, 100_000_000, 110_000_000, 0),
+        (368, 100_000_000, 110_000_001, 1),
+        (367, 100, 100, 3),
+        (368, 0, 0, 0),
+        (368, 0, 1, 1),
+    ] {
+        let out = percentile_run(n, b, c, &["--max-p99-increase-pct", "10"]);
+        assert_eq!(out.status.code(), Some(code));
+        let check = &json_stdout(&out)["policy"]["percentiles"][0];
+        assert_eq!(check["percentile"], 99);
+        if b == 0 {
+            assert!(check["increase_pct"].is_null());
+        }
+        if n < 368 {
+            assert_eq!(check["reason"], "insufficient_samples");
+        }
+    }
+}
+
+#[test]
+fn tagged_percentiles_advisory_regression_does_not_block() {
+    let out = percentile_run(400, 300, 450, &["--report-p99-increase-pct", "20"]);
+    assert_eq!(out.status.code(), Some(0));
+    let check = &json_stdout(&out)["policy"]["percentiles"][0];
+    assert_eq!(check["required"], false);
+    assert_eq!(check["status"], "regression");
+}
+
+#[test]
+fn tagged_percentiles_require_complete_population_on_each_route() {
+    let mut spans = Vec::new();
+    for revision in [BASELINE, CANDIDATE] {
+        for (offset, route) in [(0, ROUTE), (1000, "POST /cart")] {
+            for i in 0..100 {
+                let mut span = row(revision, i + offset, json!(if i < 28 { 500 } else { 200 }));
+                span["route"] = json!(route);
+                span["duration_ns"] = json!(if i < 28 {
+                    9000
+                } else if revision == CANDIDATE && offset > 0 {
+                    111
+                } else {
+                    100
+                });
+                spans.push(span);
+            }
+        }
+    }
+    let run = |rows, output: &str| {
+        let imbh = FakeImbh::serving(rows);
+        let mut args = with(base_args(Some(&imbh.url)), "--output", output);
+        args.extend(
+            [
+                "--route",
+                "POST /cart",
+                "--require-p95-increase-pct",
+                "10",
+                "--report-p99-increase-pct",
+                "15",
+            ]
+            .map(str::to_owned),
+        );
+        run_with_env(&args, &[])
+    };
+    let out = run(spans.clone(), "json");
+    assert_eq!(out.status.code(), Some(1));
+    let report = json_stdout(&out);
+    let routes = &report["routes"];
+    assert_eq!(routes[0]["status"], "pass");
+    assert_eq!(routes[1]["status"], "regression");
+    assert_eq!(routes[1]["policy"]["percentiles"][0]["candidate_count"], 72);
+    assert_eq!(
+        routes[1]["policy"]["percentiles"][0]["reason"],
+        "above_limit"
+    );
+    assert_eq!(
+        routes[0]["policy"]["percentiles"][1]["status"],
+        "inconclusive"
+    );
+    let text = String::from_utf8(run(spans.clone(), "text").stdout).unwrap();
+    assert!(
+        text.contains("p95 required") && text.contains("p99 report only"),
+        "{text}"
+    );
+    let mut extra = row(CANDIDATE, 9000, json!(200));
+    extra["duration_ns"] = json!(100);
+    spans.push(extra);
+    let report = json_stdout(&run(spans, "json"));
+    assert_eq!(report["routes"][0]["status"], "inconclusive");
+    assert_eq!(
+        report["routes"][0]["policy"]["percentiles"][0]["reason"],
+        "incomplete_population"
+    );
+}
+
+#[test]
+fn tagged_percentiles_reject_conflicting_modes_before_queries() {
+    for flags in [
+        [
+            "--report-p99-increase-pct",
+            "10",
+            "--max-p99-increase-pct",
+            "20",
+        ],
+        [
+            "--report-p95-increase-pct",
+            "10",
+            "--require-p95-increase-pct",
+            "20",
+        ],
+        ["--report-p95-increase-pct", "10", "--rate-from", "metrics"],
+    ] {
+        let mut args = base_args(Some("http://127.0.0.1:1"));
+        args.extend(flags.map(str::to_owned));
+        let out = run_with_env(&args, &[]);
+        assert_eq!(out.status.code(), Some(2));
+        assert!(out.stdout.is_empty());
+    }
+}
+
+#[test]
+fn tagged_percentiles_p95_can_be_selected_alone_in_either_mode() {
+    for (flag, code) in [
+        ("--require-p95-increase-pct", 1),
+        ("--report-p95-increase-pct", 0),
+    ] {
+        let out = percentile_run(100, 100, 120, &[flag, "10"]);
+        assert_eq!(out.status.code(), Some(code));
+        assert_eq!(
+            json_stdout(&out)["policy"]["percentiles"][0]["status"],
+            "regression"
+        );
+    }
+    let out = percentile_run(100, 120, 100, &["--require-p95-increase-pct", "0"]);
+    let check = &json_stdout(&out)["policy"]["percentiles"][0];
+    assert_eq!(check["reason"], "within_limit");
+    assert!(check["increase_pct"].as_f64().unwrap() < 0.0);
+}

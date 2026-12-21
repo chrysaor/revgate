@@ -6,6 +6,8 @@ This file lists the notable changes in each release. The format follows [Keep a 
 
 ### Added
 
+- Select [required or report-only p95 and p99 comparisons](docs/usage.md#select-tagged-percentiles) on tagged runs. Required checks hold on incomplete populations or insufficient non-5xx durations.
+
 - Try four deterministic pipeline outcomes with `sh scripts/quickstart.sh` from a source checkout.
 - Export [offline HTML and JSON](docs/rollout-metrics.md#export-an-offline-html-report) from the same Rust rollout report as Markdown.
 - Compare [p95 and p99 against a selected baseline](examples/latency/README.md) with independent relative and absolute limits in the Rust example.

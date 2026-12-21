@@ -262,9 +262,26 @@ revgate compare ... --route 'GET /checkout' --route 'POST /cart'
 
 Print the JSON Schema of the output with `revgate schema compare`. The same schema is in [`schema/compare.v1.json`](../schema/compare.v1.json).
 
+## Select tagged percentiles
+
+In a source build after 0.7.0, add one option per percentile to `compare --run-id`. Omit a percentile to skip it. These checks use spans and do not accept `--live` or `--rate-from metrics`.
+
+| Percentile | Required | Report only | Minimum non-5xx spans per side and route |
+| --- | --- | --- | --- |
+| p95 | `--require-p95-increase-pct 10` | `--report-p95-increase-pct 10` | 72 |
+| p99 | `--max-p99-increase-pct 20` | `--report-p99-increase-pct 20` | 368 |
+
+For example, add `--require-p95-increase-pct 10 --report-p99-increase-pct 20` to enforce p95 and display p99. The 5xx check always applies. An advisory result cannot override it. A source or parsing error still fails the command.
+
+Use the exact sent count per side and route for `--expected-per-revision`. A missing or extra span, incomplete duration population or low eligible count makes a required check inconclusive (exit 3) unless another required check regressed (exit 1). These counts cannot detect sampling that replaces a missing observation with an unrelated one. Use an isolated run ID and unsampled traces.
+
+Read `policy.percentiles` on each route. Each entry shows the threshold, mode, eligible counts, nanoseconds, signed percentage change and reason. Equality passes. A zero baseline allows only zero and yields a null percentage change.
+
 ## Judge the p95 latency
 
-`--max-p95-increase-pct 20` also judges the p95 latency of each route: the candidate p95 may be at most 20% above the baseline p95. The p95 is over the spans without a 5xx, by nearest rank, and the comparison is exact, so an increase of exactly 20% passes. The report adds `max_p95_increase_pct`, a `latency` object with both p95s in nanoseconds, and `regressions`, the checks that regressed: `http_5xx_rate`, `p95_latency`, or both. A route is a regression when either check is. A revision whose every span failed has no p95, and its route is `inconclusive` unless its 5xx rate regressed. With fewer than 72 spans without a 5xx on a revision, `warnings` holds `few_spans_for_p95`. Without the flag, revgate reads no duration and its output does not change. [The design](design.md#p95-latency) explains the choices.
+When combined with a p99 option, the legacy p95 limit selects required p95 in the new policy. Use `--require-p95-increase-pct` for the same floor without p99 or alongside strict 5xx checks.
+
+Used alone, `--max-p95-increase-pct 20` also judges the p95 latency of each route: the candidate p95 may be at most 20% above the baseline p95. The p95 is over the spans without a 5xx, by nearest rank, and the comparison is exact, so an increase of exactly 20% passes. The report adds `max_p95_increase_pct`, a `latency` object with both p95s in nanoseconds, and `regressions`, the checks that regressed: `http_5xx_rate`, `p95_latency`, or both. A route is a regression when either check is. A revision whose every span failed has no p95, and its route is `inconclusive` unless its 5xx rate regressed. With fewer than 72 spans without a 5xx on a revision, `warnings` holds `few_spans_for_p95`. With no latency flag, revgate reads no duration and its output does not change. [The design](design.md#p95-latency) explains the choices.
 
 ## Count the requests from metrics
 

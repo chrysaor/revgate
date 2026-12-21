@@ -134,6 +134,7 @@ pub struct Policy {
 
 #[derive(Debug, Clone)]
 pub struct Assessment {
+    pub percentiles: Vec<PercentileCheck>,
     pub incomplete_probes: bool,
     pub kind: Kind,
     pub relative: Kind,
@@ -192,6 +193,89 @@ fn invert_lower_tail(mut tail: impl FnMut(f64) -> f64) -> f64 {
     hi
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct Percentiles {
+    pub p95: Option<(MaxP95IncreasePct, bool)>,
+    pub p99: Option<(MaxP95IncreasePct, bool)>,
+}
+
+#[derive(Clone, Debug)]
+pub struct PercentileCheck {
+    pub percentile: u8,
+    pub required: bool,
+    pub limit: MaxP95IncreasePct,
+    pub baseline_count: usize,
+    pub candidate_count: usize,
+    pub baseline_ns: Option<u64>,
+    pub candidate_ns: Option<u64>,
+    pub kind: Kind,
+    pub reason: &'static str,
+}
+
+impl Percentiles {
+    pub fn evaluate(
+        self,
+        obs: &crate::domain::Observation,
+        expected: NonZeroU64,
+    ) -> Vec<PercentileCheck> {
+        let b = &obs.baseline_durations;
+        let c = &obs.candidate_durations;
+        let baseline_count = b.as_slice().len();
+        let candidate_count = c.as_slice().len();
+        let complete = |t: &RevisionTally, count: usize| {
+            t.observed == expected.get() && t.observed.checked_sub(t.http_5xx) == Some(count as u64)
+        };
+        [(95, P95_SPANS, self.p95), (99, 368, self.p99)]
+            .into_iter()
+            .filter_map(|(percentile, floor, selected)| {
+                let (limit, required) = selected?;
+                let baseline_ns = nearest_rank(b, percentile);
+                let candidate_ns = nearest_rank(c, percentile);
+                let (kind, reason) = match (baseline_ns, candidate_ns) {
+                    _ if !complete(&obs.baseline, baseline_count)
+                        || !complete(&obs.candidate, candidate_count) =>
+                    {
+                        (Kind::Inconclusive, "incomplete_population")
+                    }
+                    (Some(base), Some(cand)) if baseline_count.min(candidate_count) >= floor => {
+                        if exceeds(base, cand, limit) {
+                            (
+                                Kind::Regression,
+                                if base == 0 {
+                                    "zero_baseline"
+                                } else {
+                                    "above_limit"
+                                },
+                            )
+                        } else {
+                            (
+                                Kind::Pass,
+                                if base == 0 {
+                                    "both_zero"
+                                } else {
+                                    "within_limit"
+                                },
+                            )
+                        }
+                    }
+                    _ => (Kind::Inconclusive, "insufficient_samples"),
+                };
+                Some(PercentileCheck {
+                    percentile,
+                    required,
+                    limit,
+                    baseline_count,
+                    candidate_count,
+                    baseline_ns,
+                    candidate_ns,
+                    kind,
+                    reason,
+                })
+            })
+            .collect()
+    }
+}
+
 impl Policy {
     pub fn assess(
         self,
@@ -199,7 +283,21 @@ impl Policy {
         floor: NonZeroU64,
         margin: MaxDeltaPp,
     ) -> Option<Assessment> {
-        if self.ceiling.is_none() && !self.strict && !self.incomplete_probes {
+        self.assess_with(route, floor, margin, Vec::new())
+    }
+
+    pub(crate) fn assess_with(
+        self,
+        route: &RouteVerdict,
+        floor: NonZeroU64,
+        margin: MaxDeltaPp,
+        percentiles: Vec<PercentileCheck>,
+    ) -> Option<Assessment> {
+        if self.ceiling.is_none()
+            && !self.strict
+            && !self.incomplete_probes
+            && percentiles.is_empty()
+        {
             return None;
         }
         let check = |t: &RevisionTally, breach| {
@@ -266,7 +364,11 @@ impl Policy {
         if self.incomplete_probes {
             kind = kind.max(Kind::Inconclusive);
         }
+        kind = kind.max(worst(
+            percentiles.iter().filter(|p| p.required).map(|p| p.kind),
+        ));
         Some(Assessment {
+            percentiles,
             incomplete_probes: self.incomplete_probes,
             confidence,
             kind,
@@ -397,8 +499,12 @@ pub fn judge_routes(
 /// durations in ascending order, which is always an observed duration. No durations have no
 /// p95.
 pub fn p95(durations: &Durations) -> Option<u64> {
+    nearest_rank(durations, 95)
+}
+
+fn nearest_rank(durations: &Durations, percentile: u8) -> Option<u64> {
     let sorted = durations.as_slice();
-    let rank = (sorted.len() as u128 * 95).div_ceil(100);
+    let rank = (sorted.len() as u128 * u128::from(percentile)).div_ceil(100);
     sorted
         .get(usize::try_from(rank).ok()?.checked_sub(1)?)
         .copied()
@@ -418,21 +524,25 @@ pub fn judge_latency(
             candidate_p95_ns: p95(candidate),
         };
     };
+    let p95s = P95s {
+        baseline_ns,
+        candidate_ns,
+    };
+    if exceeds(baseline_ns, candidate_ns, limit) {
+        Latency::Regression(p95s)
+    } else {
+        Latency::Pass(p95s)
+    }
+}
+
+fn exceeds(baseline_ns: u64, candidate_ns: u64, limit: MaxP95IncreasePct) -> bool {
     let scale = 10u64.pow(limit.fraction_digits() + 2);
     let candidate_side = widening_mul(u128::from(candidate_ns), scale);
     let allowed_side = widening_mul(
         u128::from(scale) + u128::from(limit.mantissa()),
         baseline_ns,
     );
-    let p95s = P95s {
-        baseline_ns,
-        candidate_ns,
-    };
-    if candidate_side > allowed_side {
-        Latency::Regression(p95s)
-    } else {
-        Latency::Pass(p95s)
-    }
+    candidate_side > allowed_side
 }
 
 /// `a * b` as `(high, low)` with `a * b = high * 2^64 + low`. Tuples of this form compare

@@ -343,9 +343,17 @@ The headline counts the routes of the worst status, such as `REGRESSION  the 5xx
 
 `revisions` and `doctor` keep one optional `--route`. `revisions` without `--route` already counts every route, and `doctor` without it checks every route. A list would add a filter and no new answer.
 
+## Tagged percentile policy
+
+The opt-in policy evaluates both revisions from the same deduplicated run before the span observations are consumed. The expected count must match exactly on both sides and each non-5xx span must contribute one duration. A report-only check contributes diagnostics but never changes the verdict. Only required checks join the 5xx assessment in severity order.
+
+For percentile fraction `q`, the sample floor is the smallest integer `n` with `q^n <= 0.025`, or 72 for p95 and 368 for p99. This bounds the chance of missing the upper tail for independent observations. It gives no confidence guarantee for a difference between quantiles. The nearest rank is `ceil(q n)`. Both checks reuse the exact integer comparison below. A zero baseline leaves the displayed percentage undefined.
+
+Schema v1 adds optional `policy.percentiles` only on the new path. A legacy p95 limit paired with p99 becomes a required policy check. Legacy p95 alone retains its warning, output fields and exit behavior. The following section describes that legacy path.
+
 ## p95 latency
 
-`--max-p95-increase-pct <pct>` adds a second check to every route: the p95 latency of the candidate may rise by at most `pct` percent of the p95 of the baseline. Without the flag, nothing changes: the SQL reads no duration, and the JSON, the text, and the exit code are byte for byte those of the commit before the flag. `tests/golden.rs` holds those bytes for one and several routes on both stores, and it passes against the binary of that commit too.
+`--max-p95-increase-pct <pct>` adds a second check to every route: the p95 latency of the candidate may rise by at most `pct` percent of the p95 of the baseline. Without any latency flag, nothing changes: the SQL reads no duration, and the JSON, the text, and the exit code are byte for byte those of the commit before the flag. `tests/golden.rs` holds those bytes for one and several routes on both stores, and it passes against the binary of that commit too.
 
 ```json
 "max_p95_increase_pct": 20.0,
