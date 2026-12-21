@@ -4,6 +4,10 @@ This file lists the notable changes in each release. The format follows [Keep a 
 
 ## Unreleased
 
+### Fixed
+
+- Hold the rollout example when a passing comparison omits replies from either revision or includes more spans than replies.
+
 ## 0.7.0 - 2026-12-21
 
 ### Added

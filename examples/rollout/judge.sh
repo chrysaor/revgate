@@ -62,7 +62,7 @@ status_word() {
 }
 
 mkdir -p "$report_dir"
-rm -f "$report_dir/probe.json" "$report_dir/send.json" "$report_dir/compare.json"
+rm -f "$report_dir/unverified.json" "$report_dir/probe.json" "$report_dir/send.json" "$report_dir/compare.json"
 
 say "probing $app_url until $baseline and $candidate both answer through the Service"
 probes=0
@@ -93,6 +93,14 @@ if [ "$send_status" -ne 0 ]; then
 fi
 baseline_answered="$(answered "$report_dir/send.json" "$baseline")"
 candidate_answered="$(answered "$report_dir/send.json" "$candidate")"
+if [ "$baseline" = "$candidate" ] || ! jq -e --arg run "$run_id" --arg count "$requests" \
+    --arg base "$baseline_answered" --arg cand "$candidate_answered" '
+    .status == "ok" and .run_id == $run and .truncated == false and
+    .answered == ($count | tonumber) and .answered == (($base | tonumber) + ($cand | tonumber))
+' "$report_dir/send.json" >/dev/null; then
+	say "no verdict: the two revisions do not account for every requested reply"
+	exit 3
+fi
 expected="$baseline_answered"
 if [ "$candidate_answered" -lt "$expected" ]; then
 	expected="$candidate_answered"
@@ -107,6 +115,15 @@ revgate compare --namespace "$namespace" --deployment "$deployment" --route "$ro
 	--baseline "$baseline" --candidate "$candidate" --expected-per-revision "$expected" \
 	--max-delta-pp "$max_delta_pp" --timeout "$timeout" --output json \
 	>"$report_dir/compare.json" && compare_status=0 || compare_status=$?
+if [ "$compare_status" -eq 0 ] && ! jq -e --arg baseline "$baseline" --arg candidate "$candidate" \
+    --arg base "$baseline_answered" --arg cand "$candidate_answered" '
+    .status == "pass" and .baseline.revision == $baseline and .candidate.revision == $candidate and
+    .baseline.observed == ($base | tonumber) and .candidate.observed == ($cand | tonumber)
+' "$report_dir/compare.json" >/dev/null; then
+	mv "$report_dir/compare.json" "$report_dir/unverified.json"
+	say "no verdict: collected spans do not match replies per revision, see $report_dir/unverified.json"
+	exit 3
+fi
 cat "$report_dir/compare.json"
 
 case "$compare_status" in
