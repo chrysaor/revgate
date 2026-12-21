@@ -4,6 +4,10 @@ This file lists the notable changes in each release. The format follows [Keep a 
 
 ## Unreleased
 
+### Added
+
+- Collect complete, bounded runs from [mounted container logs](examples/log-poll.md) at a configurable interval with a Rust example.
+
 ## 0.7.0 - 2026-12-21
 
 ### Added
