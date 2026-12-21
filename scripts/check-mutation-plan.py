@@ -23,7 +23,7 @@ class MutationPlan(unittest.TestCase):
 
     def write(self, path, body):
         target = self.root / path
-        target.parent.mkdir(exist_ok=True)
+        target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(body)
 
     def commit(self):
@@ -37,8 +37,28 @@ class MutationPlan(unittest.TestCase):
             ["python3", "-I", str(PLAN), base, branch], cwd=self.root, text=True
         )
         fields = dict(line.split("=", 1) for line in result.splitlines())
+        self.report = fields.get("report")
         self.assertEqual(json.loads(fields["shards"]), list(range(int(fields["count"]))))
         return fields["mode"], int(fields["count"])
+
+    def test_report_selection_is_independent(self):
+        for file in (
+            "report/src/view.rs", "report/tests/export.rs", "report/Cargo.lock",
+            "report/compare.v1.json", "scripts/report-mutants.sh", "scripts/mutation-plan.py",
+            ".github/workflows/mutations.yml",
+        ):
+            self.write(file, "fixture")
+            self.assertEqual(self.plan(), ("none", 0))
+            self.assertEqual(self.report, "true")
+        self.write("README.md", "docs")
+        self.assertEqual(self.plan(), ("none", 0))
+        self.assertEqual(self.report, "false")
+        self.write("src/lib.rs", "fn f() {}")
+        self.write("report/src/main.rs", "fn main() {}")
+        self.assertEqual(self.plan(), ("diff", 4))
+        self.assertEqual(self.report, "true")
+        self.assertEqual(self.plan("0" * 40), ("full", 16))
+        self.assertEqual(self.report, "true")
 
     def test_ordinary_source_change_uses_diff(self):
         self.write("src/lib.rs", "fn f() -> bool { false }\n#[cfg(test)]\nmod tests { }\n")
@@ -101,6 +121,22 @@ class Workflow(unittest.TestCase):
         self.assertIn("needs.mutations.result == 'success'", release)
         self.assertIn("github.ref_type != 'tag' && needs.create.result == 'skipped'", release)
 
+    def test_report_result_fails_closed(self):
+        workflow = (self.workflows / "mutations.yml").read_text()
+        script = textwrap.dedent(workflow.split("  result:\n", 1)[1].split("run: |\n", 1)[1])
+        for selected, result, ok in (
+            ("true", "success", True), ("true", "skipped", False),
+            ("true", "failure", False), ("true", "cancelled", False),
+            ("false", "skipped", True), ("", "skipped", False),
+        ):
+            with self.subTest(selected=selected, result=result):
+                status = subprocess.run(
+                    ["bash", "-e", "-c", script],
+                    env=dict(PLAN="success", BASE="base", MODE="none", RESULT="skipped",
+                             REPORT=selected, REPORT_RESULT=result),
+                )
+                self.assertEqual(status.returncode == 0, ok)
+
     def test_result_rejects_missing_or_unsuccessful_shards(self):
         workflow = (self.workflows / "mutations.yml").read_text()
         script = textwrap.dedent(workflow.split("  result:\n", 1)[1].split("run: |\n", 1)[1])
@@ -118,7 +154,7 @@ class Workflow(unittest.TestCase):
             with self.subTest(base=base, mode=mode, result=result):
                 status = subprocess.run(
                     ["bash", "-e", "-c", script],
-                    env=dict(PLAN="success", BASE=base, MODE=mode, RESULT=result),
+                    env=dict(PLAN="success", BASE=base, MODE=mode, RESULT=result, REPORT="true", REPORT_RESULT="success"),
                 )
                 self.assertEqual(status.returncode == 0, passes)
 

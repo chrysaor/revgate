@@ -145,3 +145,13 @@ pub fn read(text: &str) -> Option<(Value, bool)> {
     }
     shape(&schema, &schema, &value).then_some((value, pipeline))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn duplicate_field_diagnostic_names_the_wire_constraint() {
+        let expected: &dyn de::Expected = &Reader;
+        assert_eq!(expected.to_string(), "a JSON value without repeated fields");
+    }
+}
