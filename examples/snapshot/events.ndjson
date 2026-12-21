@@ -1,0 +1,4 @@
+{"v":1,"run":"run-7","revision":"blue","route":"GET /checkout","seq":1,"at":101,"status":200,"duration_us":100000}
+{"v":1,"run":"run-7","revision":"blue","route":"GET /checkout","seq":2,"at":102,"status":503,"duration_us":1000}
+{"v":1,"run":"run-7","revision":"blue","route":"GET /checkout","seq":3,"at":103,"status":200,"duration_us":100000}
+{"v":1,"run":"run-7","revision":"blue","route":"GET /checkout","seq":4,"end":true}
