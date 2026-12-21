@@ -247,3 +247,85 @@ fn interrupted_staging_is_never_published() {
     assert_eq!(fs::read_to_string(staging).unwrap(), "partial");
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn exported_formats_retain_interval_and_markdown_structure() {
+    let files = export(include_str!("v0.6.0.json"), true);
+    assert!(files[1].starts_with("# revgate · regression"));
+    assert!(files[1].contains("**Estimated interval (pp) low**"));
+    assert!(files[1].contains("**Reason** `missing`"));
+    assert!(files[1].contains("**Status** `regression`"));
+    assert!(files[1].contains("**warnings** `allowance_within_chance`"));
+}
+
+#[test]
+fn schema_bounds_reject_out_of_range_and_accept_large_unsigned_integers() {
+    let original: Value = serde_json::from_str(include_str!("v0.6.0.json")).unwrap();
+    for (path, v) in [
+        ("/resolution_pp", json!(0)),
+        ("/interval_pp/high", json!(101)),
+        ("/interval_pp/low", json!(-101)),
+        ("/evidence/0/http_status", json!(499)),
+        ("/warnings", json!(vec!["few_spans_for_p95"; 4])),
+    ] {
+        let mut data = original.clone();
+        *data.pointer_mut(path).unwrap() = v;
+        export(&data.to_string(), false);
+    }
+    let mut data = original;
+    data["candidate"]["observed"] = json!(u64::MAX);
+    let files = export(&data.to_string(), true);
+    assert!(files[1].contains(&u64::MAX.to_string()));
+}
+
+#[test]
+fn labels_reject_secrets_and_control_characters_at_the_length_boundary() {
+    for (input, expected) in [
+        ("".to_owned(), "redacted".to_owned()),
+        ("line\nbreak".to_owned(), "redacted".to_owned()),
+        ("<script>".to_owned(), "redacted".to_owned()),
+        ("bearer abc".to_owned(), "redacted".to_owned()),
+        ("ok".repeat(256), "ok".repeat(256)),
+        ("z".repeat(513), "redacted".to_owned()),
+    ] {
+        let mut data: Value = serde_json::from_str(include_str!("v0.6.0.json")).unwrap();
+        data["candidate"]["revision"] = json!(input);
+        let files = export(&data.to_string(), true);
+        assert!(files[1].contains(&format!("**Candidate** `{expected} ·")));
+    }
+}
+
+#[test]
+fn exact_input_limit_and_output_collisions_are_checked_before_writing() {
+    let dir = std::env::temp_dir().join(format!("report-limit-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_revgate-report"))
+            .current_dir(&dir)
+            .arg("in")
+            .args(args)
+            .output()
+            .unwrap()
+            .status
+            .code()
+    };
+    let mut data = include_bytes!("v0.6.0.json").to_vec();
+    data.resize(8_388_608, b' ');
+    fs::write(dir.join("in"), &data).unwrap();
+    for args in [
+        ["--html", "out", "--markdown", "out"],
+        ["--json", "out", "--json", "other"],
+    ] {
+        assert_eq!(run(&args), Some(2));
+        assert!(!dir.join("out").exists());
+        assert!(!dir.join("other").exists());
+    }
+    assert_eq!(run(&["--csv", "unknown"]), Some(2));
+    assert!(!dir.join("unknown").exists());
+    assert_eq!(run(&["--html", "exact"]), Some(0));
+    data.push(b' ');
+    fs::write(dir.join("in"), data).unwrap();
+    assert_eq!(run(&["--html", "oversized"]), Some(2));
+    assert!(!dir.join("oversized").exists());
+    fs::remove_dir_all(dir).unwrap();
+}

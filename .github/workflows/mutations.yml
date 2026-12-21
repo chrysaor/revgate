@@ -22,6 +22,7 @@ jobs:
       mode: ${{ steps.diff.outputs.mode }}
       shards: ${{ steps.diff.outputs.shards }}
       count: ${{ steps.diff.outputs.count }}
+      report: ${{ steps.diff.outputs.report }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -69,13 +70,27 @@ jobs:
           esac
           scripts/mutants.sh "$@"
 
+  report:
+    needs: plan
+    if: ${{ needs.plan.outputs.report == 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal
+      - run: scripts/ci-install.sh cargo-mutants
+      - run: scripts/report-mutants.sh
+
   result:
     if: ${{ always() }}
-    needs: [plan, shard]
+    needs: [plan, shard, report]
     runs-on: ubuntu-latest
     steps:
       - name: Verify the selected mutation checks
         env:
+          REPORT: ${{ needs.plan.outputs.report }}
+          REPORT_RESULT: ${{ needs.report.result }}
           PLAN: ${{ needs.plan.result }}
           MODE: ${{ needs.plan.outputs.mode }}
           RESULT: ${{ needs.shard.result }}
@@ -83,6 +98,11 @@ jobs:
         run: |
           test "$PLAN" = success
           if [ -z "$BASE" ]; then test "$MODE" = full; fi
+          if [ "$MODE" = full ]; then test "$REPORT" = true; fi
+          case "$REPORT/$REPORT_RESULT" in
+            true/success|false/skipped) ;;
+            *) exit 1 ;;
+          esac
           case "$MODE/$RESULT" in
             full/success|diff/success|none/skipped) ;;
             *) exit 1 ;;

@@ -8,3 +8,5 @@
 __pycache__/
 
 /report/target
+/report/mutants.out
+/report/mutants.out.old
