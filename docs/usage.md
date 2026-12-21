@@ -638,7 +638,7 @@ At zero failures on both sides the bounds support these margins. Change the allo
 
 ## Aligned Prometheus counters
 
-Allow read-only instant queries on `/api/v1/query` with GET and form POST. Large selectors use POST to avoid URL length limits. The selector restricts the workload, revisions, methods and paths. If you combine different methods and paths, intermediate results can include other combinations of those methods and paths. The client keeps only requested pairs. An unexpected Pod serving a requested pair still invalidates the snapshot.
+Allow read-only instant queries on `/api/v1/query` with GET and form POST. Large selectors use POST to avoid URL length limits. The selector restricts the workload, revisions, methods and paths. Each method matches only its requested paths. When methods have different path sets, the Prometheus backend must support [subqueries and negative offsets](https://prometheus.io/docs/prometheus/latest/querying/basics/) with millisecond precision. An unsupported query fails without a broader retry. Use the [aligned snapshot contract](design.md#aligned-prometheus-counters) and test the backend before enabling promotion. An unexpected Pod serving a requested pair still invalidates the snapshot.
 
 With a local Prometheus serving the aligned contract, run
 
