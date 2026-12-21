@@ -272,6 +272,8 @@ pub enum Step {
 pub struct Server {
     tools: Vec<Tool>,
     initialized: bool,
+    #[cfg(feature = "policy")]
+    policy_time: Option<u64>,
 }
 
 /// The reply to a message longer than [`MAX_MESSAGE_BYTES`], whose ID the server never read.
@@ -352,6 +354,8 @@ impl Server {
         Self {
             tools,
             initialized: false,
+            #[cfg(feature = "policy")]
+            policy_time: None,
         }
     }
 
@@ -486,8 +490,26 @@ impl Server {
         }
     }
 
+    #[cfg(feature = "policy")]
+    pub fn enable_policy(&mut self, now: u64) {
+        self.policy_time = Some(now);
+    }
+
     fn list(&self, id: &Value, era: Era) -> String {
         let tools: Vec<Value> = self.tools.iter().map(Tool::definition).collect();
+        #[cfg(feature = "policy")]
+        let tools = if self.policy_time.is_some() {
+            let mut extended = tools;
+            extended.push(json!({
+                "name":"policy","description":"Evaluate a policy and run evidence supplied as JSON strings. Only pass authorizes promotion.",
+                "annotations":{"readOnlyHint":true,"destructiveHint":false},
+                "inputSchema":{"type":"object","additionalProperties":false,"required":["policy","evidence"],
+                    "properties":{"policy":{"type":"string"},"evidence":{"type":"string"}}}
+            }));
+            extended
+        } else {
+            tools
+        };
         let mut answer = object(json!({ "tools": tools }));
         if era == Era::Modern {
             answer.insert("ttlMs".to_owned(), json!(TTL_MS));
@@ -504,6 +526,30 @@ impl Server {
         else {
             return invalid("tools/call needs the name of a tool");
         };
+        #[cfg(feature = "policy")]
+        if let ("policy", Some(now)) = (name, self.policy_time) {
+            let Some(args) = params
+                .and_then(|p| p.get("arguments"))
+                .and_then(Value::as_object)
+                .filter(|m| m.len() == 2)
+            else {
+                return invalid("expected policy and evidence");
+            };
+            let (Some(p), Some(e)) = (
+                args.get("policy").and_then(Value::as_str),
+                args.get("evidence").and_then(Value::as_str),
+            ) else {
+                return invalid("policy and evidence must be JSON strings");
+            };
+            let (report, code) = crate::policy::run(p, false, Some(e), now);
+            return Step::Reply(result(
+                id,
+                era,
+                object(
+                    json!({"content":[{"type":"text","text":report.to_string()}],"structuredContent":report,"isError":code!=0}),
+                ),
+            ));
+        }
         let Some(tool) = self.tools.iter().find(|tool| tool.name.as_str() == name) else {
             return invalid("unknown tool: the tools are compare, revisions, doctor, and trace");
         };

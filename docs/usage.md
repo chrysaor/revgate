@@ -770,3 +770,29 @@ revgate pipeline --plan plan.json --log-dir . --poll-ms 100 --timeout-ms 5000
 Run `revgate pipeline --plan plan.json --input s1.ndjson --capture blue.snapshot` with only the baseline sources. A complete baseline meeting the count floor returns `captured` and exit 0. This is a storage receipt. Never use capture as a promotion step. Publication uses a synced staging file and a hard link to a new name on the same filesystem. A write failure exits 5. Protect snapshots against modification and restrict access as for the original events.
 
 For a later run, copy the original `run`, `start` and `end` into a nested `history` object in the new plan. Set a new run ID and an equally long, closed window starting at or after the old end. Keep the profile, route, baseline revision, baseline sources and their counts. Run `revgate pipeline --plan next.json --baseline-file blue.snapshot --input candidate.ndjson` with only the new candidate records. Replay verifies the saved header and events under the selected policy. A stale, incompatible or partial baseline holds promotion.
+
+## Validate a rollout policy offline
+
+Build with `cargo build --locked --features policy`. This feature is opt-in and leaves flag-only comparisons unchanged. Run `revgate schema policy` for the version 1 policy schema. Use `revgate policy <policy.json` for semantic validation before collecting evidence. Exit 0 with `status: valid` means the configuration is usable. Only an **evaluation** returning `pass` and exit 0 can authorize promotion.
+
+```json
+{"v":1,"run":"ci-42","baseline":"blue","candidate":"green","rules":{"floor":2,"max_age_s":120,"http_5xx":{"required":"0"},"p95":"disabled","p99":{"advisory":{"increase_pct":"10","max_ns":200000000}}},"routes":[{"route":"GET /checkout","expected":2}]}
+```
+
+Every route needs a distinct exact name and the planned count per revision. A route can replace the entire `rules` object. Each ruleset needs a required check. Use `"disabled"`, `{"required":limit}` or `{"advisory":limit}`. The 5xx limit is a decimal string in percentage points. A latency limit specifies a relative percentage string, an absolute integer in nanoseconds or both. Both bounds are inclusive. Each selected percentile needs all non-5xx durations and at least 72 eligible samples on each side for p95 or 368 for p99. An advisory result cannot turn a hold into a pass.
+
+For a local fixture, save the single line above in `policy.json` and run the following from the directory containing the binary.
+
+```sh
+./revgate policy <policy.json
+{
+  cat policy.json
+  printf '{"v":1,"run":"ci-42","baseline":"blue","candidate":"green","end":%s,"routes":[{"route":"GET /checkout","baseline":{"observed":2,"http_5xx":0,"durations_ns":[10,20]},"candidate":{"observed":2,"http_5xx":0,"durations_ns":[11,22]}}]}\n' "$(date +%s)"
+} | ./revgate policy --evaluate
+```
+
+The example passes the required 5xx check and reports p99 as inconclusive. Use a trusted producer for real evidence. Set `end` to the original window end in Unix seconds. Future timestamps, expired evidence, missing routes, different identities, partial counts and invalid evidence hold the run. A regression exits 1, an invalid policy exits 2 and inconclusive evidence exits 3. Validation prints the resolved rules and a SHA-256 fingerprint over their compact JSON with routes sorted by name. Decimal spelling matters. The digest identifies the policy and does not authenticate evidence. Keep secrets out of all identifiers. There are no transport, interpolation or execution settings.
+
+The CLI reads a single JSON policy line followed by a JSON evidence document to EOF. Limit policy and evidence to 64 KiB and 512 KiB respectively. The `policy-yaml` feature adds `--yaml` for the policy only. Separate a YAML policy from JSON evidence by a line containing `---`. The YAML subset rejects `&`, `*` and `!`.
+
+With `policy,mcp`, start `revgate mcp --policy-tool` to expose the offline `policy` tool. Pass `policy` and `evidence` as JSON strings. The optional composite Action in `action/policy` takes the same inputs plus a trusted `binary` path. Use compact JSON that fits runner environment limits. Both entry points require evidence and use the same evaluator. Neither reads a store or changes the cluster.

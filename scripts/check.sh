@@ -13,6 +13,7 @@ cargo clippy --all-targets --locked -- --deny warnings
 cargo clippy --locked --all-features --lib --bins -- --deny warnings --deny clippy::too_many_lines --deny clippy::cognitive_complexity
 cargo test --locked
 cargo test --locked --examples
+cargo test --locked --features policy-yaml,mcp --test policy
 python3 -I scripts/check-quickstart.py
 python3 -I scripts/check-action.py target/debug/revgate
 cargo clippy --all-targets --locked --features kubernetes -- --deny warnings

@@ -596,8 +596,15 @@ fn main() -> ExitCode {
         .output()
         .map(|output| output.rendering(io::stdout().is_terminal(), color_allowed()));
     let report = match cli.command {
+        #[cfg(feature = "policy")]
+        Command::Policy { evaluate, yaml } => {
+            let (v, code) = revgate::input::policy(evaluate, yaml);
+            (serde_json::to_string(&v), code)
+        }
         Command::Schema { command } => {
             let schema = match command {
+                #[cfg(feature = "policy")]
+                SchemaName::Policy => include_str!("../schema/policy.v1.json"),
                 SchemaName::Pipeline => include_str!("../schema/pipeline.v2.json"),
                 SchemaName::Compare => COMPARE_SCHEMA,
                 SchemaName::Revisions => REVISIONS_SCHEMA,
@@ -622,7 +629,7 @@ fn main() -> ExitCode {
         #[cfg(not(feature = "kubernetes"))]
         Command::Gate(_) => Cli::reject_gate(),
         #[cfg(feature = "mcp")]
-        Command::Mcp(args) => return serve(&args.store),
+        Command::Mcp(args) => return serve(&args),
         #[cfg(not(feature = "mcp"))]
         Command::Mcp(_) => Cli::reject_mcp(),
     };
@@ -695,6 +702,8 @@ fn run_tool(argv: &[String], store: &StoreArgs) -> Result<Report, String> {
         Command::Revisions(args) => Ok(revisions(&args)),
         Command::Doctor(args) => Ok(doctor(&args)),
         Command::Trace(args) => Ok(trace(&args)),
+        #[cfg(feature = "policy")]
+        Command::Policy { .. } => Err("use the offline policy tool".to_owned()),
         Command::Pipeline(_)
         | Command::Send(_)
         | Command::Gate(_)
@@ -707,21 +716,32 @@ fn run_tool(argv: &[String], store: &StoreArgs) -> Result<Report, String> {
 /// Serves MCP over stdio until stdin ends: one JSON-RPC message per line in, one per line out.
 /// Progress goes to stderr, as it does for the commands.
 #[cfg(feature = "mcp")]
-fn serve(store: &StoreArgs) -> ExitCode {
+fn serve(args: &cli::McpArgs) -> ExitCode {
+    let store = &args.store;
     let mut server = mcp::Server::new(revgate::cli::tools());
     let mut input = io::stdin().lock();
     loop {
         let reply = match read_line(&mut input, mcp::MAX_MESSAGE_BYTES) {
             Ok(Line::End) => return ExitCode::SUCCESS,
             Ok(Line::Oversized) => mcp::oversized(),
-            Ok(Line::Message(line)) => match server.receive(&line) {
-                mcp::Step::Quiet => continue,
-                mcp::Step::Reply(reply) => reply,
-                mcp::Step::Call(call) => {
-                    let outcome = run_tool(&call.argv, store);
-                    mcp::answer(&call, outcome.as_ref().map_err(String::as_str))
+            Ok(Line::Message(line)) => {
+                #[cfg(feature = "policy")]
+                if args.policy_tool {
+                    server.enable_policy(
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map_or(0, |v| v.as_secs()),
+                    );
                 }
-            },
+                match server.receive(&line) {
+                    mcp::Step::Quiet => continue,
+                    mcp::Step::Reply(reply) => reply,
+                    mcp::Step::Call(call) => {
+                        let outcome = run_tool(&call.argv, store);
+                        mcp::answer(&call, outcome.as_ref().map_err(String::as_str))
+                    }
+                }
+            }
             Err(error) => {
                 eprintln!("revgate: cannot read stdin: {error}");
                 return ExitCode::from(EXIT_INTERNAL);

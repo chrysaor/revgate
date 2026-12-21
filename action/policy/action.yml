@@ -1,0 +1,21 @@
+name: revgate offline policy
+description: Evaluate a fixed run with a policy-enabled binary and fail unless every required check passes.
+inputs:
+  binary:
+    description: Trusted path to a revgate binary compiled with the policy feature.
+    required: true
+  policy:
+    description: Compact single-line JSON policy.
+    required: true
+  evidence:
+    description: JSON evidence for the selected run.
+    required: true
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        BINARY: ${{ inputs.binary }}
+        POLICY: ${{ inputs.policy }}
+        EVIDENCE: ${{ inputs.evidence }}
+      run: sh "$GITHUB_ACTION_PATH/run.sh"

@@ -4,6 +4,10 @@ This file lists the notable changes in each release. The format follows [Keep a 
 
 ## Unreleased
 
+### Added
+
+- [Validate and evaluate a versioned rollout policy offline](docs/usage.md#validate-a-rollout-policy-offline) with optional JSON and YAML support, route overrides, fingerprints and matching CLI, Action and MCP results.
+
 ### Changed
 
 - The GitHub Action installs revgate 0.8.0 by default and keeps the checksums for earlier releases.
