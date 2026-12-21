@@ -1,6 +1,6 @@
 # Compare a finite pipeline run
 
-This Rust example judges HTTP 5xx deltas without a store or a cluster. It consumes a trusted test plan and newline-delimited response records. Run from the checkout root with Rust installed.
+This Rust example judges HTTP 5xx deltas and optional p95 and p99 changes without a store or a cluster. It consumes a trusted test plan and newline-delimited response records. Run from the checkout root with Rust installed.
 
 ```sh
 cargo build --locked --example pipeline
@@ -26,3 +26,26 @@ Run `cargo test --locked --example pipeline` for the synthetic checks.
 Run `time sh scripts/quickstart.sh` from a fresh checkout. The target is under five minutes to reproduce all four outcomes, including the first build. CI checks the JSON and individual exit codes on Linux and macOS. The tiny sample exercises control flow only.
 
 After two weeks of use, you can [share feedback](https://github.com/chrysaor/revgate/issues/112) about time to first verdict, whether you used the tool for another rollout, and any setup friction. Omit credentials and production details. The example sends no telemetry.
+
+## Select latency checks
+
+Add either or both of these fields to the trusted plan object.
+
+```json
+{
+  "p95": {"mode": "required", "max_increase_pct": "10"},
+  "p99": {"mode": "report", "max_increase_pct": "20"}
+}
+```
+
+For each selected percentile, choose `required` to enforce the limit or `report` to display it. Omit both for the original status-only input and output. Each stream keeps its own exact planned request count. The two revisions can have different totals.
+
+When a check is selected, include an integer `duration_ns` from 0 through 9223372036854775807 on every non-5xx response. A 5xx response still counts toward the error rate and its optional duration is excluded from latency. End records never carry a duration. For example, a 100 ms response looks like this.
+
+```json
+{"v":1,"run":"ci-42","route":"GET /checkout","source":"uid1.web.0","revision":"blue","seq":1,"status":200,"duration_ns":100000000}
+```
+
+Use at least 72 eligible responses for p95 and 368 for p99 on each side. A required check below its floor holds the run unless another required check regressed. The two-response quick start cannot establish either percentile. Invalid or incomplete records hold the run even if the selected limits are advisory.
+
+The optional `percentiles` array uses the [tagged comparison](../../docs/usage.md#select-tagged-percentiles) definitions. It reports nearest-rank durations in nanoseconds, counts, the signed change, exact-limit verdict and reason. A zero baseline admits only zero and leaves the percentage undefined. Compare runs only under equivalent load and timed at the same boundary.

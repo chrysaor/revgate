@@ -316,11 +316,21 @@ impl Percentiles {
         obs: &crate::domain::Observation,
         expected: NonZeroU64,
     ) -> Vec<PercentileCheck> {
+        self.evaluate_counts(obs, expected, expected)
+    }
+
+    /// Compare exact durations against independently planned revision counts.
+    pub fn evaluate_counts(
+        self,
+        obs: &crate::domain::Observation,
+        baseline_expected: NonZeroU64,
+        candidate_expected: NonZeroU64,
+    ) -> Vec<PercentileCheck> {
         let b = &obs.baseline_durations;
         let c = &obs.candidate_durations;
         let baseline_count = b.as_slice().len();
         let candidate_count = c.as_slice().len();
-        let complete = |t: &RevisionTally, count: usize| {
+        let complete = |t: &RevisionTally, count: usize, expected: NonZeroU64| {
             t.observed == expected.get() && t.observed.checked_sub(t.http_5xx) == Some(count as u64)
         };
         self.limits()
@@ -328,8 +338,8 @@ impl Percentiles {
                 let baseline_ns = nearest_rank(b, percentile);
                 let candidate_ns = nearest_rank(c, percentile);
                 let (kind, reason) = match (baseline_ns, candidate_ns) {
-                    _ if !complete(&obs.baseline, baseline_count)
-                        || !complete(&obs.candidate, candidate_count) =>
+                    _ if !complete(&obs.baseline, baseline_count, baseline_expected)
+                        || !complete(&obs.candidate, candidate_count, candidate_expected) =>
                     {
                         (Kind::Inconclusive, "incomplete_population")
                     }

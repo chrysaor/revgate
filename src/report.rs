@@ -159,7 +159,7 @@ struct ConfidenceOutput {
 }
 
 #[derive(Debug, Serialize)]
-struct PercentileOutput {
+pub struct PercentileOutput {
     percentile: u8,
     required: bool,
     status: Status,
@@ -194,6 +194,46 @@ struct PolicyOutput {
     candidate: &'static str,
 }
 
+impl From<crate::verdict::PercentileCheck> for PercentileOutput {
+    fn from(p: crate::verdict::PercentileCheck) -> Self {
+        Self {
+            percentile: p.percentile,
+            required: p.required,
+            status: kind_status(p.kind),
+            reason: p.reason,
+            max_increase_pct: p.limit.nearest_f64(),
+            baseline_count: p.baseline_count,
+            candidate_count: p.candidate_count,
+            baseline_bounds_ms: p.baseline_bounds_ms,
+            candidate_bounds_ms: p.candidate_bounds_ms,
+            increase_bounds_pct: p.baseline_bounds_ms.zip(p.candidate_bounds_ms).map(
+                |([lo, hi], [low, high])| {
+                    [
+                        increase_pct(P95s {
+                            baseline_ns: hi,
+                            candidate_ns: low,
+                        }),
+                        increase_pct(P95s {
+                            baseline_ns: lo,
+                            candidate_ns: high,
+                        }),
+                    ]
+                },
+            ),
+            baseline_ns: p.baseline_ns,
+            candidate_ns: p.candidate_ns,
+            increase_pct: p.baseline_ns.zip(p.candidate_ns).and_then(
+                |(baseline_ns, candidate_ns)| {
+                    increase_pct(P95s {
+                        baseline_ns,
+                        candidate_ns,
+                    })
+                },
+            ),
+        }
+    }
+}
+
 impl From<crate::verdict::Assessment> for PolicyOutput {
     fn from(a: crate::verdict::Assessment) -> Self {
         Self {
@@ -201,41 +241,7 @@ impl From<crate::verdict::Assessment> for PolicyOutput {
             percentiles: a
                 .percentiles
                 .into_iter()
-                .map(|p| PercentileOutput {
-                    percentile: p.percentile,
-                    required: p.required,
-                    status: kind_status(p.kind),
-                    reason: p.reason,
-                    max_increase_pct: p.limit.nearest_f64(),
-                    baseline_count: p.baseline_count,
-                    candidate_count: p.candidate_count,
-                    baseline_bounds_ms: p.baseline_bounds_ms,
-                    candidate_bounds_ms: p.candidate_bounds_ms,
-                    increase_bounds_pct: p.baseline_bounds_ms.zip(p.candidate_bounds_ms).map(
-                        |([lo, hi], [low, high])| {
-                            [
-                                increase_pct(P95s {
-                                    baseline_ns: hi,
-                                    candidate_ns: low,
-                                }),
-                                increase_pct(P95s {
-                                    baseline_ns: lo,
-                                    candidate_ns: high,
-                                }),
-                            ]
-                        },
-                    ),
-                    baseline_ns: p.baseline_ns,
-                    candidate_ns: p.candidate_ns,
-                    increase_pct: p.baseline_ns.zip(p.candidate_ns).and_then(
-                        |(baseline_ns, candidate_ns)| {
-                            increase_pct(P95s {
-                                baseline_ns,
-                                candidate_ns,
-                            })
-                        },
-                    ),
-                })
+                .map(PercentileOutput::from)
                 .collect(),
             probes_complete: a.incomplete_probes.then_some(false),
             confidence: a.confidence.map(|c| ConfidenceOutput {
