@@ -3,7 +3,7 @@ set -eu
 
 cd "$(dirname -- "$0")/.."
 
-core="src/domain.rs src/verdict.rs src/report.rs src/report/text.rs src/diagnosis.rs src/trace.rs src/send.rs src/mcp.rs"
+core="src/evidence.rs src/domain.rs src/verdict.rs src/report.rs src/report/text.rs src/diagnosis.rs src/trace.rs src/send.rs src/mcp.rs"
 fail=0
 
 report() {
@@ -15,7 +15,7 @@ report() {
 }
 
 report "the core depends on the shell (crate::cli, crate::store, crate::rows, crate::imbh, crate::clickhouse, crate::tempo, crate::cluster, crate::target):" \
-	"$(grep -nE 'crate::(cli|store|rows|imbh|clickhouse|tempo|aligned|prometheus|cluster|target)' $core || true)"
+	"$(grep -nE 'crate::(input|cli|store|rows|imbh|clickhouse|tempo|aligned|prometheus|cluster|target)' $core || true)"
 report "the core depends on an I/O crate (clap, ureq, kube, k8s_openapi, tokio):" \
 	"$(grep -nE '^use (clap|ureq|kube|k8s_openapi|tokio)|(clap|ureq|kube|k8s_openapi|tokio)::' $core || true)"
 report "the core does I/O (std::net, fs, io, env, process, thread, time, print macros):" \

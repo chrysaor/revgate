@@ -41,6 +41,8 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Compare a finite v2 NDJSON run from stdin, a file or mounted logs.
+    Pipeline(PipelineArgs),
     /// Compare the HTTP 5xx rate of a candidate revision against a baseline revision.
     Compare(Box<CompareArgs>),
     /// List the revisions of a Deployment that served SERVER spans, oldest first.
@@ -60,7 +62,7 @@ pub enum Command {
     /// with the `kubernetes` feature, and RBAC to get and update the Deployment and to list
     /// its ReplicaSets.
     Gate(Box<GateArgs>),
-    /// Print the JSON Schema of a command's output.
+    /// Print a command output schema or the pipeline producer schema.
     Schema {
         #[arg(value_enum)]
         command: SchemaName,
@@ -77,6 +79,7 @@ pub enum Command {
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 pub enum SchemaName {
+    Pipeline,
     Compare,
     Revisions,
     Doctor,
@@ -975,7 +978,9 @@ impl Command {
             Self::Doctor(args) => Some(&mut args.store),
             Self::Trace(args) => Some(&mut args.store),
             Self::Mcp(args) => Some(&mut args.store),
-            Self::Send(_) | Self::Schema { .. } | Self::Completions { .. } => None,
+            Self::Pipeline(_) | Self::Send(_) | Self::Schema { .. } | Self::Completions { .. } => {
+                None
+            }
         }
     }
 
@@ -989,7 +994,9 @@ impl Command {
             Self::Trace(args) => Some(args.output),
             Self::Send(args) => Some(args.output),
             Self::Gate(args) => Some(args.output),
-            Self::Schema { .. } | Self::Completions { .. } | Self::Mcp(_) => None,
+            Self::Pipeline(_) | Self::Schema { .. } | Self::Completions { .. } | Self::Mcp(_) => {
+                None
+            }
         }
     }
 
@@ -1034,9 +1041,11 @@ impl Command {
                 store: store(),
                 ..Rerun::default()
             },
-            Self::Send(_) | Self::Schema { .. } | Self::Completions { .. } | Self::Mcp(_) => {
-                Rerun::default()
-            }
+            Self::Pipeline(_)
+            | Self::Send(_)
+            | Self::Schema { .. }
+            | Self::Completions { .. }
+            | Self::Mcp(_) => Rerun::default(),
         }
     }
 }
@@ -1431,6 +1440,26 @@ mod tests {
         }
     }
 
+    #[test]
+    fn pipeline_is_json_only_and_preserves_existing_cli_rendering() {
+        let pipeline = Cli::try_parse_from(["revgate", "pipeline", "--plan", "plan.json"]).unwrap();
+        assert!(pipeline.command.output().is_none());
+        let trace = [
+            "revgate",
+            "trace",
+            "4bf92f3577b34da6a3ce929d0e0e4736",
+            "--store",
+            "clickhouse",
+            "--output",
+            "json",
+        ];
+        assert!(matches!(
+            Cli::try_parse_from(trace).unwrap().command.output(),
+            Some(OutputFormat::Json)
+        ));
+        assert_ne!(rerun_of(&trace), Rerun::default());
+    }
+
     fn rerun_of(args: &[&str]) -> Rerun {
         let matches = Cli::command().try_get_matches_from(args).unwrap();
         let (_, sub) = matches.subcommand().unwrap();
@@ -1723,4 +1752,29 @@ mod properties {
             }
         }
     }
+}
+
+#[derive(Debug, Args)]
+pub struct PipelineArgs {
+    /// Trusted v2 plan with a closed UTC window and producer counts.
+    #[arg(long)]
+    pub plan: std::path::PathBuf,
+    /// Read a finite NDJSON file instead of stdin.
+    #[arg(long, conflicts_with = "log_dir")]
+    pub input: Option<std::path::PathBuf>,
+    /// Poll <source>.ndjson files on a read-only mount.
+    #[arg(long)]
+    pub log_dir: Option<std::path::PathBuf>,
+    /// Milliseconds between log snapshots.
+    #[arg(long,default_value_t=1000,value_parser=clap::value_parser!(u64).range(10..=60000),requires="log_dir")]
+    pub poll_ms: u64,
+    /// Total input and evaluation timeout in milliseconds.
+    #[arg(long,default_value_t=30000,value_parser=clap::value_parser!(u64).range(1..=300000))]
+    pub timeout_ms: u64,
+    /// Publish complete baseline records to a new snapshot without issuing a verdict.
+    #[arg(long, conflicts_with = "baseline_file")]
+    pub capture: Option<std::path::PathBuf>,
+    /// Read the exact prior window pinned in the plan and compare candidate input.
+    #[arg(long)]
+    pub baseline_file: Option<std::path::PathBuf>,
 }

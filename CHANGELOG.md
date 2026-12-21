@@ -6,6 +6,7 @@ This file lists the notable changes in each release. The format follows [Keep a 
 
 ### Added
 
+- Compare [finite pipeline runs](docs/usage.md#evaluate-a-finite-pipeline-run) from stdin, files or mounted logs and reuse a complete baseline snapshot.
 - Evaluate [optional p95 and p99 checks](examples/pipeline/README.md#select-latency-checks) from integer nanosecond durations in the Rust pipeline example. Each revision keeps its own planned request count.
 
 - Compare [live p95 and p99 ranges](docs/usage.md#compare-live-percentiles) on Prometheus and ClickHouse. Required checks hold when the histogram cannot resolve the limit.

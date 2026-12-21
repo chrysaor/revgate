@@ -1321,3 +1321,7 @@ One parameterized SELECT reads both revisions for all requested routes from a de
 ClickHouse sorts the raw points for each series and retains duplicate timestamps. It must fail on overflow and unavailable shards. The client waits for query completion, rejects redirects, exception headers, incomplete JSON and row-count mismatches, and enforces the same 16 MiB and 4,096 series limits as Prometheus. Both sources share replica, counter and coverage checks. The optional v1 rate_from and coverage.source fields identify clickhouse. Only CLI compare exposes this source.
 
 With a deadline, the ClickHouse SELECT includes the cumulative count and all classic buckets in the same query as the request counters. The shared validator compares all three populations at each timestamp before summing replica increments. Without a deadline, the query reads only request counters.
+
+### Pipeline evidence
+
+The [v2 producer contract](../schema/pipeline.v2.json) separates trusted expectations from observed records. A closed window, explicit completion and exact source counts prevent a partial stream from passing at EOF. Replayed baselines use the same validation as current evidence and require a pinned, non-overlapping window. The [pipeline command](usage.md#evaluate-a-finite-pipeline-run) emits a separate v2 result and leaves the compare v1 contract unchanged.

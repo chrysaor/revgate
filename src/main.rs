@@ -523,6 +523,7 @@ fn main() -> ExitCode {
     let report = match cli.command {
         Command::Schema { command } => {
             let schema = match command {
+                SchemaName::Pipeline => include_str!("../schema/pipeline.v2.json"),
                 SchemaName::Compare => COMPARE_SCHEMA,
                 SchemaName::Revisions => REVISIONS_SCHEMA,
                 SchemaName::Doctor => DOCTOR_SCHEMA,
@@ -532,6 +533,10 @@ fn main() -> ExitCode {
             (Ok(schema.trim_end().to_owned()), 0)
         }
         Command::Completions { shell } => (Ok(shell.script().trim_end().to_owned()), 0),
+        Command::Pipeline(args) => {
+            let (text, code) = revgate::input::pipeline(args);
+            (Ok(text), code)
+        }
         Command::Compare(args) => encode(compare(&args), rendering, &cli.rerun),
         Command::Revisions(args) => encode(revisions(&args), rendering, &cli.rerun),
         Command::Doctor(args) => encode(doctor(&args), rendering, &cli.rerun),
@@ -615,7 +620,8 @@ fn run_tool(argv: &[String], store: &StoreArgs) -> Result<Report, String> {
         Command::Revisions(args) => Ok(revisions(&args)),
         Command::Doctor(args) => Ok(doctor(&args)),
         Command::Trace(args) => Ok(trace(&args)),
-        Command::Send(_)
+        Command::Pipeline(_)
+        | Command::Send(_)
         | Command::Gate(_)
         | Command::Schema { .. }
         | Command::Completions { .. }

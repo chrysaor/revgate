@@ -731,3 +731,42 @@ revgate compare --namespace demo --deployment checkout --route 'GET /checkout' -
 Replace the Pod UIDs with the actual sets. A missing 5xx series for d yields missing_series and exit 3. Query errors exit 4. No trace fallback occurs. The absolute ceiling and strict comparison use the same validated counts.
 
 For the same deadline check as Prometheus, include http_request_duration_seconds_count with empty le and http_request_duration_seconds_bucket with le in seconds, including +Inf. Match every request counter by revision, Pod UID, route, method, status and timestamp. Append `--deadline-ms 2000 --min-within-pct 99` to the ClickHouse example. With 10,000 candidate requests, 9,900 within two seconds meets the deadline and 9,899 regresses. A missing two-second bucket holds the deadline verdict. Strict mode and deadlines cannot be combined.
+
+## Evaluate a finite pipeline run
+
+Use a trusted producer plan independent of the received data. Inspect the [v2 producer schema](../schema/pipeline.v2.json) with `revgate schema pipeline`. Its three examples are a plan, a response and a completion. This local smoke test moves their historical timestamps to a closed UTC window and writes one response per side. Choose a representative sample floor for real traffic.
+
+```sh
+revgate schema pipeline > producer.json
+python3 - <<'PY'
+import json, time
+plan, row, done = json.load(open("producer.json"))["examples"]
+plan["end"] = int(time.time())
+plan["start"] = plan["end"] - 60
+row["at"] = plan["start"]
+with open("plan.json", "x") as f:
+    json.dump(plan, f)
+with open("run.ndjson", "x") as f:
+    for stream in plan["streams"]:
+        with open(stream["source"] + ".ndjson", "x") as log:
+            for event in (row, done):
+                event.update(source=stream["source"], revision=stream["revision"])
+                for out in (f, log):
+                    print(json.dumps(event), file=out)
+PY
+revgate pipeline --plan plan.json < run.ndjson
+revgate pipeline --plan plan.json --input run.ndjson
+revgate pipeline --plan plan.json --log-dir . --poll-ms 100 --timeout-ms 5000
+```
+
+- Freeze the run, route, population profile, two distinct revisions, expected response counts per unique source and window `[start,end)` in Unix seconds. Both revisions need a source. The maximum age in seconds applies independently to each window's end. Use a new run ID for each attempt.
+- Emit one UTF-8 JSON object per line with a final newline. Start each source's sequence at 1 and finish with exactly one `end: true` at expected + 1. Keep sequence IDs stable across retries. A gap, repeat, extra record, wrong identity or missing completion holds the run. Producers must close the run before marking completion. The reader cannot detect future writes after it returns.
+- The required HTTP 5xx check uses `floor` per revision and `max_delta_pp` in percentage points. Optionally set `"p95":{"mode":"required","max_increase_pct":"10"}` or the same for p99 independently. Supply integer `duration_ns` on every non-5xx response when either is selected. The [tagged percentile rules](#select-tagged-percentiles) apply. Use `report` for advisory results.
+- Mount existing regular files named `<source>.ndjson` read-only. Polling requires two identical complete reads and rejects observed rotation, truncation or changed prefixes. Keep files on a trusted mount. Use 10–60000 ms between reads (default 1000). The input and evaluation deadline defaults to 30000 ms, maximum 300000. Limits are 128 KiB per plan, 512 sources, 16 MiB of current events, 4096 bytes per record and 16 MiB plus 4096 bytes per saved snapshot.
+- Only a comparison returning exit 0 and `status=pass` authorizes promotion. Regression exits 1, invalid configuration 2 and inconclusive evidence 3. Preserve the JSON report and exit code together.
+
+### Reuse a baseline
+
+Run `revgate pipeline --plan plan.json --input s1.ndjson --capture blue.snapshot` with only the baseline sources. A complete baseline meeting the count floor returns `captured` and exit 0. This is a storage receipt. Never use capture as a promotion step. Publication uses a synced staging file and a hard link to a new name on the same filesystem. A write failure exits 5. Protect snapshots against modification and restrict access as for the original events.
+
+For a later run, copy the original `run`, `start` and `end` into a nested `history` object in the new plan. Set a new run ID and an equally long, closed window starting at or after the old end. Keep the profile, route, baseline revision, baseline sources and their counts. Run `revgate pipeline --plan next.json --baseline-file blue.snapshot --input candidate.ndjson` with only the new candidate records. Replay verifies the saved header and events under the selected policy. A stale, incompatible or partial baseline holds promotion.
