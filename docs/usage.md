@@ -655,6 +655,21 @@ http_requests_total{namespace="demo",deployment="checkout",revision="green",pod_
 
 Replace the sample UIDs with the exact inventory. Optional job and instance labels cannot introduce another series for the same key. With 10,000 each, 5 versus 6 failures passes. Remove the 5xx series for d and coverage.reason becomes missing_series (exit 3). A partial query fails with exit 4. The v1 extension adds rate_from=prometheus and per-route coverage with traces=not_requested. No trace connection is made. Both ceiling and strict checks consume these counts. This source is available only in compare through the CLI. Gate, MCP and the tagged Action do not expose live counters.
 
+### Prometheus read profiles v1
+
+Set `REVGATE_PROMETHEUS_PROFILE` in the process that runs the aligned comparison above. Use an origin without a path. The default remains `prometheus`. Configure credentials through `REVGATE_PROMETHEUS_TOKEN` and a trusted HTTPS endpoint. HTTP is restricted to loopback. Keep these settings out of rollout policies.
+
+| Profile | Local version | Contract tested |
+| --- | --- | --- |
+| `prometheus` | 3.5.0 | Four raw UTC minute points per counter. |
+| `thanos` | Query and Sidecar 0.39.2 | Configure a replica label on Query. The [query parameters](https://thanos.io/tip/components/query.md/) require deduplication, zero downsampling resolution and no partial responses. Two replicas produced one count. Loss of both stores blocked promotion. |
+| `victoriametrics` | Cluster 1.122.0 | Set `REVGATE_METRICS_TENANT` to a canonical unsigned 32-bit decimal account. The path is `/select/<account>/prometheus/api/v1/query`. The [cluster query](https://docs.victoriametrics.com/cluster-victoriametrics/) uses `deny_partial_response=1`. This version omits `isPartial` on success. An explicit partial result fails. An empty account, a one-second sample shift and loss of storage all blocked promotion. |
+| `mimir` | 2.17.0 | Use an [authenticating proxy](https://grafana.com/docs/mimir/latest/manage/secure/authentication-and-authorization/) in front of `/prometheus/api/v1/query`. Set the token and one tenant using `REVGATE_METRICS_TENANT` with 1 to 150 ASCII letters, digits, underscores or hyphens. The proxy must derive the tenant from the authenticated principal, replace the request's `X-Scope-OrgID` and send exactly one matching response header. Reject federation. Bare Mimir lacks this acknowledgement and fails. |
+
+The proxy must enforce isolation. Its acknowledgement cannot establish the provenance of mislabeled samples. Use a dedicated trusted origin for each profile. Read one matrix per comparison, at most 16 MiB and 4,096 series. The cost grows with routes, pod count, time points and histogram buckets. Warnings, infos and unsupported response fields block the query. The v1 report keeps `coverage.source=prometheus`.
+
+The local matrix covers aligned cumulative counters. Native histograms, HA failover between divergent replicas and mixed-route subqueries on these three additional backends are outside this certification. Check the exact deployed backend and data contract before enabling promotion. Run `cargo build --locked` and `python3 -I scripts/check-profiles.py` from the checkout with Docker. The harness uses digest-pinned images, synthetic data and loopback ports. One macOS arm64 debug run with one route, two pods and a three-minute window took 12 ms for Thanos, 12 ms for VictoriaMetrics and 10 ms for proxied Mimir, including CLI startup after fixture ingestion. These single-run timings are observations only.
+
 ## Compare live percentiles
 
 With revgate 0.8.0 or later, append these options to the [Prometheus](#aligned-prometheus-counters) or [ClickHouse](#aligned-clickhouse-counters) command to require p95 and monitor p99.

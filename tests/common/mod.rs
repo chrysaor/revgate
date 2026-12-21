@@ -304,6 +304,8 @@ pub fn on_terminal(args: &[String], vars: &[(&str, &str)]) -> (Option<i32>, Stri
 pub fn with_env<'a>(command: &'a mut Command, vars: &[(&str, &str)]) -> &'a mut Command {
     warm_up();
     command
+        .env_remove("REVGATE_PROMETHEUS_PROFILE")
+        .env_remove("REVGATE_METRICS_TENANT")
         .env_remove("REVGATE_PROMETHEUS_TOKEN")
         .env_remove("REVGATE_IMBH_URL")
         .env_remove("REVGATE_IMBH_CA_FILE")
