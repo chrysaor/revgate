@@ -248,6 +248,29 @@ pub fn read(
     timeout: Duration,
     deadline: Option<(NonZeroU64, Percentage)>,
 ) -> Result<Readout, QueryError> {
+    read_many(source, baseline, candidate, q, timeout, deadline.as_slice())?
+        .pop()
+        .ok_or_else(invalid)
+}
+
+/// Read one snapshot for up to two deadlines. An empty slice reads only counters.
+/// Results follow input order, with one counter result when no deadline is given.
+pub fn read_many(
+    source: Source<'_>,
+    baseline: &Pods,
+    candidate: &Pods,
+    q: &LiveQuery,
+    timeout: Duration,
+    deadlines: &[(NonZeroU64, Percentage)],
+) -> Result<Vec<Readout>, QueryError> {
+    if deadlines.len() > 2
+        || deadlines.iter().any(|(ms, _)| ms.get() == u64::MAX)
+        || baseline.overlaps(candidate)
+        || q.baseline == q.candidate
+    {
+        return Err(invalid());
+    }
+    let histogram = !deadlines.is_empty();
     let started = Instant::now();
     if timeout.is_zero() {
         return Err(transport());
@@ -256,10 +279,8 @@ pub fn read(
     let end = q.window.end().unix_nanos() / 1_000_000_000;
     let mut counts: BTreeMap<_, Population> = BTreeMap::new();
     let series = match source {
-        Source::Prometheus(endpoint) => {
-            crate::prometheus::fetch(endpoint, q, timeout, deadline.is_some())?
-        }
-        Source::Clickhouse(client) => client.snapshots(q, timeout, deadline.is_some())?,
+        Source::Prometheus(endpoint) => crate::prometheus::fetch(endpoint, q, timeout, histogram)?,
+        Source::Clickhouse(client) => client.snapshots(q, timeout, histogram)?,
     };
     if series.len() > 4096 {
         return Err(invalid());
@@ -300,9 +321,32 @@ pub fn read(
             &m.name,
             m.le.as_deref(),
             samples(series.values, start, end)?,
-            deadline.is_some(),
+            histogram,
         )?;
     }
+    let mut results = Vec::new();
+    for i in 0..deadlines.len().max(1) {
+        results.push(summarize(
+            &counts,
+            baseline,
+            candidate,
+            q,
+            deadlines.get(i).copied(),
+        )?);
+    }
+    if started.elapsed() >= timeout {
+        return Err(transport());
+    }
+    Ok(results)
+}
+
+fn summarize(
+    counts: &BTreeMap<(String, String, String), Population>,
+    baseline: &Pods,
+    candidate: &Pods,
+    q: &LiveQuery,
+    deadline: Option<(NonZeroU64, Percentage)>,
+) -> Result<Readout, QueryError> {
     let mut observations = RouteObservation::of_routes(&q.routes, &q.baseline, &q.candidate, &[]);
     let mut coverage = vec![];
     for route in &mut observations {
@@ -360,9 +404,6 @@ pub fn read(
             baseline_pods: baseline.0.len(),
             candidate_pods: candidate.0.len(),
         });
-    }
-    if started.elapsed() >= timeout {
-        return Err(transport());
     }
     Ok(Readout {
         observations,
