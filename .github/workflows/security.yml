@@ -23,3 +23,4 @@ jobs:
       - run: scripts/ci-install.sh cargo-deny
       - run: cargo deny check advisories
       - run: cargo deny --manifest-path examples/checkout/Cargo.toml check advisories
+      - run: cargo deny --manifest-path report/Cargo.toml check advisories

@@ -1,0 +1,541 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/chrysaor/revgate/blob/main/schema/compare.v1.json",
+  "title": "revgate compare output",
+  "description": "The single JSON object that `revgate compare` and `revgate gate` write to stdout. The report of gate adds `gate` to a verdict, and an error while gate writes the Deployment is cluster_failed. Exit codes: 0 pass, 1 regression, 3 inconclusive, 4 query_failed, 7 cluster_failed. Exit code 5 means that revgate could not write this object. A warning never changes the status or the exit code. With one --route, the object is the verdict of that route. With several, it holds the verdict of each route in `routes`, and its status is the worst status of the routes. With --max-p95-increase-pct, a compared route also judges its p95 latency, and its status is the worst status of its two checks; optional tagged percentile checks appear in policy.percentiles.",
+  "type": "object",
+  "required": ["schema_version", "status"],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "status": { "enum": ["pass", "regression", "inconclusive", "query_failed", "cluster_failed"] }
+  },
+  "oneOf": [
+    {
+      "description": "Both revisions reached the expected span count and were compared.",
+      "type": "object",
+      "required": [
+        "schema_version",
+        "status",
+        "expected_per_revision",
+        "baseline",
+        "candidate",
+        "delta_pp",
+        "max_delta_pp",
+        "resolution_pp",
+        "interval_pp",
+        "warnings",
+        "evidence"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "schema_version": { "const": 1 },
+        "status": { "enum": ["pass", "regression", "inconclusive"] },
+        "expected_per_revision": { "$ref": "#/$defs/expected_per_revision" },
+        "metrics_settled": { "const": false },
+        "baseline": { "$ref": "#/$defs/tally" },
+        "candidate": { "$ref": "#/$defs/tally" },
+        "delta_pp": { "$ref": "#/$defs/delta_pp" },
+        "max_delta_pp": { "$ref": "#/$defs/max_delta_pp" },
+        "max_p95_increase_pct": { "$ref": "#/$defs/max_p95_increase_pct" },
+        "resolution_pp": { "$ref": "#/$defs/resolution_pp" },
+        "interval_pp": { "$ref": "#/$defs/interval_pp" },
+        "latency": { "$ref": "#/$defs/latency" },
+        "regressions": { "$ref": "#/$defs/regressions" },
+        "warnings": { "$ref": "#/$defs/warnings" },
+        "deadline": { "$ref": "#/$defs/deadline" },
+        "coverage": { "$ref": "#/$defs/coverage" },
+        "policy": { "$ref": "#/$defs/policy" },
+        "evidence": { "$ref": "#/$defs/evidence" },
+        "cluster": { "$ref": "#/$defs/cluster" },
+        "gate": { "$ref": "#/$defs/gate" },
+        "rate_from": { "$ref": "#/$defs/rate_from" },
+        "live": { "$ref": "#/$defs/live" }
+      },
+      "dependentRequired": {
+        "max_p95_increase_pct": ["latency"],
+        "latency": ["max_p95_increase_pct", "regressions"],
+        "regressions": ["latency"]
+      },
+      "$ref": "#/$defs/status_of_the_checks"
+    },
+    {
+      "description": "At least one revision reported fewer spans than expected before the timeout.",
+      "type": "object",
+      "required": [
+        "schema_version",
+        "status",
+        "reason",
+        "expected_per_revision",
+        "baseline",
+        "candidate",
+        "max_delta_pp",
+        "evidence"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "schema_version": { "const": 1 },
+        "status": { "const": "inconclusive" },
+        "reason": { "enum": ["insufficient_spans"] },
+        "expected_per_revision": { "$ref": "#/$defs/expected_per_revision" },
+        "metrics_settled": { "const": false },
+        "baseline": { "$ref": "#/$defs/tally" },
+        "candidate": { "$ref": "#/$defs/tally" },
+        "max_delta_pp": { "$ref": "#/$defs/max_delta_pp" },
+        "max_p95_increase_pct": { "$ref": "#/$defs/max_p95_increase_pct" },
+        "deadline": { "$ref": "#/$defs/deadline" },
+        "coverage": { "$ref": "#/$defs/coverage" },
+        "policy": { "$ref": "#/$defs/policy" },
+        "evidence": { "$ref": "#/$defs/evidence" },
+        "cluster": { "$ref": "#/$defs/cluster" },
+        "gate": { "$ref": "#/$defs/gate" },
+        "rate_from": { "$ref": "#/$defs/rate_from" },
+        "live": { "$ref": "#/$defs/live" }
+      }
+    },
+    {
+      "description": "query_failed: the request to the trace store failed, answered with a non-2xx status, or returned rows that could not be parsed. cluster_failed: in the Kubernetes mode, the kubeconfig could not be read, a Kubernetes API request failed or did not answer in time, the Deployment does not exist, a ReplicaSet of it could not be read, or, without --baseline and --candidate, the Deployment has no rollout in progress. The cluster is read before the store, so a cluster_failed report holds no verdict.",
+      "type": "object",
+      "required": ["schema_version", "status", "error"],
+      "additionalProperties": false,
+      "properties": {
+        "schema_version": { "const": 1 },
+        "status": { "enum": ["query_failed", "cluster_failed"] },
+        "error": { "type": "string" }
+      }
+    },
+    {
+      "description": "Several --route values were given, and each route was judged on its own spans with the same expected_per_revision and max_delta_pp.",
+      "type": "object",
+      "required": ["schema_version", "status", "expected_per_revision", "max_delta_pp", "routes"],
+      "additionalProperties": false,
+      "properties": {
+        "schema_version": { "const": 1 },
+        "status": {
+          "description": "The worst status of the routes: regression when a route is a regression, otherwise inconclusive when a route is inconclusive, otherwise pass.",
+          "enum": ["pass", "regression", "inconclusive"]
+        },
+        "expected_per_revision": { "$ref": "#/$defs/expected_per_revision" },
+        "max_delta_pp": { "$ref": "#/$defs/max_delta_pp" },
+        "max_p95_increase_pct": { "$ref": "#/$defs/max_p95_increase_pct" },
+        "routes": {
+          "description": "The verdict of each route, in the order of the --route values.",
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 32,
+          "items": {
+            "oneOf": [
+              {
+                "description": "Both revisions of the route reached the expected span count and were compared.",
+                "type": "object",
+                "required": [
+                  "route",
+                  "status",
+                  "baseline",
+                  "candidate",
+                  "delta_pp",
+                  "resolution_pp",
+                  "interval_pp",
+                  "warnings",
+                  "evidence"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "route": { "$ref": "#/$defs/route" },
+                  "status": { "enum": ["pass", "regression", "inconclusive"] },
+                  "metrics_settled": { "const": false },
+                  "baseline": { "$ref": "#/$defs/tally" },
+                  "candidate": { "$ref": "#/$defs/tally" },
+                  "delta_pp": { "$ref": "#/$defs/delta_pp" },
+                  "resolution_pp": { "$ref": "#/$defs/resolution_pp" },
+                  "interval_pp": { "$ref": "#/$defs/interval_pp" },
+                  "latency": { "$ref": "#/$defs/latency" },
+                  "regressions": { "$ref": "#/$defs/regressions" },
+                  "warnings": { "$ref": "#/$defs/warnings" },
+                  "deadline": { "$ref": "#/$defs/deadline" },
+                  "coverage": { "$ref": "#/$defs/coverage" },
+                  "policy": { "$ref": "#/$defs/policy" },
+                  "evidence": { "$ref": "#/$defs/evidence" }
+                },
+                "dependentRequired": {
+                  "latency": ["regressions"],
+                  "regressions": ["latency"]
+                },
+                "$ref": "#/$defs/status_of_the_checks"
+              },
+              {
+                "description": "At least one revision of the route reported fewer spans than expected before the timeout.",
+                "type": "object",
+                "required": ["route", "status", "reason", "baseline", "candidate", "evidence"],
+                "additionalProperties": false,
+                "properties": {
+                  "route": { "$ref": "#/$defs/route" },
+                  "status": { "const": "inconclusive" },
+                  "reason": { "enum": ["insufficient_spans"] },
+                  "metrics_settled": { "const": false },
+                  "baseline": { "$ref": "#/$defs/tally" },
+                  "candidate": { "$ref": "#/$defs/tally" },
+                  "deadline": { "$ref": "#/$defs/deadline" },
+                  "coverage": { "$ref": "#/$defs/coverage" },
+                  "policy": { "$ref": "#/$defs/policy" },
+                  "evidence": { "$ref": "#/$defs/evidence" }
+                }
+              }
+            ]
+          }
+        },
+        "cluster": { "$ref": "#/$defs/cluster" },
+        "gate": { "$ref": "#/$defs/gate" },
+        "rate_from": { "$ref": "#/$defs/rate_from" },
+        "live": { "$ref": "#/$defs/live" }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "routes": { "contains": { "properties": { "status": { "const": "regression" } } } } } },
+          "then": { "properties": { "status": { "const": "regression" } } }
+        },
+        {
+          "if": {
+            "properties": {
+              "routes": {
+                "not": { "contains": { "properties": { "status": { "const": "regression" } } } },
+                "contains": { "properties": { "status": { "const": "inconclusive" } } }
+              }
+            }
+          },
+          "then": { "properties": { "status": { "const": "inconclusive" } } }
+        },
+        {
+          "if": { "properties": { "routes": { "items": { "properties": { "status": { "const": "pass" } } } } } },
+          "then": { "properties": { "status": { "const": "pass" } } }
+        }
+      ]
+    }
+  ],
+  "$defs": {
+    "live": {
+      "description": "Present when compare --live judged the live traffic of a time window in place of a test run. The requests come from the cumulative histogram http.server.request.duration, rate_from is metrics, and the evidence comes from the failed candidate spans that started in the window.",
+      "type": "object",
+      "required": ["start", "end"],
+      "additionalProperties": false,
+      "properties": {
+        "start": { "description": "The start of the window, inclusive, in RFC 3339 in UTC with nine fraction digits.", "$ref": "#/$defs/timestamp" },
+        "end": { "description": "The end of the window, exclusive: --until, or the time the command started.", "$ref": "#/$defs/timestamp" }
+      }
+    },
+    "timestamp": {
+      "description": "RFC 3339 in UTC with nine fraction digits. Every value has the same length, so the text sorts in the order of the times.",
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{9}Z$"
+    },
+    "rate_from": {
+      "description": "Present when --rate-from metrics counted the requests of each revision from the cumulative histogram http.server.request.duration in the window of the spans of the run. The tallies and expected_per_revision then count requests, and the evidence and the latency still come from the spans. Absent when the spans counted them.",
+      "enum": ["metrics", "prometheus", "clickhouse"]
+    },
+    "gate": {
+      "description": "Present only in the report of revgate gate: the action after the verdict, and the test requests that gate sent to the Service before compare. The Deployment changed only when applied is true.",
+      "type": "object",
+      "required": ["action", "dry_run", "applied", "requests"],
+      "additionalProperties": false,
+      "properties": {
+        "action": {
+          "description": "resume on pass: spec.paused is set to false. undo on regression: spec.template is set to the Pod template of the baseline ReplicaSet, without its pod-template-hash label, and spec.paused to false. none on any other status.",
+          "enum": ["resume", "undo", "none"]
+        },
+        "dry_run": { "description": "true with --dry-run, which writes nothing.", "type": "boolean" },
+        "applied": { "description": "true when gate wrote the action to the Deployment.", "type": "boolean" },
+        "requests": {
+          "type": "object",
+          "required": ["requested", "sent", "answered"],
+          "additionalProperties": false,
+          "properties": {
+            "requested": { "type": "integer", "minimum": 1 },
+            "sent": { "type": "integer", "minimum": 0 },
+            "answered": { "type": "integer", "minimum": 0 }
+          }
+        }
+      }
+    },
+    "cluster": {
+      "description": "Present only in the Kubernetes mode, --cluster or REVGATE_CLUSTER: the ReplicaSet of each side when the cluster was read, before the store.",
+      "type": "object",
+      "required": ["chose_revisions", "baseline", "candidate"],
+      "additionalProperties": false,
+      "properties": {
+        "chose_revisions": {
+          "description": "true when --baseline and --candidate were left out and the cluster chose them: the candidate is the ReplicaSet of the deployment.kubernetes.io/revision of the Deployment, and the baseline the ReplicaSet of the highest lower revision whose spec.replicas is above 0. false when both were given.",
+          "type": "boolean"
+        },
+        "baseline": { "$ref": "#/$defs/replica_set" },
+        "candidate": { "$ref": "#/$defs/replica_set" }
+      }
+    },
+    "replica_set": {
+      "description": "What the Kubernetes API reported about the ReplicaSet of the revision, or null when the Deployment has no ReplicaSet of it.",
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["revision", "replicas", "ready_replicas"],
+          "additionalProperties": false,
+          "properties": {
+            "revision": {
+              "description": "The deployment.kubernetes.io/revision annotation of the ReplicaSet.",
+              "type": "integer",
+              "minimum": 1
+            },
+            "replicas": {
+              "description": "spec.replicas: the Pods that the Deployment wants of this revision.",
+              "type": "integer",
+              "minimum": 0
+            },
+            "ready_replicas": {
+              "description": "status.readyReplicas: the Pods of this revision that are ready. 0 when the API leaves it out. With an inconclusive verdict, 0 tells a revision without a ready Pod from one that served too few requests of the run.",
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        },
+        { "type": "null" }
+      ]
+    },
+    "route": {
+      "description": "The SERVER span name of the route, `{method} {http.route}`, as given to --route.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512
+    },
+    "delta_pp": {
+      "description": "Candidate 5xx rate minus baseline 5xx rate, in percentage points of observed spans.",
+      "type": "number"
+    },
+    "resolution_pp": {
+      "description": "The change of delta_pp that one more failed candidate span makes: 100 divided by the observed candidate spans.",
+      "type": "number",
+      "exclusiveMinimum": 0
+    },
+    "interval_pp": {
+      "description": "The 95% Agresti-Caffo confidence interval of the candidate 5xx rate minus the baseline 5xx rate, in percentage points, cut to -100 and 100. It shows how far chance alone moves the difference at these counts.",
+      "type": "object",
+      "required": ["low", "high"],
+      "additionalProperties": false,
+      "properties": {
+        "low": { "type": "number", "minimum": -100, "maximum": 100 },
+        "high": { "type": "number", "minimum": -100, "maximum": 100 }
+      }
+    },
+    "warnings": {
+      "description": "Reasons to doubt the verdict at these counts, in this order. allowance_below_resolution: max_delta_pp is smaller than resolution_pp, so one failed request decides the verdict. allowance_within_chance: interval_pp holds a difference at most max_delta_pp and one above it, so chance alone can decide the verdict. few_spans_for_p95: a revision has fewer than 72 spans without a 5xx, so its p95 may be its largest duration and lie below the p95 of the revision. A warning never changes the status or the exit code.",
+      "type": "array",
+      "maxItems": 3,
+      "uniqueItems": true,
+      "items": { "enum": ["allowance_below_resolution", "allowance_within_chance", "few_spans_for_p95"] }
+    },
+    "max_p95_increase_pct": {
+      "description": "Largest allowed increase of the p95 latency, in percent of the baseline p95, as given to --max-p95-increase-pct.",
+      "type": "number",
+      "minimum": 0
+    },
+    "latency": {
+      "description": "The p95 latency of the spans without a 5xx of each revision, by nearest rank, and its judgment against max_p95_increase_pct. An increase equal to the limit passes.",
+      "type": "object",
+      "required": ["status", "baseline_p95_ns", "candidate_p95_ns", "increase_pct"],
+      "additionalProperties": false,
+      "properties": {
+        "status": { "enum": ["pass", "regression", "inconclusive"] },
+        "reason": {
+          "description": "Why the latency was not judged: no_spans_without_5xx means that a revision has no span without a 5xx, so it has no p95.",
+          "enum": ["no_spans_without_5xx"]
+        },
+        "baseline_p95_ns": { "type": ["integer", "null"], "minimum": 0 },
+        "candidate_p95_ns": { "type": ["integer", "null"], "minimum": 0 },
+        "increase_pct": {
+          "description": "The candidate p95 minus the baseline p95, in percent of the baseline p95. Null when a revision has no p95 or the baseline p95 is 0.",
+          "type": ["number", "null"]
+        }
+      },
+      "if": { "properties": { "status": { "const": "inconclusive" } } },
+      "then": { "required": ["reason"] },
+      "else": {
+        "not": { "required": ["reason"] },
+        "properties": { "baseline_p95_ns": { "type": "integer" }, "candidate_p95_ns": { "type": "integer" } }
+      }
+    },
+    "regressions": {
+      "description": "The checks of the route that regressed, in this order: http_5xx_rate and p95_latency.",
+      "type": "array",
+      "maxItems": 2,
+      "uniqueItems": true,
+      "items": { "enum": ["http_5xx_rate", "p95_latency"] }
+    },
+    "deadline_side": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["within", "total", "reason"],
+      "properties": {
+        "within": { "type": ["integer", "null"], "minimum": 0 },
+        "total": { "type": "integer", "minimum": 0 },
+        "reason": { "enum": ["insufficient", "missing_population", "missing_count", "missing_infinite_bucket", "missing_deadline_bucket", "missing_series", "counter_reset", "scrape_gap", "invalid_count", "below_minimum", "meets_minimum"] }
+      }
+    },
+    "deadline": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["milliseconds", "min_within_pct", "baseline", "candidate", "status", "rate_status"],
+      "properties": {
+        "milliseconds": { "type": "integer", "minimum": 1 },
+        "min_within_pct": { "type": "number", "minimum": 0, "maximum": 100 },
+        "status": { "enum": ["pass", "regression", "inconclusive"] },
+        "rate_status": { "enum": ["pass", "regression", "inconclusive"] },
+        "baseline": { "$ref": "#/$defs/deadline_side" },
+        "candidate": { "$ref": "#/$defs/deadline_side" }
+      }
+    },
+    "coverage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["source", "traces", "baseline_pods", "candidate_pods", "reason"],
+      "properties": {
+        "source": { "enum": ["prometheus", "clickhouse"] },
+        "traces": { "const": "not_requested" },
+        "baseline_pods": { "type": "integer", "minimum": 1 },
+        "candidate_pods": { "type": "integer", "minimum": 1 },
+        "reason": { "enum": ["complete", "missing_series", "empty_denominator", "scrape_gap", "counter_reset"] }
+      }
+    },
+    "latency_bounds_ms": {
+      "type": "array", "minItems": 2, "maxItems": 2,
+      "items": { "type": "integer", "minimum": 0 }
+    },
+    "policy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["relative", "ceiling_pct", "baseline", "candidate"],
+      "properties": {
+        "percentiles": {
+          "type": "array", "minItems": 1, "maxItems": 2,
+          "items": {
+            "type": "object", "additionalProperties": false,
+            "required": ["percentile", "required", "status", "reason", "max_increase_pct", "baseline_count", "candidate_count", "baseline_ns", "candidate_ns", "increase_pct"],
+            "properties": {
+              "percentile": { "enum": [95, 99] },
+              "required": { "type": "boolean" },
+              "status": { "enum": ["pass", "regression", "inconclusive"] },
+              "reason": { "enum": ["missing_population", "missing_count", "missing_infinite_bucket", "missing_series", "counter_reset", "scrape_gap", "incompatible_buckets", "ambiguous_bounds", "unbounded_tail", "incomplete_population", "insufficient_samples", "zero_baseline", "both_zero", "above_limit", "within_limit"] },
+              "max_increase_pct": { "type": "number", "minimum": 0 },
+              "baseline_count": { "type": "integer", "minimum": 0 },
+              "candidate_count": { "type": "integer", "minimum": 0 },
+              "baseline_bounds_ms": { "$ref": "#/$defs/latency_bounds_ms" },
+              "candidate_bounds_ms": { "$ref": "#/$defs/latency_bounds_ms" },
+              "increase_bounds_pct": { "type": "array", "minItems": 2, "maxItems": 2, "items": { "type": ["number", "null"] } },
+              "baseline_ns": { "type": ["integer", "null"], "minimum": 0 },
+              "candidate_ns": { "type": ["integer", "null"], "minimum": 0 },
+              "increase_pct": { "type": ["number", "null"] }
+            }
+          }
+        },
+        "probes_complete": { "const": false },
+        "relative": { "enum": ["pass", "regression", "inconclusive"] },
+        "confidence": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["method", "reason", "delta_upper_pp", "baseline_upper_pct", "candidate_upper_pct"],
+          "properties": {
+            "method": { "const": "fixed_one_sided_95_delta_hoeffding_absolute_cp_through_64_else_hoeffding" },
+            "reason": { "enum": ["insufficient", "observed_breach", "supported", "unresolved"] },
+            "delta_upper_pp": { "type": ["number", "null"], "minimum": -100, "maximum": 100 },
+            "baseline_upper_pct": { "type": ["number", "null"], "minimum": 0, "maximum": 100 },
+            "candidate_upper_pct": { "type": ["number", "null"], "minimum": 0, "maximum": 100 }
+          }
+        },
+        "ceiling_pct": { "type": ["number", "null"], "minimum": 0, "maximum": 100 },
+        "baseline": { "enum": ["unchecked", "insufficient", "unhealthy_baseline", "within_ceiling"] },
+        "candidate": { "enum": ["unchecked", "insufficient", "above_ceiling", "within_ceiling"] }
+      }
+    },
+    "status_of_the_checks": {
+      "description": "Without latency, a compared verdict is a pass or a regression. With it, the status is regression when a check regressed, otherwise inconclusive when the latency is inconclusive, otherwise pass.",
+      "allOf": [
+        {
+          "if": { "required": ["metrics_settled"] },
+          "then": { "properties": { "status": { "enum": ["inconclusive", "regression"] } } }
+        },
+        {
+          "if": { "not": { "anyOf": [{ "required": ["metrics_settled"] }, { "required": ["latency"] }, { "required": ["policy"] }, { "required": ["deadline"] }] } },
+          "then": { "properties": { "status": { "enum": ["pass", "regression"] } } }
+        },
+        {
+          "if": { "required": ["regressions"], "properties": { "regressions": { "minItems": 1 } } },
+          "then": { "properties": { "status": { "const": "regression" } } }
+        },
+        {
+          "if": {
+            "required": ["regressions", "latency"],
+            "properties": { "regressions": { "maxItems": 0 }, "latency": { "properties": { "status": { "const": "inconclusive" } } } }
+          },
+          "then": { "properties": { "status": { "const": "inconclusive" } } }
+        },
+        {
+          "if": {
+            "required": ["regressions", "latency"],
+            "not": { "anyOf": [{ "required": ["metrics_settled"] }, { "required": ["policy"] }] },
+            "properties": { "regressions": { "maxItems": 0 }, "latency": { "properties": { "status": { "const": "pass" } } } }
+          },
+          "then": { "properties": { "status": { "const": "pass" } } }
+        },
+        {
+          "if": { "required": ["latency"], "properties": { "latency": { "properties": { "status": { "const": "regression" } } } } },
+          "then": { "required": ["regressions"], "properties": { "regressions": { "contains": { "const": "p95_latency" } } } }
+        },
+        {
+          "if": { "required": ["regressions"], "properties": { "regressions": { "contains": { "const": "p95_latency" } } } },
+          "then": { "properties": { "latency": { "properties": { "status": { "const": "regression" } } } } }
+        }
+      ]
+    },
+    "expected_per_revision": {
+      "description": "Spans each revision had to report for a conclusive comparison.",
+      "type": "integer",
+      "minimum": 1
+    },
+    "max_delta_pp": {
+      "description": "Largest allowed increase of the 5xx rate, in percentage points.",
+      "type": "number",
+      "minimum": 0
+    },
+    "tally": {
+      "type": "object",
+      "required": ["revision", "observed", "http_5xx"],
+      "additionalProperties": false,
+      "properties": {
+        "revision": {
+          "description": "The pod-template-hash label of the revision.",
+          "type": "string"
+        },
+        "observed": {
+          "description": "Distinct SERVER spans, counted once per (trace_id, span_id).",
+          "type": "integer",
+          "minimum": 0
+        },
+        "http_5xx": {
+          "description": "Observed spans whose http.response.status_code is 500 to 599.",
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "evidence": {
+      "description": "The first candidate spans with a 5xx status, ordered by trace_id, whatever the status is.",
+      "type": "array",
+      "maxItems": 3,
+      "items": {
+        "type": "object",
+        "required": ["trace_id", "http_status"],
+        "additionalProperties": false,
+        "properties": {
+          "trace_id": { "type": "string", "pattern": "^[0-9a-f]{32}$" },
+          "http_status": { "type": "integer", "minimum": 500, "maximum": 599 }
+        }
+      }
+    }
+  }
+}

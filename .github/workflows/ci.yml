@@ -52,6 +52,7 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install 1.95 --profile minimal
       - run: cargo +1.95 check --all-targets --locked --all-features
+      - run: cargo +1.95 check --manifest-path report/Cargo.toml --all-targets --locked
 
   package:
     runs-on: ubuntu-latest
@@ -71,6 +72,7 @@ jobs:
       - run: scripts/ci-install.sh cargo-deny
       - run: cargo deny check
       - run: cargo deny --manifest-path examples/checkout/Cargo.toml check advisories
+      - run: cargo deny --manifest-path report/Cargo.toml check
 
   workflows:
     runs-on: ubuntu-latest

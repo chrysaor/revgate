@@ -4,6 +4,8 @@ For a comparison against the baseline, see [live percentile bounds](usage.md#com
 
 For a live rollout, start with one customer-facing route, a minimum request count for **each** revision, a 5xx budget and a latency objective. Decide these before the run. A canary receiving 1% of traffic will often need a longer observation window than blue-green traffic split evenly.
 
+For a saved CLI verdict, install the [offline reporter](https://github.com/chrysaor/revgate/tree/main/report) separately. It renders the recorded checks without a store connection.
+
 ## One query and a Markdown report
 
 The Rust example runs from this checkout. It uses the [aligned counters](usage.md#aligned-prometheus-counters) of Prometheus or [ClickHouse](usage.md#aligned-clickhouse-counters). It needs no cluster credentials. Build once and call the binary directly so the caller receives its exit code.
