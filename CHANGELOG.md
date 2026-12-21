@@ -6,9 +6,15 @@ This file lists the notable changes in each release. The format follows [Keep a 
 
 ### Added
 
+- Compare [p95 and p99 against a selected baseline](examples/latency/README.md) with independent relative and absolute limits in the Rust example.
 - Feed a finite CI run to the [Rust pipeline example](examples/pipeline/README.md) through a file or standard input and check both revisions without a store.
 - Save a [baseline distribution](examples/snapshot/README.md) from a complete sender run without overwriting an earlier artifact.
 - Select required or advisory p95 and p99 deadlines in the Rust rollout report example. One Prometheus or ClickHouse snapshot supplies the Markdown report.
+- Collect complete, bounded runs from [mounted container logs](examples/log-poll.md) at a configurable interval with a Rust example.
+
+### Fixed
+
+- Hold the rollout example when a passing comparison omits replies from either revision or includes more spans than replies.
 
 ## 0.7.0 - 2026-12-21
 
