@@ -41,3 +41,11 @@ The last three rows describe external signals. They are outside the example. A p
 - [Google SRE on the four golden signals](https://sre.google/sre-book/monitoring-distributed-systems/) and [low-traffic SLOs](https://sre.google/workbook/alerting-on-slos/) explain the limits of single-window alerts.
 - [Argo Rollouts analysis](https://argo-rollouts.readthedocs.io/en/stable/features/analysis/) keeps an inconclusive result distinct from success and failure. [Flagger metrics](https://docs.flagger.app/usage/metrics) combine HTTP checks with service-specific objectives.
 - [Prometheus histograms](https://prometheus.io/docs/practices/histograms/) describe interpolation error. [OpenTelemetry HTTP metrics](https://opentelemetry.io/docs/specs/semconv/http/http-metrics/) recommend explicit boundaries in seconds. The examples require custom aligned series. Configure an exact 2 s boundary since the recommended list jumps from 1 s to 2.5 s.
+
+## Export an offline HTML report
+
+Create a private output directory for each invocation and set `REVGATE_REPORT_DIR` to it before running the example. The program publishes `rollout.html` there. Set `REVGATE_REPORT_FORMAT=json` to write the same report as JSON on stdout or leave it unset for Markdown. Both formats and the HTML use one evaluation. These variables belong to the checkout example. They do not affect the installed CLI.
+
+The report starts with the verdict and blocking checks, followed by the selected policy, coverage and counts. Unknown means the observation was unavailable. Omitted means the policy did not request that objective. The HTML needs no network or JavaScript. Use the browser print dialog for A4 or Letter PDF output. Share only after reviewing the route labels. Use normalized routes without identifiers or credentials. Query parameters and URL-like routes are redacted.
+
+Use a dedicated local directory with locking and atomic rename support. After it acquires the directory lock, the program replaces an old result with a hold page before parsing arguments. A completed page replaces the hold only after stdout succeeds. On a lock or filesystem error a prior file can still exist. Always verify the exit code of the current job before using its artifact. No upload occurs.

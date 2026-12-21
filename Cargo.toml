@@ -9,7 +9,7 @@ description = "Compare HTTP 5xx rates and response deadlines between Kubernetes 
 readme = "README.md"
 keywords = ["kubernetes", "opentelemetry", "rollout", "cli", "ci"]
 categories = ["command-line-utilities", "development-tools"]
-include = ["/src", "/tests", "/schema", "/README.md", "/docs/usage.md", "/examples/rollout_report.rs", "/docs/rollout-metrics.md", "/CHANGELOG.md", "/LICENSE-MIT", "/LICENSE-APACHE"]
+include = ["/src", "/tests", "/schema", "/README.md", "/docs/usage.md", "/examples/rollout_report.rs", "/examples/rollout_report", "/assets/logo.svg", "/docs/rollout-metrics.md", "/CHANGELOG.md", "/LICENSE-MIT", "/LICENSE-APACHE"]
 
 [dependencies]
 clap = { version = "4.5", features = ["derive", "env"] }
