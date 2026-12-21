@@ -650,6 +650,26 @@ The same live window applies to both revisions. With zero errors and 900/900 plu
 
 Use --deadline-ms and --min-within-pct together in CLI compare. Gate, Action and MCP do not expose this measurement. Treat exit 3, exit 4, other failures and missing output as holds.
 
+### Check p95 and p99 deadlines together
+
+For a fixed set of requests, a nearest-rank p99 at or below two seconds means at least 99% finished within two seconds. You can check that fact without estimating the p99 in milliseconds. Use the live example above twice, replacing its final pair of options on each run. The [ClickHouse equivalent](#aligned-clickhouse-counters) takes the same pairs. Set the sample floor from your traffic and risk tolerance before collecting data.
+
+| Example objective | Options for one invocation | Required bucket in seconds |
+| --- | --- | --- |
+| p95 ≤ 250 ms | `--deadline-ms 250 --min-within-pct 95` | 0.25 |
+| p99 ≤ 2 s | `--deadline-ms 2000 --min-within-pct 99` | 2 |
+
+Use one immutable, fully ingested snapshot with identical routes, Pod UIDs, revisions and window bounds. A fixed end time alone cannot prevent backfills. If you cannot guarantee the same population, hold promotion. Require two complete reports with exit 0 and a pass on every route. Keep any observed regression visible even if the other check has no verdict. Never use just the last command's exit code.
+
+| Candidate requests out of 1,000 | Within 250 ms | Within 2 s | Decision with passing 5xx checks |
+| --- | ---: | ---: | --- |
+| Both limits met | 950 | 990 | Pass both observed limits |
+| Slowest requests regressed | 950 | 989 | Block on p99 |
+| More moderately slow requests | 949 | 990 | Block on p95 |
+| Missing 250 ms bucket | Unknown | 990 | Hold |
+
+These are examples, not confidence guarantees. The live histogram counts all responses, including 5xx. [Tagged p95](#judge-the-p95-latency) excludes 5xx. A fast failed request can improve the live latency distribution, so always evaluate errors too. See [how to choose rollout metrics](rollout-metrics.md).
+
 ## Aligned ClickHouse counters
 
 Supply a table or view in the configured ClickHouse database (default otel) with this schema.

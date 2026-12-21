@@ -734,3 +734,166 @@ fn reject_each_misaligned_window_component_before_querying() {
     }
     assert_eq!(server.request_count(), 0);
 }
+
+#[test]
+fn paired_tail_objectives_on_both_stores() {
+    let guide = include_str!("../docs/usage.md");
+    for (fast, timely, p95, p99) in [(50, 90, 0, 0), (50, 89, 0, 1), (49, 90, 1, 0)] {
+        let rows = paired(fast, timely);
+        for (ms, pct, code) in [("250", "95", p95), ("2000", "99", p99)] {
+            assert!(guide.contains(&format!("--deadline-ms {ms} --min-within-pct {pct}")));
+            parity(
+                rows.clone(),
+                &["--deadline-ms", ms, "--min-within-pct", pct],
+                code,
+            );
+        }
+    }
+}
+
+#[path = "../examples/rollout_report.rs"]
+#[allow(dead_code)]
+mod rollout_report;
+
+fn evaluate_plan(rows: Vec<Value>, ch: bool, plan: &str, floor: u64) -> (u8, String) {
+    use clap::Parser;
+    use revgate::cli::{Cli, Command};
+    let data = if ch {
+        clickhouse_rows(rows)
+    } else {
+        matrix(rows)
+    };
+    let server = FakeImbh::start(move |_| (200, data.to_string()));
+    let mut argv = vec!["revgate".to_owned()];
+    argv.extend(source_args(&server, &[], ch));
+    let Command::Compare(mut args) = Cli::try_parse_from(argv).unwrap().command else {
+        unreachable!()
+    };
+    args.expected_per_revision = floor.try_into().unwrap();
+    let out = rollout_report::evaluate(&args, plan).unwrap();
+    assert_eq!(server.request_count(), 1);
+    out
+}
+
+#[test]
+fn selectable_report_uses_one_snapshot() {
+    let required = r#"{"p95":{"ms":250,"mode":"required"},"p99":{"ms":2000,"mode":"required"}}"#;
+    let advisory = required.replace(
+        r#""ms":2000,"mode":"required""#,
+        r#""ms":2000,"mode":"report""#,
+    );
+    for ch in [false, true] {
+        for (fast, timely, plan, floor, code) in [
+            (50, 90, required, 1000, 0),
+            (49, 90, required, 1000, 1),
+            (50, 89, required, 1000, 1),
+            (50, 89, &advisory, 1000, 0),
+            (50, 90, required, 1001, 3),
+        ] {
+            let (actual, body) = evaluate_plan(paired(fast, timely), ch, plan, floor);
+            assert_eq!(actual, code, "{body}");
+            assert!(body.contains("p95") && body.contains("p99") && body.contains("5xx"));
+            if plan == advisory {
+                assert!(body.contains("report") && body.contains("Regression"));
+            }
+        }
+        let single = r#"{"p99":{"ms":2000,"mode":"required"}}"#;
+        let (code, body) = evaluate_plan(histogram(90), ch, single, 1000);
+        assert_eq!(code, 0);
+        assert!(!body.contains("p95"));
+        assert!(body.contains("990/1000"));
+        let (code, body) = evaluate_plan(histogram(90), ch, required, 1000);
+        assert_eq!(code, 3);
+        assert!(body.contains("missing_deadline_bucket"));
+    }
+}
+
+fn paired(fast: u64, timely: u64) -> Vec<Value> {
+    let mut rows = histogram(timely);
+    for mut row in histogram(fast) {
+        if row["metric"]["le"] == "2.0" {
+            row["metric"]["le"] = json!("0.25");
+            rows.push(row);
+        }
+    }
+    rows
+}
+
+#[test]
+fn invalid_report_plan_never_queries() {
+    use clap::Parser;
+    use revgate::cli::{Cli, Command};
+    let server = FakeImbh::serving(vec![]);
+    let mut argv = vec!["revgate".to_owned()];
+    argv.extend(source_args(&server, &[], false));
+    let Command::Compare(args) = Cli::try_parse_from(argv).unwrap().command else {
+        unreachable!()
+    };
+    for bad in [
+        "{}",
+        r#"{"p99":null}"#,
+        r#"{"p95":{"ms":0,"mode":"required"}}"#,
+        r#"{"p99":{"ms":250,"mode":"ignored"}}"#,
+        r#"{"p95":{"ms":250,"mode":"required"},"p999":{}}"#,
+        r#"{"p95":{"ms":250,"mode":"required"},"p99":null}"#,
+    ] {
+        assert!(rollout_report::evaluate(&args, bad).is_err());
+    }
+    assert_eq!(server.request_count(), 0);
+    let (code, report) =
+        rollout_report::evaluate(&args, r#"{"p99":{"ms":500,"mode":"required"}}"#).unwrap();
+    assert_eq!(code, 4);
+    assert!(report.contains("Hold promotion"));
+    assert!(!report.contains(&server.url));
+}
+
+#[test]
+fn invalid_snapshot_requests_fail_before_io() {
+    use clap::Parser;
+    use revgate::{
+        aligned::{Source, read_many},
+        cli::{Cli, Command, Sample},
+        store::LiveQuery,
+    };
+    let server = FakeImbh::serving(vec![]);
+    let mut argv = vec!["revgate".to_owned()];
+    argv.extend(source_args(&server, &[], false));
+    let Command::Compare(args) = Cli::try_parse_from(argv).unwrap().command else {
+        unreachable!()
+    };
+    let Sample::Live(window) = args.sample(revgate::cli::now()).unwrap() else {
+        unreachable!()
+    };
+    let (baseline, candidate) = args.given().unwrap();
+    let mut q = LiveQuery {
+        namespace: args.namespace,
+        deployment: args.deployment,
+        routes: args.routes,
+        baseline,
+        candidate,
+        window,
+    };
+    let base = args.baseline_pods.unwrap();
+    let cand = args.candidate_pods.unwrap();
+    let endpoint = args.prometheus_url.unwrap();
+    let check = |pods, query: &LiveQuery, deadlines: &[_]| {
+        assert!(
+            read_many(
+                Source::Prometheus(&endpoint),
+                &base,
+                pods,
+                query,
+                args.timeout,
+                deadlines
+            )
+            .is_err()
+        );
+        assert_eq!(server.request_count(), 0);
+    };
+    let normal = (250u64.try_into().unwrap(), "95".parse().unwrap());
+    check(&cand, &q, &[normal; 3]);
+    check(&cand, &q, &[(u64::MAX.try_into().unwrap(), normal.1)]);
+    check(&base, &q, &[]);
+    q.baseline = q.candidate.clone();
+    check(&cand, &q, &[]);
+}

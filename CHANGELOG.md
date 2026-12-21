@@ -6,6 +6,7 @@ This file lists the notable changes in each release. The format follows [Keep a 
 
 ### Added
 
+- Select required or advisory p95 and p99 deadlines in the Rust rollout report example. One Prometheus or ClickHouse snapshot supplies the Markdown report.
 - Collect complete, bounded runs from [mounted container logs](examples/log-poll.md) at a configurable interval with a Rust example.
 
 ## 0.7.0 - 2026-12-21
