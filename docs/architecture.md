@@ -172,3 +172,7 @@ The shell in `src/input.rs` owns bounded reads, polling, the clock and snapshot 
 ### Offline reports
 
 The independent `report` package reads one saved verdict. Its shell in `report/src/main.rs` handles bounded input and publishes each requested output through a new file. The pure reader in `report/src/contract.rs` checks the structural fields consumed by the renderer and rejects duplicate keys. The view builds one set of display fields for all formats. No component imports the gate or queries a backend. `scripts/check-report.sh` checks the embedded contract and logo against their originals. The source-only Prometheus integration target imports the example renderer, so it runs in checkout CI and is excluded from the packaged targets along with that example.
+
+## Offline policy boundary
+
+The optional core in `src/policy.rs` accepts policy and evidence text and a supplied Unix second. It resolves exact routes and delegates rate and percentile calculations to `verdict`. The CLI reads bounded stdin through `input`. The MCP adapter receives only inline strings and an evaluation time supplied by the shell. The offline Action supplies stdin to a trusted policy-enabled executable.

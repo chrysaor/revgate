@@ -41,6 +41,14 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    #[cfg(feature = "policy")]
+    /// Validate stdin offline. With --evaluate supply one policy line followed by evidence JSON.
+    Policy {
+        #[arg(long)]
+        evaluate: bool,
+        #[arg(long)]
+        yaml: bool,
+    },
     /// Compare a finite v2 NDJSON run from stdin, a file or mounted logs.
     Pipeline(PipelineArgs),
     /// Compare the HTTP 5xx rate of a candidate revision against a baseline revision.
@@ -79,6 +87,8 @@ pub enum Command {
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 pub enum SchemaName {
+    #[cfg(feature = "policy")]
+    Policy,
     Pipeline,
     Compare,
     Revisions,
@@ -863,6 +873,10 @@ impl SendArgs {
 /// The flags of `mcp`: the trace store of every tool call, fixed when the server starts.
 #[derive(Debug, Args)]
 pub struct McpArgs {
+    #[cfg(feature = "policy")]
+    /// Provide offline policy evaluation with inline JSON. No file paths are accepted.
+    #[arg(long)]
+    pub policy_tool: bool,
     #[command(flatten)]
     pub store: StoreArgs,
 }
@@ -976,6 +990,8 @@ impl Command {
             Self::Doctor(args) => Some(&mut args.store),
             Self::Trace(args) => Some(&mut args.store),
             Self::Mcp(args) => Some(&mut args.store),
+            #[cfg(feature = "policy")]
+            Self::Policy { .. } => Default::default(),
             Self::Pipeline(_) | Self::Send(_) | Self::Schema { .. } | Self::Completions { .. } => {
                 None
             }
@@ -992,6 +1008,8 @@ impl Command {
             Self::Trace(args) => Some(args.output),
             Self::Send(args) => Some(args.output),
             Self::Gate(args) => Some(args.output),
+            #[cfg(feature = "policy")]
+            Self::Policy { .. } => Default::default(),
             Self::Pipeline(_) | Self::Schema { .. } | Self::Completions { .. } | Self::Mcp(_) => {
                 None
             }
@@ -1039,6 +1057,8 @@ impl Command {
                 store: store(),
                 ..Rerun::default()
             },
+            #[cfg(feature = "policy")]
+            Self::Policy { .. } => Default::default(),
             Self::Pipeline(_)
             | Self::Send(_)
             | Self::Schema { .. }

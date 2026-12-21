@@ -213,6 +213,39 @@ pub fn pipeline(args: PipelineArgs) -> (String, u8) {
     )
 }
 
+#[cfg(feature = "policy")]
+pub fn policy(evaluate: bool, yaml: bool) -> (serde_json::Value, u8) {
+    use std::io::BufRead;
+    let mut input = io::stdin().lock();
+    if !evaluate {
+        let text = read(input, 65536).unwrap_or_default();
+        return crate::policy::run(&text, yaml, None, 0);
+    }
+    let mut policy = String::new();
+    for line in input.by_ref().take(65_543).lines() {
+        let Ok(line) = line else {
+            return (json!({"status":"invalid_policy"}), 2);
+        };
+        if yaml && line == "---" {
+            break;
+        }
+        policy.push_str(&line);
+        if !yaml {
+            break;
+        }
+        policy.push('\n');
+    }
+    let validation = crate::policy::run(&policy, yaml, None, 0);
+    if validation.1 != 0 {
+        return validation;
+    }
+    let sample = read(input, 524288).unwrap_or_default();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |v| v.as_secs());
+    crate::policy::run(&policy, yaml, Some(&sample), now)
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod pipeline_tests {

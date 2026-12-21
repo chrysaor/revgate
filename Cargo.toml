@@ -12,6 +12,8 @@ categories = ["command-line-utilities", "development-tools"]
 include = ["/src", "/tests", "/schema", "/README.md", "/docs/usage.md", "!/tests/prometheus.rs", "/docs/rollout-metrics.md", "/CHANGELOG.md", "/LICENSE-MIT", "/LICENSE-APACHE"]
 
 [dependencies]
+sha2 = { version = "0.10", optional = true }
+serde-saphyr = { version = "2.2", default-features = false, features = ["deserialize"], optional = true }
 clap = { version = "4.5", features = ["derive", "env"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -22,6 +24,8 @@ tokio = { version = "1", default-features = false, features = ["rt", "time"], op
 clap_complete = "4.6"
 
 [features]
+policy = ["dep:sha2"]
+policy-yaml = ["policy", "dep:serde-saphyr"]
 default = ["tls"]
 tls = ["ureq/rustls"]
 kubernetes = ["dep:kube", "dep:k8s-openapi", "dep:tokio"]

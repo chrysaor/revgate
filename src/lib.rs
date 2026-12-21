@@ -11,6 +11,8 @@ pub mod domain;
 pub mod imbh;
 #[cfg(feature = "mcp")]
 pub mod mcp;
+#[cfg(feature = "policy")]
+pub mod policy;
 pub mod prometheus;
 pub mod report;
 pub mod rows;
