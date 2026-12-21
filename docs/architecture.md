@@ -164,3 +164,7 @@ The Kubernetes API is not that second source. It says which ReplicaSets exist an
 - [Command Line Applications in Rust](https://rust-cli.github.io/book/tutorial/testing.html) covers tests that run the built binary.
 - Alexis King named the boundary rule in [Parse, don't validate](https://lexi-lambda.github.io/blog/2019/11/05/parse-don-t-validate/).
 - The [Command Line Interface Guidelines](https://clig.dev/) define the stdout, stderr, and exit code conventions.
+
+### Finite inputs
+
+The shell in `src/input.rs` owns bounded reads, polling, the clock and snapshot publication. The core in `src/evidence.rs` receives immutable bytes and a timestamp, validates the plan and both populations, then uses the existing rate and percentile rules. Only the caller that receives a completed capture before timeout can publish a snapshot.

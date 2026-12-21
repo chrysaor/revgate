@@ -21,6 +21,8 @@ Each square is one request in a [kind test](docs/testing.md). The candidate retu
 sh scripts/quickstart.sh
 ```
 
+Use [the pipeline command](docs/usage.md#evaluate-a-finite-pipeline-run) to compare stdin, a file or mounted logs and replay a saved baseline without a database.
+
 The [pipeline example](examples/pipeline/README.md) prints four JSON reports. A complete run passes (0). One new 503 causes a regression (1). Raising the minimum above the sample count or interrupting the stream holds promotion (3). The demo itself exits 0 when all four outcomes match. Never use its exit code to promote a deployment.
 
 ### Install the CLI

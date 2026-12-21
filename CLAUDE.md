@@ -24,6 +24,6 @@ Light for those who want it light, and full support for MCP clients and automate
 
 `docs/architecture.md` explains the structure: a functional core and an imperative shell. `scripts/check-architecture.sh` enforces it.
 
-- The core is `src/domain.rs`, `src/verdict.rs`, `src/diagnosis.rs`, `src/report.rs`, `src/report/text.rs`, `src/trace.rs`, `src/send.rs`, and `src/mcp.rs`. It imports no shell module and does no I/O: no `clap`, no `ureq`, no `kube`, no `tokio`, no clock, no print macro.
-- The shell is `src/cli.rs`, `src/store.rs`, `src/rows.rs`, `src/imbh.rs`, `src/clickhouse.rs`, `src/tempo.rs`, `src/cluster.rs`, `src/target.rs`, and `src/main.rs`.
-- `src/cluster.rs` is the Kubernetes API boundary, built only with the `kubernetes` feature. It reads the Deployment and its ReplicaSets with two GET requests and turns them into domain types in one pure function. `gate` is the only command that writes: one `PUT` of the Deployment, after a second read that checks `metadata.generation`. Without `--cluster` or `REVGATE_CLUSTER`, no code path reaches it.
+- The core is `src/evidence.rs`, `src/domain.rs`, `src/verdict.rs`, `src/diagnosis.rs`, `src/report.rs`, `src/report/text.rs`, `src/trace.rs`, `src/send.rs`, and `src/mcp.rs`. It imports no shell module and does no I/O: no `clap`, no `ureq`, no `kube`, no `tokio`, no clock, no print macro.
+- The shell is `src/input.rs`, `src/cli.rs`, `src/store.rs`, `src/rows.rs`, `src/imbh.rs`, `src/clickhouse.rs`, `src/tempo.rs`, `src/cluster.rs`, `src/target.rs`, and `src/main.rs`.
+- `src/cluster.rs` is the Kubernetes API boundary, built only with the `kubernetes` feature. It reads the Deployment and its ReplicaSets with two GET requests and turns them into domain types in one pure function. `gate` is the only command that writes to the cluster: one `PUT` of the Deployment, after a second read that checks `metadata.generation`. Without `--cluster` or `REVGATE_CLUSTER`, no code path reaches it.
