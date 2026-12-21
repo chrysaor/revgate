@@ -1325,3 +1325,7 @@ With a deadline, the ClickHouse SELECT includes the cumulative count and all cla
 ### Pipeline evidence
 
 The [v2 producer contract](../schema/pipeline.v2.json) separates trusted expectations from observed records. A closed window, explicit completion and exact source counts prevent a partial stream from passing at EOF. Replayed baselines use the same validation as current evidence and require a pinned, non-overlapping window. The [pipeline command](usage.md#evaluate-a-finite-pipeline-run) emits a separate v2 result and leaves the compare v1 contract unchanged.
+
+### Rust comparison boundaries
+
+A comparison requires at least one observed route and distinct revisions with at most one HTTP 5xx per request. Invalid evidence returns the existing v1 query failure with no rollout action. The empty set of optional checks still contributes no veto. The report builder combines a legacy p95 with a selected p99 as a required p95. Two independent p95 settings are ambiguous and fail closed.

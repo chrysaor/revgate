@@ -538,9 +538,7 @@ impl CompareArgs {
             .require_p95_increase_pct
             .or(self.report_p95_increase_pct);
         (p99.is_some() || p95.is_some()).then(|| crate::verdict::Percentiles {
-            p95: p95
-                .or(self.max_p95_increase_pct)
-                .map(|limit| (limit, self.report_p95_increase_pct.is_none())),
+            p95: p95.map(|limit| (limit, self.report_p95_increase_pct.is_none())),
             p99: p99.map(|limit| (limit, self.report_p99_increase_pct.is_none())),
         })
     }

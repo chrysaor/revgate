@@ -448,6 +448,16 @@ pub struct Coverage {
 }
 
 impl RevisionTally {
+    pub(crate) fn populations(&self, candidate: &Self) -> Option<(u64, u64)> {
+        if self.revision == candidate.revision {
+            return None;
+        }
+        Some((
+            self.observed.checked_sub(self.http_5xx)?,
+            candidate.observed.checked_sub(candidate.http_5xx)?,
+        ))
+    }
+
     pub fn merge_replicas(&mut self, counts: &[(u64, u64)]) -> Option<()> {
         let (observed, http_5xx) =
             counts

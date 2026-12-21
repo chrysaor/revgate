@@ -920,6 +920,9 @@ pub fn verdict(
     expected_per_revision: NonZeroU64,
     max_delta_pp: MaxDeltaPp,
 ) -> Report {
+    if baseline.populations(candidate).is_none() {
+        return query_failed("Invalid revision pair or HTTP counts");
+    }
     let status = kind_status(verdict.kind());
     one_route(
         status,
@@ -1021,6 +1024,12 @@ pub fn compare_with_policy(
     max_p95_increase_pct: Option<MaxP95IncreasePct>,
     policy: crate::verdict::Policy,
 ) -> Report {
+    if judged
+        .iter()
+        .any(|r| r.baseline.populations(&r.candidate).is_none())
+    {
+        return query_failed("Invalid revision pair or HTTP counts");
+    }
     compare_assessed(
         judged.iter().map(|route| {
             (
@@ -1062,10 +1071,24 @@ pub fn compare_samples(
     selected: Option<crate::verdict::Percentiles>,
     histograms: Option<Vec<crate::domain::HistogramPair>>,
 ) -> Report {
-    let Some(selected) = selected else {
+    let Some(mut selected) = selected else {
         let judged = crate::verdict::judge_routes(observations, expected, margin, legacy);
         return compare_with_policy(&judged, expected, margin, legacy, policy);
     };
+    if observations.iter().any(|r| {
+        r.observation
+            .baseline
+            .populations(&r.observation.candidate)
+            .is_none()
+    }) {
+        return query_failed("Invalid revision pair or HTTP counts");
+    }
+    if let Some(limit) = legacy {
+        if selected.p95.is_some() {
+            return query_failed("Conflicting p95 checks");
+        }
+        selected.p95 = Some((limit, true));
+    }
     let checks: Vec<_> = if let Some(pairs) = histograms {
         if pairs.len() != observations.len() {
             return query_failed("Aligned histogram route count mismatch");
@@ -1110,6 +1133,9 @@ fn compare_assessed<'a>(
             out.policy = assessment.map(|a| Box::new(a.into()));
         }
         return report;
+    }
+    if judged.len() == 0 {
+        return query_failed("No observed routes");
     }
     let routes: Vec<_> = judged
         .map(|(route, assessment)| route_output(route, assessment))
@@ -1634,7 +1660,7 @@ mod properties {
             |(revision, observed, http_5xx)| RevisionTally {
                 revision: revision.parse().unwrap(),
                 observed,
-                http_5xx,
+                http_5xx: http_5xx.min(observed),
             },
         )
     }
@@ -1705,8 +1731,13 @@ mod properties {
         .prop_map(|names| names.into_iter().collect::<Vec<String>>())
         .prop_shuffle()
         .prop_flat_map(|names| {
-            let judged =
-                proptest::collection::vec((verdict(), tally(), tally(), failures()), names.len());
+            let judged = proptest::collection::vec(
+                (verdict(), tally(), tally(), failures())
+                    .prop_filter("distinct revisions", |(_, b, c, _)| {
+                        b.revision != c.revision
+                    }),
+                names.len(),
+            );
             (Just(names), judged)
         })
         .prop_map(|(names, judged)| {
@@ -1894,6 +1925,7 @@ mod properties {
             expected in 1u64..,
             allowance in allowances::valid(),
         ) {
+            prop_assume!(baseline.revision != candidate.revision);
             let want_status = match verdict {
                 Verdict::Pass { .. } => "pass",
                 Verdict::Regression { .. } => "regression",
@@ -1945,6 +1977,7 @@ mod properties {
             expected in 1u64..,
             allowance in allowances::valid(),
         ) {
+            prop_assume!(baseline.revision != candidate.revision);
             let rewarned = match verdict.clone() {
                 Verdict::Pass { delta_pp, mut resolution } => {
                     resolution.warnings = other;

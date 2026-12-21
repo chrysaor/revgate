@@ -32,6 +32,8 @@ This file lists the notable changes in each release. The format follows [Keep a 
 
 ### Fixed
 
+- Reject empty route results, identical revisions and impossible HTTP counts in Rust comparisons. Preserve a required legacy p95 when adding p99 and reject competing p95 settings.
+
 - Hold the rollout example when a passing comparison omits replies from either revision or includes more spans than replies.
 
 ## 0.7.0 - 2026-12-21
