@@ -4,6 +4,10 @@ This file lists the notable changes in each release. The format follows [Keep a 
 
 ## Unreleased
 
+### Added
+
+- Feed a finite CI run to the [Rust pipeline example](examples/pipeline/README.md) through a file or standard input and check both revisions without a store.
+
 ## 0.7.0 - 2026-12-21
 
 ### Added
