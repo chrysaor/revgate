@@ -246,8 +246,8 @@ impl Percentiles {
         expected: NonZeroU64,
         pair: &crate::domain::HistogramPair,
     ) -> Vec<PercentileCheck> {
-        let baseline_count = obs.baseline.observed - obs.baseline.http_5xx;
-        let candidate_count = obs.candidate.observed - obs.candidate.http_5xx;
+        let populations = obs.baseline.populations(&obs.candidate);
+        let (baseline_count, candidate_count) = populations.unwrap_or_default();
         self.limits()
             .map(|(percentile, floor, limit, required)| {
                 let mut result = PercentileCheck {
@@ -263,6 +263,10 @@ impl Percentiles {
                     kind: Kind::Inconclusive,
                     reason: "insufficient_samples",
                 };
+                if populations.is_none() {
+                    result.reason = "incomplete_population";
+                    return result;
+                }
                 let (base, cand) = match pair {
                     Ok(pair) => pair,
                     Err(reason) => {
@@ -338,7 +342,8 @@ impl Percentiles {
                 let baseline_ns = nearest_rank(b, percentile);
                 let candidate_ns = nearest_rank(c, percentile);
                 let (kind, reason) = match (baseline_ns, candidate_ns) {
-                    _ if !complete(&obs.baseline, baseline_count, baseline_expected)
+                    _ if obs.baseline.revision == obs.candidate.revision
+                        || !complete(&obs.baseline, baseline_count, baseline_expected)
                         || !complete(&obs.candidate, candidate_count, candidate_expected) =>
                     {
                         (Kind::Inconclusive, "incomplete_population")
@@ -676,7 +681,8 @@ pub fn judge(
     expected_per_revision: NonZeroU64,
     max_delta_pp: MaxDeltaPp,
 ) -> Verdict {
-    if !baseline.is_sufficient(expected_per_revision)
+    if baseline.populations(candidate).is_none()
+        || !baseline.is_sufficient(expected_per_revision)
         || !candidate.is_sufficient(expected_per_revision)
     {
         return Verdict::Inconclusive {
@@ -1946,7 +1952,11 @@ mod properties {
         expected: u64,
         allowance: (u64, u32),
     ) -> &'static str {
-        if baseline.0 < expected || candidate.0 < expected {
+        if baseline.1 > baseline.0
+            || candidate.1 > candidate.0
+            || baseline.0 < expected
+            || candidate.0 < expected
+        {
             "inconclusive"
         } else if within_allowance(baseline, candidate, allowance) {
             "pass"
@@ -2293,9 +2303,9 @@ mod properties {
         }
 
         #[test]
-        fn the_resolution_warning_is_exact_for_any_counts(
-            baseline in any_counts(),
-            candidate in any_counts(),
+        fn the_resolution_warning_is_exact_for_valid_counts(
+            baseline in counts(u64::MAX),
+            candidate in counts(u64::MAX),
             allowance in allowances::valid(),
         ) {
             let resolution = resolution_of(baseline, candidate, allowance);
