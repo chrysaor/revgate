@@ -21,6 +21,8 @@ This file lists the notable changes in each release. The format follows [Keep a 
 - Select required or advisory p95 and p99 deadlines in the Rust rollout report example. One Prometheus or ClickHouse snapshot supplies the Markdown report.
 - Collect complete, bounded runs from [mounted container logs](examples/log-poll.md) at a configurable interval with a Rust example.
 
+- Export saved CLI verdicts with the optional [offline reporter](https://github.com/chrysaor/revgate/tree/main/report). The default crate omits the example renderer and assets.
+
 ### Changed
 
 - Query exact method and path pairs in one aligned Prometheus read. Mixed routes now require subqueries and negative offsets when their path sets differ.

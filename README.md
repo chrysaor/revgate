@@ -60,7 +60,7 @@ The 100-request minimum applies to **each revision on each route**. A 210/90 spl
 
 ## Exit codes
 
-`compare` is read-only. It prints text at a terminal and JSON in a pipe. Progress goes to stderr. Use [Markdown output](docs/usage.md#write-the-report-as-markdown) for CI summaries.
+`compare` is read-only. It prints text at a terminal and JSON in a pipe. Progress goes to stderr. Use [Markdown output](docs/usage.md#write-the-report-as-markdown) for CI summaries. The optional [offline reporter](https://github.com/chrysaor/revgate/tree/main/report) turns one saved verdict into HTML, Markdown and presentation JSON.
 
 | `compare` exit | Verdict | Rollout policy |
 | --- | --- | --- |

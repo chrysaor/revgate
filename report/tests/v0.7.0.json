@@ -1,0 +1,59 @@
+{
+  "schema_version": 1,
+  "status": "regression",
+  "expected_per_revision": 100,
+  "max_delta_pp": 5,
+  "routes": [
+    {
+      "route": "GET /checkout",
+      "status": "pass",
+      "baseline": {
+        "revision": "64b8d95f77",
+        "observed": 100,
+        "http_5xx": 0
+      },
+      "candidate": {
+        "revision": "75bc9649b6",
+        "observed": 100,
+        "http_5xx": 0
+      },
+      "delta_pp": 0,
+      "resolution_pp": 1,
+      "interval_pp": {
+        "low": -2.7041544834568483,
+        "high": 2.7041544834568483
+      },
+      "warnings": [],
+      "evidence": []
+    },
+    {
+      "route": "POST /cart",
+      "status": "regression",
+      "baseline": {
+        "revision": "64b8d95f77",
+        "observed": 100,
+        "http_5xx": 0
+      },
+      "candidate": {
+        "revision": "75bc9649b6",
+        "observed": 100,
+        "http_5xx": 10
+      },
+      "delta_pp": 10,
+      "resolution_pp": 1,
+      "interval_pp": {
+        "low": 3.4878562749526707,
+        "high": 16.119986862302234
+      },
+      "warnings": [
+        "allowance_within_chance"
+      ],
+      "evidence": [
+        {
+          "trace_id": "4bf92f3577b34da6a3ce929d0e0e4736",
+          "http_status": 500
+        }
+      ]
+    }
+  ]
+}
