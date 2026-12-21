@@ -14,6 +14,10 @@ This file lists the notable changes in each release. The format follows [Keep a 
 - Select required or advisory p95 and p99 deadlines in the Rust rollout report example. One Prometheus or ClickHouse snapshot supplies the Markdown report.
 - Collect complete, bounded runs from [mounted container logs](examples/log-poll.md) at a configurable interval with a Rust example.
 
+### Changed
+
+- Limit Prometheus reads to the selected revisions, methods and paths. Long selectors use form POST on the instant query endpoint.
+
 ### Fixed
 
 - Hold the rollout example when a passing comparison omits replies from either revision or includes more spans than replies.
