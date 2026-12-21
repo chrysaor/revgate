@@ -207,3 +207,30 @@ These are known gaps. The tests do not cover them, and the code does not handle 
 - `resolution_pp` and `interval_pp` are `f64` values. A property shows that `interval_pp` agrees with the exact warning when the allowance is more than 10^-9 points from an end. Closer to an end the shown interval can disagree with the warning, which itself is exact.
 - The table of request counts in `docs/usage.md` holds for a candidate with the same rate as the baseline. A test checks each answer and a window of counts above it, 3000 counts at a rate of 0.1% or less and 60 at 5%, not every larger count.
 - Without `--rate-from metrics` or `--live`, a collector that samples traces makes the counts wrong. The journeys cover a sampler that keeps one in ten successful spans, with and without the metrics, and no other sampler. [The design](design.md#production-sampling) explains why.
+
+## Offline reporter distribution
+
+The [companion](../report/README.md) has its own manifest and lockfile. The following measurements used macOS arm64, rustc 1.100.0, cached registry sources, offline Cargo and two empty target directories per package. The baseline is the #128 tree before removing the example from the archive. Each pair follows build order.
+
+| Package | Normal dependencies | Compressed crate (bytes) | Release binary (bytes) | Cold seconds | Peak RSS (bytes) |
+| --- | ---: | ---: | ---: | --- | --- |
+| Before separation | 44 | 339300 | 7282176 | 20.29 / 27.39 | 814858240 / 808419328 |
+| Default | 44 | 322119 | 7282176 | 24.41 / 21.39 | 794099712 / 795607040 |
+| Optional companion | 7 | 21325 | 800656 | 2.40 / 2.36 | 292651008 / 292503552 |
+
+The normal dependency lists and both gate binary sizes match. The old example was already outside the gate executable. Removing the example, its logo and the integration target importing it saved 17181 archive bytes. That test still runs from the checkout. The first default build took longer and the second was faster than the corresponding baseline. The overlapping ranges and unchanged gate sources give no evidence of a repeatable speed change. Installing the companion adds its own binary and build cost.
+
+To repeat, run these commands in the root of each checkout and in `report/` for the companion. Set `bin` to the package name. Count distinct name/version pairs excluding the root. Use a clean checkout, record the archive size from `target/package` and inspect its file list.
+
+```sh
+cargo tree --locked --edges normal --prefix none --format '{p}'
+cargo package --locked --no-verify
+cargo package --locked --list
+for trial in 1 2; do
+  target=$(mktemp -d)
+  CARGO_TARGET_DIR="$target" CARGO_NET_OFFLINE=true /usr/bin/time -l cargo build --release --locked --bin "$bin"
+  wc -c "$target/release/$bin"
+done
+```
+
+Unpack the default crate outside the checkout. Run `cargo install --locked --path . --root "$destination"`, `cargo build --locked --release --lib` and `"$destination/bin/revgate" schema pipeline`. The companion is absent from this tree. In a checkout, run `scripts/check-report.sh` to compare the bundled schema, logo and licenses with their originals, check package exclusions and render the v0.6.0 and v0.7.0 fixtures offline.
