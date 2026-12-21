@@ -215,6 +215,27 @@ impl Run {
             (None, None, _) => None,
             _ => return Err(2),
         };
+        let (blue, green) = self.complete_populations(&current, data, old, capture)?;
+        if capture {
+            if blue.n < p.floor.get() {
+                return Err(3);
+            }
+            return Ok(Outcome::Snapshot(format!(
+                "{}\n{data}",
+                self.header(&current)
+            )));
+        }
+        self.compare_populations(current, blue, green)
+    }
+
+    fn complete_populations(
+        &self,
+        current: &Window,
+        data: &str,
+        old: Option<(&Window, &str)>,
+        capture: bool,
+    ) -> Result<(Side, Side), u8> {
+        let p = &self.p;
         let timed = self.limits.p95.is_some() || self.limits.p99.is_some();
         let mut blue = Side::default();
         let mut green = Side::default();
@@ -222,7 +243,7 @@ impl Run {
         for (w, records, archived) in old
             .map(|(w, s)| (w, s, true))
             .into_iter()
-            .chain([(&current, data, false)])
+            .chain([(current, data, false)])
         {
             if !records.ends_with('\n') {
                 return Err(3);
@@ -271,15 +292,11 @@ impl Run {
                 return Err(3);
             }
         }
-        if capture {
-            if blue.n < p.floor.get() {
-                return Err(3);
-            }
-            return Ok(Outcome::Snapshot(format!(
-                "{}\n{data}",
-                self.header(&current)
-            )));
-        }
+        Ok((blue, green))
+    }
+
+    fn compare_populations(&self, current: Window, blue: Side, green: Side) -> Result<Outcome, u8> {
+        let p = &self.p;
         let obs = Observation {
             baseline: RevisionTally {
                 revision: self.base.clone(),

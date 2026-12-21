@@ -477,3 +477,45 @@ impl FakeImbh {
             .collect()
     }
 }
+
+pub fn assert_query_failure(output: &Output, schema: &Value) -> Value {
+    assert_eq!(output.status.code(), Some(4));
+    let report = json_stdout(output, schema);
+    assert_eq!(report["status"], "query_failed");
+    report
+}
+
+pub fn closed_endpoint() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    format!("http://{}", listener.local_addr().unwrap())
+}
+
+pub fn assert_imbh_error(run: impl FnOnce(&str) -> Output, schema: &Value) {
+    let imbh = FakeImbh::start(|_| (400, r#"{"error":"boom"}"#.to_owned()));
+    let report = assert_query_failure(&run(&imbh.url), schema);
+    let error = report["error"].as_str().unwrap();
+    assert!(error.contains("400") && error.contains("boom"), "{error}");
+    assert_eq!(imbh.request_count(), 1);
+}
+
+pub fn assert_imbh_timeout(run: impl FnOnce(&str) -> Output, schema: &Value) {
+    use std::time::Duration;
+
+    let imbh = FakeImbh::start(|_| {
+        thread::sleep(Duration::from_secs(8));
+        (200, "[]".to_owned())
+    });
+
+    warm_up();
+    let started = Instant::now();
+    let output = run(&imbh.url);
+    let elapsed = started.elapsed();
+
+    assert_query_failure(&output, schema);
+    assert!(elapsed < Duration::from_millis(3800), "took {elapsed:?}");
+    assert!(
+        imbh.first_request_at().elapsed() < Duration::from_secs(3),
+        "the command ran past --timeout 3s after its query"
+    );
+    assert_eq!(imbh.request_count(), 1);
+}

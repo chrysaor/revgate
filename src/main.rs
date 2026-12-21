@@ -73,9 +73,64 @@ fn compare(args: &CompareArgs) -> Report {
             return report::cluster_failed(&error);
         }
     };
+    let timeout = args.timeout.saturating_sub(started.elapsed());
+    let Collected {
+        observations,
+        window,
+        coverage,
+        histograms,
+        unsettled,
+    } = match collect_sample(args, sample, baseline, candidate, timeout) {
+        Ok(result) => result,
+        Err(error) => {
+            eprintln!("revgate: {error}");
+            return report::query_failed(&error);
+        }
+    };
+    let judged = report::compare_samples(
+        observations,
+        args.expected_per_revision,
+        args.max_delta_pp,
+        args.max_p95_increase_pct,
+        revgate::verdict::Policy {
+            incomplete_probes: false,
+            strict: args.strict,
+            ceiling: args.ceiling,
+            both: args.ceiling_scope.as_deref() == Some("both"),
+        },
+        args.percentiles(),
+        histograms,
+    )
+    .with_unsettled(&unsettled)
+    .with_cluster(cluster);
+    if let (Some(window), Some((rate, coverage))) = (window, coverage) {
+        return judged.aligned(rate, coverage).live(window);
+    }
+    match (window, args.rate_from) {
+        (Some(window), _) => judged.counted_by_metrics().live(window),
+        (None, RateFrom::Spans) => judged,
+        (None, RateFrom::Metrics) => judged.counted_by_metrics(),
+    }
+}
+
+struct Collected {
+    observations: Vec<revgate::domain::RouteObservation>,
+    window: Option<revgate::domain::LiveWindow>,
+    coverage: Option<(RateSource, Vec<revgate::domain::Coverage>)>,
+    histograms: Option<Vec<revgate::domain::HistogramPair>>,
+    unsettled: Vec<revgate::domain::Route>,
+}
+
+fn collect_sample(
+    args: &CompareArgs,
+    sample: Sample,
+    baseline: Revision,
+    candidate: Revision,
+    timeout: std::time::Duration,
+) -> Result<Collected, String> {
     let mut coverage = None;
     let mut histograms = None;
-    let timeout = args.timeout.saturating_sub(started.elapsed());
+
     let metrics = || {
         imbh::Client::new(
             &args.store.imbh_url,
@@ -132,38 +187,10 @@ fn compare(args: &CompareArgs) -> Report {
             };
             let polled =
                 if let (Some(base), Some(cand)) = (&args.baseline_pods, &args.candidate_pods) {
-                    let client;
-                    let (source, rate) = if let Some(table) = &args.clickhouse_metrics_table {
-                        client = clickhouse::Client::new(
-                            &args.store.clickhouse_url,
-                            args.store.clickhouse_ca_file.as_ref(),
-                            clickhouse::Table {
-                                database: args.store.clickhouse_database.clone(),
-                                table: table.clone(),
-                            },
-                            args.store.attributes(),
-                            args.store.clickhouse_login.clone(),
-                        );
-                        (Source::Clickhouse(&client), RateSource::Clickhouse)
-                    } else if let Some(endpoint) = &args.prometheus_url {
-                        (Source::Prometheus(endpoint), RateSource::Prometheus)
-                    } else {
-                        return report::query_failed("missing metrics source");
-                    };
-                    histograms = args.percentiles().map(|_| Vec::new());
-                    aligned::read_snapshot(
-                        source,
-                        base,
-                        cand,
-                        &query,
-                        timeout,
-                        args.deadline_ms.zip(args.min_within_pct),
-                        histograms.as_mut(),
-                    )
-                    .map(|result| {
-                        coverage = Some((rate, result.coverage));
-                        result.observations
-                    })
+                    let aligned = read_aligned(args, base, cand, &query, timeout)?;
+                    coverage = Some((aligned.rate, aligned.readout.coverage));
+                    histograms = aligned.histograms;
+                    Ok(aligned.readout.observations)
                 } else {
                     let metrics = metrics();
                     store::poll_live(
@@ -178,38 +205,62 @@ fn compare(args: &CompareArgs) -> Report {
             (polled, Some(window))
         }
     };
-    match polled {
-        Ok(observations) => {
-            let judged = report::compare_samples(
-                observations,
-                args.expected_per_revision,
-                args.max_delta_pp,
-                args.max_p95_increase_pct,
-                revgate::verdict::Policy {
-                    incomplete_probes: false,
-                    strict: args.strict,
-                    ceiling: args.ceiling,
-                    both: args.ceiling_scope.as_deref() == Some("both"),
-                },
-                args.percentiles(),
-                histograms,
-            )
-            .with_unsettled(&unsettled)
-            .with_cluster(cluster);
-            if let (Some(window), Some((rate, coverage))) = (window, coverage) {
-                return judged.aligned(rate, coverage).live(window);
-            }
-            match (window, args.rate_from) {
-                (Some(window), _) => judged.counted_by_metrics().live(window),
-                (None, RateFrom::Spans) => judged,
-                (None, RateFrom::Metrics) => judged.counted_by_metrics(),
-            }
-        }
-        Err(error) => {
-            eprintln!("revgate: {error}");
-            report::query_failed(&error.to_string())
-        }
-    }
+    Ok(Collected {
+        observations: polled.map_err(|e| e.to_string())?,
+        window,
+        coverage,
+        histograms,
+        unsettled,
+    })
+}
+
+struct AlignedSample {
+    rate: RateSource,
+    readout: aligned::Readout,
+    histograms: Option<Vec<revgate::domain::HistogramPair>>,
+}
+
+fn read_aligned(
+    args: &CompareArgs,
+    base: &aligned::Pods,
+    cand: &aligned::Pods,
+    query: &LiveQuery,
+    timeout: std::time::Duration,
+) -> Result<AlignedSample, String> {
+    let client;
+    let (source, rate) = if let Some(table) = &args.clickhouse_metrics_table {
+        client = clickhouse::Client::new(
+            &args.store.clickhouse_url,
+            args.store.clickhouse_ca_file.as_ref(),
+            clickhouse::Table {
+                database: args.store.clickhouse_database.clone(),
+                table: table.clone(),
+            },
+            args.store.attributes(),
+            args.store.clickhouse_login.clone(),
+        );
+        (Source::Clickhouse(&client), RateSource::Clickhouse)
+    } else if let Some(endpoint) = &args.prometheus_url {
+        (Source::Prometheus(endpoint), RateSource::Prometheus)
+    } else {
+        return Err("missing metrics source".into());
+    };
+    let mut histograms = args.percentiles().map(|_| Vec::new());
+    let result = aligned::read_snapshot(
+        source,
+        base,
+        cand,
+        query,
+        timeout,
+        args.deadline_ms.zip(args.min_within_pct),
+        histograms.as_mut(),
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(AlignedSample {
+        rate,
+        readout: result,
+        histograms,
+    })
 }
 
 /// The revisions that `compare` judges, and their ReplicaSets in the Kubernetes mode, which
@@ -334,6 +385,30 @@ fn gate(args: &GateArgs) -> Report {
             return report::query_failed(&error.to_string());
         }
     };
+    apply_gate(
+        args,
+        target,
+        generation,
+        (&baseline, &candidate),
+        judged,
+        tally,
+        || left(10).saturating_sub(store::closing_reserve(args.timeout)),
+    )
+}
+
+#[cfg(feature = "kubernetes")]
+fn apply_gate(
+    args: &GateArgs,
+    target: cluster::Target<'_>,
+    generation: Option<i64>,
+    (baseline, candidate): (
+        &revgate::domain::ClusterRevision,
+        &revgate::domain::ClusterRevision,
+    ),
+    judged: Report,
+    tally: SendTally,
+    remaining: impl FnOnce() -> std::time::Duration,
+) -> Report {
     let action = judged.gate_action();
     let mut run = GateRun {
         action,
@@ -374,7 +449,7 @@ fn gate(args: &GateArgs) -> Report {
         eprintln!("revgate: dry run: would {verb} {rollout}");
         return judged.with_gate(run);
     }
-    let write_time = left(10).saturating_sub(store::closing_reserve(args.timeout));
+    let write_time = remaining();
     match cluster::write_change(target, generation, change, write_time) {
         Ok(()) => {
             run.applied = true;

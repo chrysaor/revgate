@@ -173,12 +173,17 @@ fn pipeline_plan_and_record_boundaries_are_enforced() {
         c.plan[k] = v;
         c.run(&[], &data, 2);
     }
+    fs::write(c.dir.join("archive"), "invalid header\n").unwrap();
     for (run, delta, span) in [("canary-9", 0, 60), ("old", 1, 60), ("old", 0, 59)] {
         c.plan = plan.clone();
         let end = plan["start"].as_u64().unwrap() + delta;
         c.plan["history"] = json!({"run":run,"start":end-span,"end":end});
-        c.run(&[], "", 2);
+        c.run(&["--baseline-file", "archive"], "", 2);
     }
+    let end = plan["start"].as_u64().unwrap();
+    c.plan["history"] = json!({"run":"old","start":end-60,"end":end});
+    c.run(&["--baseline-file", "archive"], "", 3);
+    c.run(&[], "", 2);
     c.plan = plan;
     let extra = " ".repeat(4097);
     for bad in [
