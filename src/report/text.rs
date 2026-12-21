@@ -369,6 +369,7 @@ fn evidence_rows(evidence: &[EvidenceOutput]) -> Vec<Vec<Cell>> {
 /// What the text of one verdict shows: the verdict of a route, its counts, and the values
 /// of the run.
 struct Judged<'a> {
+    deadline: Option<&'a super::DeadlineOutput>,
     coverage: Option<&'a super::CoverageOutput>,
     metrics_settled: Option<bool>,
     policy: Option<&'a super::PolicyOutput>,
@@ -399,7 +400,9 @@ impl Counted {
     fn of(rate_from: Option<RateSource>, shown: bool) -> Self {
         match rate_from {
             None => Self::Spans,
-            Some(RateSource::Prometheus) => Self::Requests { shown: false },
+            Some(RateSource::Prometheus | RateSource::Clickhouse) => {
+                Self::Requests { shown: false }
+            }
             Some(RateSource::Metrics) => Self::Requests { shown },
         }
     }
@@ -447,6 +450,7 @@ fn compare(page: &mut Page, output: &CompareOutput) {
             resolution: output.resolution.as_ref(),
             max_p95_increase_pct: output.max_p95_increase_pct,
             latency: output.latency.as_ref(),
+            deadline: output.deadline.as_deref(),
             coverage: output.coverage.as_deref(),
             policy: output.policy.as_deref(),
             evidence: &output.evidence,
@@ -549,7 +553,7 @@ fn judged(page: &mut Page, output: &Judged<'_>) {
         _ if output.metrics_settled == Some(false) => {
             "metrics did not reach the end of the window".to_owned()
         }
-        _ if output.policy.is_some() => "per-route checks".to_owned(),
+        _ if output.policy.is_some() || output.deadline.is_some() => "per-route checks".to_owned(),
         (status, _, Some(checks)) => latency_summary(status, checks),
         (Status::Regression, _, _) => {
             "the 5xx rate of the candidate rose by more than the allowance".to_owned()
@@ -593,9 +597,33 @@ fn judged(page: &mut Page, output: &Judged<'_>) {
     );
     page.blank();
     let mut facts = Vec::new();
+    if let Some(d) = output.deadline {
+        facts.push(vec![
+            left("deadline"),
+            left(format!(
+                "{}% within {} ms ({:?}), rate {:?}",
+                d.min_within_pct, d.milliseconds, d.status, d.rate_status
+            )),
+        ]);
+        for (side, s) in [("baseline", &d.baseline), ("candidate", &d.candidate)] {
+            facts.push(vec![
+                left(side),
+                left(format!(
+                    "{}/{} {}",
+                    s.within.map_or_else(|| "-".into(), |n| n.to_string()),
+                    s.total,
+                    s.reason
+                )),
+            ]);
+        }
+    }
     if let Some(c) = output.coverage {
         facts.push(vec![
-            left("Prometheus"),
+            left(if c.source == "clickhouse" {
+                "ClickHouse"
+            } else {
+                "Prometheus"
+            }),
             left(format!(
                 "{} ({} baseline pods, {} candidate pods), traces not requested",
                 c.reason, c.baseline_pods, c.candidate_pods
@@ -739,7 +767,11 @@ fn routes(page: &mut Page, output: &RoutesOutput) {
         {
             "some metric windows are incomplete".to_owned()
         }
-        _ if output.routes.iter().any(|r| r.policy.is_some()) => {
+        _ if output
+            .routes
+            .iter()
+            .any(|r| r.policy.is_some() || r.deadline.is_some()) =>
+        {
             format!("combined checks across {total} routes")
         }
         (Status::Regression, false) => format!(
@@ -823,6 +855,7 @@ fn routes(page: &mut Page, output: &RoutesOutput) {
                 resolution: route.resolution.as_ref(),
                 max_p95_increase_pct: output.max_p95_increase_pct,
                 latency: route.latency.as_ref(),
+                deadline: route.deadline.as_deref(),
                 coverage: route.coverage.as_deref(),
                 policy: route.policy.as_deref(),
                 evidence: &route.evidence,
@@ -1384,7 +1417,14 @@ fn compare_next(revisions: &[&RevisionOutput], rerun: &Rerun) -> Vec<Next> {
 fn next(output: &Output, rerun: &Rerun) -> Vec<Next> {
     match output {
         Output::Compare(output) if output.coverage.is_some() => vec![],
-        Output::Routes(output) if output.rate_from == Some(RateSource::Prometheus) => vec![],
+        Output::Routes(output)
+            if matches!(
+                output.rate_from,
+                Some(RateSource::Prometheus | RateSource::Clickhouse)
+            ) =>
+        {
+            vec![]
+        }
         Output::Compare(output) => {
             let doctor =
                 (output.status == Status::Inconclusive).then(|| doctor_next(rerun, route(rerun)));
@@ -1711,6 +1751,72 @@ mod tests {
                         }),
                         "{text}"
                     );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mutation_aligned_deadlines_never_request_traces_or_change_rollouts() {
+        use crate::domain::{Coverage, DeadlineSample, GateAction};
+        for len in [1, 2] {
+            for (source, label) in [
+                (RateSource::Prometheus, "Prometheus"),
+                (RateSource::Clickhouse, "ClickHouse"),
+            ] {
+                for status in [Status::Pass, Status::Regression, Status::Inconclusive] {
+                    let floor = NonZeroU64::new(100).unwrap();
+                    let routes: Vec<_> = ["GET /a", "POST /b"]
+                        .into_iter()
+                        .take(len)
+                        .map(|name| {
+                            let cand = tally(
+                                NEWER,
+                                200,
+                                if status == Status::Regression { 40 } else { 0 },
+                            );
+                            route_verdict(
+                                name,
+                                crate::verdict::judge(
+                                    &tally(OLDER, 200, 2),
+                                    &cand,
+                                    floor,
+                                    "5".parse().unwrap(),
+                                ),
+                                cand,
+                            )
+                        })
+                        .collect();
+                    let coverage = Coverage {
+                        reason: "complete",
+                        baseline_pods: 1,
+                        candidate_pods: 1,
+                        deadline: Some(DeadlineSample {
+                            milliseconds: NonZeroU64::new(2000).unwrap(),
+                            minimum: "99".parse().unwrap(),
+                            baseline: Ok(200),
+                            candidate: if status == Status::Inconclusive {
+                                Err("missing_deadline_bucket")
+                            } else {
+                                Ok(200)
+                            },
+                        }),
+                    };
+                    let output = report::compare(&routes, floor, "5".parse().unwrap(), None)
+                        .aligned(source, vec![coverage; len]);
+                    assert_eq!(output.status, status);
+                    assert_eq!(output.gate_action(), GateAction::Nothing);
+                    let text = render(&output, &rerun(), false);
+                    assert!(text.contains(label), "{text}");
+                    assert!(
+                        text.contains(if len == 1 {
+                            "per-route checks"
+                        } else {
+                            "combined checks across 2 routes"
+                        }),
+                        "{text}"
+                    );
+                    assert!(!text.contains("revgate doctor"), "{text}");
                 }
             }
         }

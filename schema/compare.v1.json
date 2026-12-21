@@ -42,6 +42,7 @@
         "latency": { "$ref": "#/$defs/latency" },
         "regressions": { "$ref": "#/$defs/regressions" },
         "warnings": { "$ref": "#/$defs/warnings" },
+        "deadline": { "$ref": "#/$defs/deadline" },
         "coverage": { "$ref": "#/$defs/coverage" },
         "policy": { "$ref": "#/$defs/policy" },
         "evidence": { "$ref": "#/$defs/evidence" },
@@ -81,6 +82,7 @@
         "candidate": { "$ref": "#/$defs/tally" },
         "max_delta_pp": { "$ref": "#/$defs/max_delta_pp" },
         "max_p95_increase_pct": { "$ref": "#/$defs/max_p95_increase_pct" },
+        "deadline": { "$ref": "#/$defs/deadline" },
         "coverage": { "$ref": "#/$defs/coverage" },
         "policy": { "$ref": "#/$defs/policy" },
         "evidence": { "$ref": "#/$defs/evidence" },
@@ -149,6 +151,7 @@
                   "latency": { "$ref": "#/$defs/latency" },
                   "regressions": { "$ref": "#/$defs/regressions" },
                   "warnings": { "$ref": "#/$defs/warnings" },
+                  "deadline": { "$ref": "#/$defs/deadline" },
                   "coverage": { "$ref": "#/$defs/coverage" },
                   "policy": { "$ref": "#/$defs/policy" },
                   "evidence": { "$ref": "#/$defs/evidence" }
@@ -171,6 +174,7 @@
                   "metrics_settled": { "const": false },
                   "baseline": { "$ref": "#/$defs/tally" },
                   "candidate": { "$ref": "#/$defs/tally" },
+                  "deadline": { "$ref": "#/$defs/deadline" },
                   "coverage": { "$ref": "#/$defs/coverage" },
                   "policy": { "$ref": "#/$defs/policy" },
                   "evidence": { "$ref": "#/$defs/evidence" }
@@ -226,7 +230,7 @@
     },
     "rate_from": {
       "description": "Present when --rate-from metrics counted the requests of each revision from the cumulative histogram http.server.request.duration in the window of the spans of the run. The tallies and expected_per_revision then count requests, and the evidence and the latency still come from the spans. Absent when the spans counted them.",
-      "enum": ["metrics", "prometheus"]
+      "enum": ["metrics", "prometheus", "clickhouse"]
     },
     "gate": {
       "description": "Present only in the report of revgate gate: the action after the verdict, and the test requests that gate sent to the Service before compare. The Deployment changed only when applied is true.",
@@ -363,12 +367,35 @@
       "uniqueItems": true,
       "items": { "enum": ["http_5xx_rate", "p95_latency"] }
     },
+    "deadline_side": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["within", "total", "reason"],
+      "properties": {
+        "within": { "type": ["integer", "null"], "minimum": 0 },
+        "total": { "type": "integer", "minimum": 0 },
+        "reason": { "enum": ["insufficient", "missing_population", "missing_count", "missing_infinite_bucket", "missing_deadline_bucket", "missing_series", "counter_reset", "scrape_gap", "invalid_count", "below_minimum", "meets_minimum"] }
+      }
+    },
+    "deadline": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["milliseconds", "min_within_pct", "baseline", "candidate", "status", "rate_status"],
+      "properties": {
+        "milliseconds": { "type": "integer", "minimum": 1 },
+        "min_within_pct": { "type": "number", "minimum": 0, "maximum": 100 },
+        "status": { "enum": ["pass", "regression", "inconclusive"] },
+        "rate_status": { "enum": ["pass", "regression", "inconclusive"] },
+        "baseline": { "$ref": "#/$defs/deadline_side" },
+        "candidate": { "$ref": "#/$defs/deadline_side" }
+      }
+    },
     "coverage": {
       "type": "object",
       "additionalProperties": false,
       "required": ["source", "traces", "baseline_pods", "candidate_pods", "reason"],
       "properties": {
-        "source": { "const": "prometheus" },
+        "source": { "enum": ["prometheus", "clickhouse"] },
         "traces": { "const": "not_requested" },
         "baseline_pods": { "type": "integer", "minimum": 1 },
         "candidate_pods": { "type": "integer", "minimum": 1 },
@@ -407,7 +434,7 @@
           "then": { "properties": { "status": { "enum": ["inconclusive", "regression"] } } }
         },
         {
-          "if": { "not": { "anyOf": [{ "required": ["metrics_settled"] }, { "required": ["latency"] }, { "required": ["policy"] }] } },
+          "if": { "not": { "anyOf": [{ "required": ["metrics_settled"] }, { "required": ["latency"] }, { "required": ["policy"] }, { "required": ["deadline"] }] } },
           "then": { "properties": { "status": { "enum": ["pass", "regression"] } } }
         },
         {

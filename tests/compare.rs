@@ -2781,6 +2781,17 @@ mod live {
     }
 
     #[test]
+    fn imbh_rejects_either_pod_set_without_an_aligned_source() {
+        let server = FakeImbh::serving(vec![]);
+        for flag in ["--baseline-pods", "--candidate-pods"] {
+            let mut args = live_args(&server.url);
+            args.extend([flag, "a"].map(String::from));
+            refused(&args, "need an aligned metrics source");
+        }
+        assert_eq!(server.request_count(), 0);
+    }
+
+    #[test]
     fn live_ceiling_is_independent_of_delta() {
         let imbh = store(vec![failed_spans(), counts(1)]);
         let mut args = with(live_args(&imbh.url), "--max-delta-pp", "5");
@@ -3004,6 +3015,32 @@ mod live {
             "{message}: {}",
             stderr(&output)
         );
+    }
+
+    #[test]
+    fn imbh_live_rejects_replica_and_deadline_options_before_querying() {
+        let imbh = FakeImbh::serving(vec![]);
+        for flags in [
+            vec!["--baseline-pods", "a"],
+            vec!["--candidate-pods", "b"],
+            vec!["--deadline-ms", "2000", "--min-within-pct", "99"],
+        ] {
+            let mut args = live_args(&imbh.url);
+            args.extend(flags.into_iter().map(String::from));
+            refused(
+                &args,
+                "pod sets and deadlines need an aligned metrics source",
+            );
+        }
+        for (flag, value, required) in [
+            ("--deadline-ms", "2000", "--min-within-pct"),
+            ("--min-within-pct", "99", "--deadline-ms"),
+        ] {
+            let mut args = live_args(&imbh.url);
+            args.extend([flag, value].map(String::from));
+            refused(&args, required);
+        }
+        assert_eq!(imbh.request_count(), 0);
     }
 
     #[test]

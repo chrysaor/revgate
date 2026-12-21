@@ -1,6 +1,7 @@
 //! Compares the HTTP 5xx rate of two Kubernetes Deployment revisions from
 //! OpenTelemetry SERVER spans stored in IMBH or ClickHouse.
 
+pub mod aligned;
 pub mod cli;
 pub mod clickhouse;
 #[cfg(feature = "kubernetes")]

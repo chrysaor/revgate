@@ -1,11 +1,11 @@
 [package]
 name = "revgate"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/chrysaor/revgate"
-description = "Compare HTTP 5xx rates between two Kubernetes Deployment revisions using OpenTelemetry traces stored in IMBH"
+description = "Compare HTTP 5xx rates and response deadlines between Kubernetes Deployment revisions using traces or live metrics"
 readme = "README.md"
 keywords = ["kubernetes", "opentelemetry", "rollout", "cli", "ci"]
 categories = ["command-line-utilities", "development-tools"]

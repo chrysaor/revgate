@@ -202,6 +202,20 @@ class Compare(unittest.TestCase):
         self.assertEqual(self.report(step)["delta_pp"], 10.0)
         self.assert_only_own_commands(step, "regression")
 
+    def test_ceiling_scope_holds_an_unhealthy_baseline(self):
+        data = rows(BASELINE, 100, failing=2) + rows(CANDIDATE, 100)
+        step = self.run_step(Store.serving(data), max_5xx_pct="1", ceiling_scope="both")
+        self.assertEqual(step.code, 3, step.log)
+        self.assertEqual(step.outputs["status"], "inconclusive")
+        self.assertEqual(self.report(step)["policy"]["baseline"], "unhealthy_baseline")
+
+    def test_strict_holds_a_small_sample(self):
+        data = rows(BASELINE, 100) + rows(CANDIDATE, 100)
+        step = self.run_step(Store.serving(data), strict="true")
+        self.assertEqual(step.code, 3, step.log)
+        self.assertEqual(step.outputs["status"], "inconclusive")
+        self.assertEqual(self.report(step)["policy"]["confidence"]["reason"], "unresolved")
+
     def test_an_inconclusive_run_exits_3_without_a_delta(self):
         step = self.run_step(
             Store.serving(rows(BASELINE, 100) + rows(CANDIDATE, 80)), timeout="2s"

@@ -428,7 +428,16 @@ pub struct RevisionTally {
 }
 
 #[derive(Clone, Debug)]
+pub struct DeadlineSample {
+    pub milliseconds: NonZeroU64,
+    pub minimum: Percentage,
+    pub baseline: Result<u64, &'static str>,
+    pub candidate: Result<u64, &'static str>,
+}
+
+#[derive(Clone, Debug)]
 pub struct Coverage {
+    pub deadline: Option<DeadlineSample>,
     pub reason: &'static str,
     pub baseline_pods: usize,
     pub candidate_pods: usize,

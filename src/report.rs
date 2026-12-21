@@ -213,6 +213,8 @@ pub struct CompareOutput {
     policy: Option<Box<PolicyOutput>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     coverage: Option<Box<CoverageOutput>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    deadline: Option<Box<DeadlineOutput>>,
     evidence: Vec<EvidenceOutput>,
     #[serde(skip_serializing_if = "Option::is_none")]
     cluster: Option<Box<ClusterSidesOutput>>,
@@ -222,6 +224,52 @@ pub struct CompareOutput {
     live: Option<LiveOutput>,
     #[serde(skip_serializing_if = "Option::is_none")]
     gate: Option<Box<GateOutput>>,
+}
+
+#[derive(Debug, Serialize)]
+struct DeadlineSide {
+    within: Option<u64>,
+    total: u64,
+    reason: &'static str,
+}
+
+#[derive(Debug, Serialize)]
+struct DeadlineOutput {
+    milliseconds: u64,
+    min_within_pct: f64,
+    baseline: DeadlineSide,
+    candidate: DeadlineSide,
+    status: Status,
+    rate_status: Status,
+}
+
+fn deadline_output(
+    sample: crate::domain::DeadlineSample,
+    b: u64,
+    c: u64,
+    floor: u64,
+    rate: Kind,
+) -> (Kind, Box<DeadlineOutput>) {
+    let result = crate::verdict::judge_deadline(&sample, b, c, floor);
+    (
+        rate.max(result.kind),
+        Box::new(DeadlineOutput {
+            milliseconds: sample.milliseconds.get(),
+            min_within_pct: sample.minimum.value(),
+            baseline: DeadlineSide {
+                within: sample.baseline.ok(),
+                total: b,
+                reason: result.baseline_reason,
+            },
+            candidate: DeadlineSide {
+                within: sample.candidate.ok(),
+                total: c,
+                reason: result.candidate_reason,
+            },
+            status: kind_status(result.kind),
+            rate_status: kind_status(rate),
+        }),
+    )
 }
 
 #[derive(Debug, Serialize)]
@@ -240,6 +288,7 @@ pub enum RateSource {
     /// The cumulative histogram `http.server.request.duration`.
     Metrics,
     Prometheus,
+    Clickhouse,
 }
 
 /// The window of live traffic that `compare --live` judged, as RFC 3339 times in UTC.
@@ -303,6 +352,8 @@ pub struct RouteOutput {
     policy: Option<Box<PolicyOutput>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     coverage: Option<Box<CoverageOutput>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    deadline: Option<Box<DeadlineOutput>>,
     evidence: Vec<EvidenceOutput>,
     #[serde(skip)]
     kind: Kind,
@@ -523,28 +574,76 @@ impl Report {
     }
 
     #[must_use]
-    pub fn prometheus(mut self, coverage: Vec<crate::domain::Coverage>) -> Self {
+    pub fn aligned(mut self, source: RateSource, coverage: Vec<crate::domain::Coverage>) -> Self {
         let mut fields = coverage.into_iter().map(|c| {
-            Box::new(CoverageOutput {
-                source: "prometheus",
-                traces: "not_requested",
-                reason: c.reason,
-                baseline_pods: c.baseline_pods,
-                candidate_pods: c.candidate_pods,
-            })
+            (
+                Box::new(CoverageOutput {
+                    source: match source {
+                        RateSource::Clickhouse => "clickhouse",
+                        RateSource::Prometheus => "prometheus",
+                        RateSource::Metrics => "metrics",
+                    },
+                    traces: "not_requested",
+                    reason: c.reason,
+                    baseline_pods: c.baseline_pods,
+                    candidate_pods: c.candidate_pods,
+                }),
+                c.deadline,
+            )
         });
+        let mismatch = || query_failed("Aligned metric route coverage mismatch");
         match &mut self.output {
             Output::Compare(o) => {
-                o.rate_from = Some(RateSource::Prometheus);
-                o.coverage = fields.next();
-            }
-            Output::Routes(o) => {
-                o.rate_from = Some(RateSource::Prometheus);
-                for r in &mut o.routes {
-                    r.coverage = fields.next();
+                o.rate_from = Some(source);
+                let Some((coverage, sample)) = fields.next() else {
+                    return mismatch();
+                };
+                o.coverage = Some(coverage);
+                if let Some(sample) = sample {
+                    let rate = match o.status {
+                        Status::Pass => Kind::Pass,
+                        Status::Regression => Kind::Regression,
+                        _ => Kind::Inconclusive,
+                    };
+                    let (kind, deadline) = deadline_output(
+                        sample,
+                        o.baseline.observed,
+                        o.candidate.observed,
+                        o.expected_per_revision,
+                        rate,
+                    );
+                    o.status = kind_status(kind);
+                    self.status = o.status;
+                    o.deadline = Some(deadline);
                 }
             }
-            _ => {}
+            Output::Routes(o) => {
+                o.rate_from = Some(source);
+                for r in &mut o.routes {
+                    let Some((coverage, sample)) = fields.next() else {
+                        return mismatch();
+                    };
+                    r.coverage = Some(coverage);
+                    if let Some(sample) = sample {
+                        let (kind, deadline) = deadline_output(
+                            sample,
+                            r.baseline.observed,
+                            r.candidate.observed,
+                            o.expected_per_revision,
+                            r.kind,
+                        );
+                        r.kind = kind;
+                        r.status = kind_status(kind);
+                        r.deadline = Some(deadline);
+                    }
+                }
+                o.status = kind_status(worst(o.routes.iter().map(|r| r.kind)));
+                self.status = o.status;
+            }
+            _ => return mismatch(),
+        }
+        if fields.next().is_some() {
+            return mismatch();
         }
         self
     }
@@ -569,15 +668,22 @@ impl Report {
     /// nothing on any other status.
     pub fn gate_action(&self) -> GateAction {
         let compare_only = match &self.output {
-            Output::Compare(o) => o
-                .policy
-                .as_ref()
-                .is_some_and(|p| p.ceiling_pct.is_some() || p.probes_complete == Some(false)),
-            Output::Routes(o) => o.routes.iter().any(|r| {
-                r.policy
-                    .as_ref()
-                    .is_some_and(|p| p.ceiling_pct.is_some() || p.probes_complete == Some(false))
-            }),
+            Output::Compare(o) => {
+                o.coverage.is_some()
+                    || o.policy.as_ref().is_some_and(|p| {
+                        p.ceiling_pct.is_some() || p.probes_complete == Some(false)
+                    })
+            }
+            Output::Routes(o) => {
+                matches!(
+                    o.rate_from,
+                    Some(RateSource::Prometheus | RateSource::Clickhouse)
+                ) || o.routes.iter().any(|r| {
+                    r.policy.as_ref().is_some_and(|p| {
+                        p.ceiling_pct.is_some() || p.probes_complete == Some(false)
+                    })
+                })
+            }
             _ => false,
         };
         if compare_only {
@@ -780,6 +886,7 @@ fn one_route(
             latency,
             policy: None,
             coverage: None,
+            deadline: None,
             evidence: evidence_output(evidence),
             cluster: None,
             gate: None,
@@ -808,6 +915,7 @@ fn route_output(
         resolution: resolution.map(resolution_output),
         latency: latency_checks(judged),
         coverage: None,
+        deadline: None,
         policy: assessment.map(|a| Box::new(a.into())),
         evidence: evidence_output(&judged.evidence),
         kind,

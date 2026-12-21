@@ -290,10 +290,10 @@ revgate compare --namespace shop --deployment checkout \
 
 - `--live` takes `1s` to `24h` and replaces `--run-id`. `--until` takes an RFC 3339 time with an offset, such as `2026-12-05T10:00:00+09:00`, and must not be in the future. A second run with the same `--until` judges the same window.
 - `--expected-per-revision` is the fewest requests that each revision must have served in the window. A canary with fewer is `inconclusive`, and `compare` does not wait for more, because the window is fixed.
-- `compare` waits until every series has a metric export after the end of the window. A Pod that stopped in the window never exports again, so `compare` judges at `--timeout`. Give it at least two export intervals.
+- `compare` waits until every series has a metric export after the end of the window. If an IMBH series never reaches the end of the window, `metrics_settled: false` blocks promotion at timeout. Give it at least two export intervals.
 - The evidence is the failed candidate spans that started in the window, so a regression still names traces when the collector kept them.
 - The report adds `"rate_from": "metrics"` and `live` with `start` and `end`, and the text adds the line `window`.
-- `--max-p95-increase-pct`, `--store clickhouse`, and `--store tempo` are argument errors with `--live`. `--cluster` picks the revisions of the rollout in progress, as without `--live`.
+- `--live` rejects `--max-p95-increase-pct` and `--store tempo`. For other live sources, see [Prometheus snapshots](#aligned-prometheus-counters) and [ClickHouse snapshots](#aligned-clickhouse-counters). ClickHouse requires an explicit `--clickhouse-metrics-table`. `--cluster` picks the revisions of the rollout in progress, as without `--live`.
 
 [The design](design.md#live-traffic) explains each choice.
 
@@ -633,3 +633,46 @@ http_requests_total{namespace="demo",deployment="checkout",revision="green",pod_
 ```
 
 Replace the sample UIDs with the exact inventory. Optional job and instance labels cannot introduce another series for the same key. With 10,000 each, 5 versus 6 failures passes. Remove the 5xx series for d and coverage.reason becomes missing_series (exit 3). A partial query fails with exit 4. The v1 extension adds rate_from=prometheus and per-route coverage with traces=not_requested. No trace connection is made. Both ceiling and strict checks consume these counts. This source is available only in compare through the CLI. Gate, MCP and the tagged Action do not expose live counters.
+
+## Live deadline buckets
+
+With the aligned counter and histogram mapping, run
+
+```sh
+revgate compare --namespace demo --deployment checkout --route 'GET /checkout' --baseline blue --candidate green --expected-per-revision 1000 --live 15m --until 2026-01-01T00:00:00Z --prometheus-url http://127.0.0.1:9090 --baseline-pods a,b --candidate-pods c,d --max-delta-pp 0.02 --deadline-ms 2000 --min-within-pct 99
+```
+
+The same live window applies to both revisions. With zero errors and 900/900 plus 90/100 the candidate meets the limit. Change the second replica to 89/100 and the deadline field in the v1 response shows the regression (exit 1).
+
+```json
+{"deadline":{"milliseconds":2000,"min_within_pct":99,"baseline":{"within":1000,"total":1000,"reason":"meets_minimum"},"candidate":{"within":989,"total":1000,"reason":"below_minimum"},"status":"regression","rate_status":"pass"}}
+```
+
+Use --deadline-ms and --min-within-pct together in CLI compare. Gate, Action and MCP do not expose this measurement. Treat exit 3, exit 4, other failures and missing output as holds.
+
+## Aligned ClickHouse counters
+
+Supply a table or view in the configured ClickHouse database (default otel) with this schema.
+
+```sql
+CREATE TABLE otel.snapshots
+(
+    ts Int64, namespace String, deployment String, revision String,
+    pod_uid String, method String, route String, status String,
+    metric String, le String, value UInt64
+)
+ENGINE = MergeTree
+ORDER BY (namespace, deployment, revision, method, route, pod_uid, metric, status, le, ts)
+```
+
+Use Unix seconds for ts and cumulative integer values. Export http_requests_total with empty le and both status groups (5xx and other), including zeroes, on the same UTC minute grid as Prometheus. Map method and route separately, for example GET and /checkout. Use an isolated workload namespace, immutable revision labels, a complete Pod UID inventory and a finalized ingestion window. Never copy a stale value to fill a gap. This mapping needs a separate metrics feed or view. The default otel_traces table remains available for tagged runs.
+
+Use a SELECT-only account via REVGATE_CLICKHOUSE_USER and REVGATE_CLICKHOUSE_PASSWORD. Use HTTPS with an optional --clickhouse-ca-file or local loopback HTTP. With populated snapshots, run
+
+```sh
+revgate compare --namespace demo --deployment checkout --route 'GET /checkout' --baseline blue --candidate green --expected-per-revision 10000 --live 15m --until 2026-01-01T00:00:00Z --store clickhouse --clickhouse-url http://127.0.0.1:8123 --clickhouse-metrics-table snapshots --baseline-pods a,b --candidate-pods c,d --max-delta-pp 0.02
+```
+
+Replace the Pod UIDs with the actual sets. A missing 5xx series for d yields missing_series and exit 3. Query errors exit 4. No trace fallback occurs. The absolute ceiling and strict comparison use the same validated counts.
+
+For the same deadline check as Prometheus, include http_request_duration_seconds_count with empty le and http_request_duration_seconds_bucket with le in seconds, including +Inf. Match every request counter by revision, Pod UID, route, method, status and timestamp. Append `--deadline-ms 2000 --min-within-pct 99` to the ClickHouse example. With 10,000 candidate requests, 9,900 within two seconds meets the deadline and 9,899 regresses. A missing two-second bucket holds the deadline verdict. Strict mode and deadlines cannot be combined.

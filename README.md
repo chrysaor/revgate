@@ -57,7 +57,7 @@ The 100-request minimum applies to **each revision on each route**. A 210/90 spl
 | **3** | `inconclusive` | Hold. Check the sample count and availability of latency data. |
 | **Other** | Argument, query, output or cluster error | Hold. Resolve the error before retrying. |
 
-In v0.6.0, statistical warnings do not change the exit code. A pass alone does not establish statistical confidence. [`send`](docs/usage.md#send-the-test-requests) exits with 8 if any request went unanswered.
+Warnings alone do not change the exit code. Use [`--strict`](docs/usage.md#fixed-look-confidence-policy) to hold an unresolved fixed-sample comparison. Add an [absolute 5xx ceiling](docs/usage.md#absolute-http-5xx-ceiling) to catch high error rates even when the difference is small. [`send`](docs/usage.md#send-the-test-requests) exits with 8 if any request went unanswered.
 
 ## Data sources
 
@@ -65,7 +65,7 @@ In v0.6.0, statistical warnings do not change the exit code. A pass alone does n
 | --- | --- |
 | [IMBH](docs/usage.md#compare-two-revisions), [ClickHouse](docs/usage.md#read-the-spans-from-clickhouse) or [Grafana Tempo](docs/usage.md#read-the-spans-from-tempo) | Compare traces from a test run. Use [`doctor`](docs/usage.md#check-what-your-app-records) to check span attributes. |
 | [IMBH metrics](docs/usage.md#count-the-requests-from-metrics) | Count requests from histograms when traces are sampled. Keep spans for evidence and p95. |
-| [Live traffic](docs/usage.md#judge-live-traffic) | Use `--live 10m` with IMBH to compare a canary over a fixed window without sending probes. |
+| [Live traffic](docs/usage.md#judge-live-traffic) | Compare a fixed window with IMBH, [Prometheus](docs/usage.md#aligned-prometheus-counters) or [ClickHouse](docs/usage.md#aligned-clickhouse-counters). The latter two require aligned counters and can check [response deadlines](docs/usage.md#live-deadline-buckets). |
 
 ## Automate a rollout
 
