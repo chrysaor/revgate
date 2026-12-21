@@ -20,3 +20,9 @@ To exercise a regression, change the second green response from 200 to 503. For 
 - The example emits its own versioned JSON summary. Exit 0 means a complete pass for this run, 1 a regression, 2 a configuration error, 3 insufficient or invalid evidence and 5 an output failure. Replaying the same run produces the same verdict. Only use it for the matching deployment and run. This interface cannot authenticate the producer, establish freshness independently or infer missing traffic from arbitrary access logs.
 
 Run `cargo test --locked --example pipeline` for the synthetic checks.
+
+## Check the setup
+
+Run `time sh scripts/quickstart.sh` from a fresh checkout. The target is under five minutes to reproduce all four outcomes, including the first build. CI checks the JSON and individual exit codes on Linux and macOS. The tiny sample exercises control flow only.
+
+After two weeks of use, you can [share feedback](https://github.com/chrysaor/revgate/issues/112) about time to first verdict, whether you used the tool for another rollout, and any setup friction. Omit credentials and production details. The example sends no telemetry.
