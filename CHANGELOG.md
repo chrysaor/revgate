@@ -6,6 +6,8 @@ This file lists the notable changes in each release. The format follows [Keep a 
 
 ### Added
 
+- Compare [live p95 and p99 ranges](docs/usage.md#compare-live-percentiles) on Prometheus and ClickHouse. Required checks hold when the histogram cannot resolve the limit.
+
 - Select [required or report-only p95 and p99 comparisons](docs/usage.md#select-tagged-percentiles) on tagged runs. Required checks hold on incomplete populations or insufficient non-5xx durations.
 
 - Try four deterministic pipeline outcomes with `sh scripts/quickstart.sh` from a source checkout.

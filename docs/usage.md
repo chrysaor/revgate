@@ -264,7 +264,7 @@ Print the JSON Schema of the output with `revgate schema compare`. The same sche
 
 ## Select tagged percentiles
 
-In a source build after 0.7.0, add one option per percentile to `compare --run-id`. Omit a percentile to skip it. These checks use spans and do not accept `--live` or `--rate-from metrics`.
+In a source build after 0.7.0, add one option per percentile to `compare --run-id`. Omit a percentile to skip it. Tagged comparisons use spans and reject `--rate-from metrics`. For `--live`, see [Compare live percentiles](#compare-live-percentiles).
 
 | Percentile | Required | Report only | Minimum non-5xx spans per side and route |
 | --- | --- | --- | --- |
@@ -655,6 +655,20 @@ http_requests_total{namespace="demo",deployment="checkout",revision="green",pod_
 
 Replace the sample UIDs with the exact inventory. Optional job and instance labels cannot introduce another series for the same key. With 10,000 each, 5 versus 6 failures passes. Remove the 5xx series for d and coverage.reason becomes missing_series (exit 3). A partial query fails with exit 4. The v1 extension adds rate_from=prometheus and per-route coverage with traces=not_requested. No trace connection is made. Both ceiling and strict checks consume these counts. This source is available only in compare through the CLI. Gate, MCP and the tagged Action do not expose live counters.
 
+## Compare live percentiles
+
+In a source build after 0.7.0, append these options to the [Prometheus](#aligned-prometheus-counters) or [ClickHouse](#aligned-clickhouse-counters) command to require p95 and monitor p99.
+
+```sh
+--require-p95-increase-pct 10 --report-p99-increase-pct 20
+```
+
+Use `--max-p99-increase-pct 20` to make p99 required or `--report-p95-increase-pct 10` to make p95 advisory. Omit either check to skip it. The legacy `--max-p95-increase-pct` remains specific to tagged spans. An optional [deadline](#live-deadline-buckets) shares the same read.
+
+Supply the request counters and classic histogram series below with identical bucket boundaries across Pods, revisions and status groups for each route. Include at least one finite boundary and `+Inf`. Choose narrow buckets near expected latencies. The request floor applies per revision and route. Each percentile also needs at least 72 (p95) or 368 (p99) non-5xx responses on each side.
+
+Read `policy.percentiles`. Bounds are conservative and expressed in milliseconds. With baseline bounds [100, 101] and a 10% limit, candidate bounds [109, 110] pass, [110, 111] hold and [112, 120] regress. The signed change range is `increase_bounds_pct`. An undefined endpoint is null. Exact durations and exact percentage change remain null. A rank in the infinite bucket, missing data or unresolved bounds cannot pass a required check. Malformed responses fail the query even for advisory checks.
+
 ## Live deadline buckets
 
 With the aligned counter and histogram mapping, run
@@ -689,7 +703,7 @@ Use one immutable, fully ingested snapshot with identical routes, Pod UIDs, revi
 | More moderately slow requests | 949 | 990 | Block on p95 |
 | Missing 250 ms bucket | Unknown | 990 | Hold |
 
-These are examples, not confidence guarantees. The live histogram counts all responses, including 5xx. [Tagged p95](#judge-the-p95-latency) excludes 5xx. A fast failed request can improve the live latency distribution, so always evaluate errors too. See [how to choose rollout metrics](rollout-metrics.md).
+These are examples, not confidence guarantees. The fixed deadline counts all responses, including 5xx. Relative percentile checks exclude 5xx. [Tagged p95](#judge-the-p95-latency) excludes 5xx. A fast failed request can improve the live latency distribution, so always evaluate errors too. See [how to choose rollout metrics](rollout-metrics.md).
 
 ## Aligned ClickHouse counters
 

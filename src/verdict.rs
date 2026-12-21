@@ -134,6 +134,7 @@ pub struct Policy {
 
 #[derive(Debug, Clone)]
 pub struct Assessment {
+    pub rate_kind: Kind,
     pub percentiles: Vec<PercentileCheck>,
     pub incomplete_probes: bool,
     pub kind: Kind,
@@ -204,15 +205,112 @@ pub struct PercentileCheck {
     pub percentile: u8,
     pub required: bool,
     pub limit: MaxP95IncreasePct,
-    pub baseline_count: usize,
-    pub candidate_count: usize,
+    pub baseline_count: u64,
+    pub candidate_count: u64,
+    pub baseline_bounds_ms: Option<[u64; 2]>,
+    pub candidate_bounds_ms: Option<[u64; 2]>,
     pub baseline_ns: Option<u64>,
     pub candidate_ns: Option<u64>,
     pub kind: Kind,
     pub reason: &'static str,
 }
 
+fn bucket_bounds(
+    histogram: &crate::domain::Histogram,
+    count: u64,
+    percentile: u8,
+) -> Option<[u64; 2]> {
+    let rank = (u128::from(count) * u128::from(percentile)).div_ceil(100);
+    let mut lower = 0;
+    for (&upper, &cumulative) in histogram {
+        if u128::from(cumulative) >= rank {
+            return (upper != u64::MAX).then_some([lower, upper]);
+        }
+        lower = upper;
+    }
+    None
+}
+
 impl Percentiles {
+    fn limits(self) -> impl Iterator<Item = (u8, usize, MaxP95IncreasePct, bool)> {
+        [(95, P95_SPANS, self.p95), (99, 368, self.p99)]
+            .into_iter()
+            .filter_map(|(p, f, selected)| {
+                selected.map(|(limit, required)| (p, f, limit, required))
+            })
+    }
+
+    pub fn live(
+        self,
+        obs: &crate::domain::Observation,
+        expected: NonZeroU64,
+        pair: &crate::domain::HistogramPair,
+    ) -> Vec<PercentileCheck> {
+        let baseline_count = obs.baseline.observed - obs.baseline.http_5xx;
+        let candidate_count = obs.candidate.observed - obs.candidate.http_5xx;
+        self.limits()
+            .map(|(percentile, floor, limit, required)| {
+                let mut result = PercentileCheck {
+                    percentile,
+                    required,
+                    limit,
+                    baseline_count,
+                    candidate_count,
+                    baseline_ns: None,
+                    candidate_ns: None,
+                    baseline_bounds_ms: None,
+                    candidate_bounds_ms: None,
+                    kind: Kind::Inconclusive,
+                    reason: "insufficient_samples",
+                };
+                let (base, cand) = match pair {
+                    Ok(pair) => pair,
+                    Err(reason) => {
+                        result.reason = reason;
+                        return result;
+                    }
+                };
+                if base.get(&u64::MAX) != Some(&baseline_count)
+                    || cand.get(&u64::MAX) != Some(&candidate_count)
+                {
+                    result.reason = "incomplete_population";
+                    return result;
+                }
+                if !obs.is_sufficient(expected)
+                    || baseline_count.min(candidate_count) < floor as u64
+                {
+                    return result;
+                }
+                result.baseline_bounds_ms = bucket_bounds(base, baseline_count, percentile);
+                result.candidate_bounds_ms = bucket_bounds(cand, candidate_count, percentile);
+                (result.kind, result.reason) =
+                    match (result.baseline_bounds_ms, result.candidate_bounds_ms) {
+                        (Some([lo, hi]), Some([low, high])) => {
+                            if !exceeds(lo, high, limit) {
+                                (
+                                    Kind::Pass,
+                                    if hi == 0 { "both_zero" } else { "within_limit" },
+                                )
+                            } else if exceeds(hi, low, limit) {
+                                (
+                                    Kind::Regression,
+                                    if hi == 0 {
+                                        "zero_baseline"
+                                    } else {
+                                        "above_limit"
+                                    },
+                                )
+                            } else {
+                                (Kind::Inconclusive, "ambiguous_bounds")
+                            }
+                        }
+                        _ => (Kind::Inconclusive, "unbounded_tail"),
+                    };
+                result
+            })
+            .collect()
+    }
+
     pub fn evaluate(
         self,
         obs: &crate::domain::Observation,
@@ -225,10 +323,8 @@ impl Percentiles {
         let complete = |t: &RevisionTally, count: usize| {
             t.observed == expected.get() && t.observed.checked_sub(t.http_5xx) == Some(count as u64)
         };
-        [(95, P95_SPANS, self.p95), (99, 368, self.p99)]
-            .into_iter()
-            .filter_map(|(percentile, floor, selected)| {
-                let (limit, required) = selected?;
+        self.limits()
+            .map(|(percentile, floor, limit, required)| {
                 let baseline_ns = nearest_rank(b, percentile);
                 let candidate_ns = nearest_rank(c, percentile);
                 let (kind, reason) = match (baseline_ns, candidate_ns) {
@@ -260,17 +356,19 @@ impl Percentiles {
                     }
                     _ => (Kind::Inconclusive, "insufficient_samples"),
                 };
-                Some(PercentileCheck {
+                PercentileCheck {
                     percentile,
                     required,
                     limit,
-                    baseline_count,
-                    candidate_count,
+                    baseline_count: baseline_count as u64,
+                    candidate_count: candidate_count as u64,
+                    baseline_bounds_ms: None,
+                    candidate_bounds_ms: None,
                     baseline_ns,
                     candidate_ns,
                     kind,
                     reason,
-                })
+                }
             })
             .collect()
     }
@@ -364,10 +462,12 @@ impl Policy {
         if self.incomplete_probes {
             kind = kind.max(Kind::Inconclusive);
         }
+        let rate_kind = kind;
         kind = kind.max(worst(
             percentiles.iter().filter(|p| p.required).map(|p| p.kind),
         ));
         Some(Assessment {
+            rate_kind,
             percentiles,
             incomplete_probes: self.incomplete_probes,
             confidence,

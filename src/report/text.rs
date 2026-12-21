@@ -637,19 +637,31 @@ fn judged(page: &mut Page, output: &Judged<'_>) {
             } else {
                 "report only"
             };
-            let ns = |value: Option<u64>| {
-                value.map_or_else(|| "unknown".to_owned(), |v| format!("{v} ns"))
+            let duration = |value: Option<u64>, bounds: Option<[u64; 2]>| {
+                if let Some([lo, hi]) = bounds {
+                    format!("[{lo}, {hi}] ms")
+                } else {
+                    value.map_or_else(|| "unknown".to_owned(), |v| format!("{v} ns"))
+                }
             };
             let change = check
                 .increase_pct
                 .map_or_else(|| "undefined".to_owned(), |v| format!("{v:+.3}%"));
+            let change = if let Some([a, b]) = check.increase_bounds_pct {
+                let pct = |v: Option<f64>| {
+                    v.map_or_else(|| "undefined".to_owned(), |x| format!("{x:+.3}%"))
+                };
+                format!("{} to {}", pct(a), pct(b))
+            } else {
+                change
+            };
             facts.push(vec![
                 left(format!("p{} {mode}", check.percentile)),
                 left(format!(
                     "{:?} {} to {} ({change}, limit {}%, n={}/{}, {})",
                     check.status,
-                    ns(check.baseline_ns),
-                    ns(check.candidate_ns),
+                    duration(check.baseline_ns, check.baseline_bounds_ms),
+                    duration(check.candidate_ns, check.candidate_bounds_ms),
                     check.max_increase_pct,
                     check.baseline_count,
                     check.candidate_count,

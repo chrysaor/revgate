@@ -402,6 +402,10 @@
         "reason": { "enum": ["complete", "missing_series", "empty_denominator", "scrape_gap", "counter_reset"] }
       }
     },
+    "latency_bounds_ms": {
+      "type": "array", "minItems": 2, "maxItems": 2,
+      "items": { "type": "integer", "minimum": 0 }
+    },
     "policy": {
       "type": "object",
       "additionalProperties": false,
@@ -416,10 +420,13 @@
               "percentile": { "enum": [95, 99] },
               "required": { "type": "boolean" },
               "status": { "enum": ["pass", "regression", "inconclusive"] },
-              "reason": { "enum": ["incomplete_population", "insufficient_samples", "zero_baseline", "both_zero", "above_limit", "within_limit"] },
+              "reason": { "enum": ["missing_population", "missing_count", "missing_infinite_bucket", "missing_series", "counter_reset", "scrape_gap", "incompatible_buckets", "ambiguous_bounds", "unbounded_tail", "incomplete_population", "insufficient_samples", "zero_baseline", "both_zero", "above_limit", "within_limit"] },
               "max_increase_pct": { "type": "number", "minimum": 0 },
               "baseline_count": { "type": "integer", "minimum": 0 },
               "candidate_count": { "type": "integer", "minimum": 0 },
+              "baseline_bounds_ms": { "$ref": "#/$defs/latency_bounds_ms" },
+              "candidate_bounds_ms": { "$ref": "#/$defs/latency_bounds_ms" },
+              "increase_bounds_pct": { "type": "array", "minItems": 2, "maxItems": 2, "items": { "type": ["number", "null"] } },
               "baseline_ns": { "type": ["integer", "null"], "minimum": 0 },
               "candidate_ns": { "type": ["integer", "null"], "minimum": 0 },
               "increase_pct": { "type": ["number", "null"] }

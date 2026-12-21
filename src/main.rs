@@ -74,6 +74,7 @@ fn compare(args: &CompareArgs) -> Report {
         }
     };
     let mut coverage = None;
+    let mut histograms = None;
     let timeout = args.timeout.saturating_sub(started.elapsed());
     let metrics = || {
         imbh::Client::new(
@@ -149,13 +150,15 @@ fn compare(args: &CompareArgs) -> Report {
                     } else {
                         return report::query_failed("missing metrics source");
                     };
-                    aligned::read(
+                    histograms = args.percentiles().map(|_| Vec::new());
+                    aligned::read_snapshot(
                         source,
                         base,
                         cand,
                         &query,
                         timeout,
                         args.deadline_ms.zip(args.min_within_pct),
+                        histograms.as_mut(),
                     )
                     .map(|result| {
                         coverage = Some((rate, result.coverage));
@@ -177,7 +180,7 @@ fn compare(args: &CompareArgs) -> Report {
     };
     match polled {
         Ok(observations) => {
-            let judged = report::compare_observations(
+            let judged = report::compare_samples(
                 observations,
                 args.expected_per_revision,
                 args.max_delta_pp,
@@ -189,6 +192,7 @@ fn compare(args: &CompareArgs) -> Report {
                     both: args.ceiling_scope.as_deref() == Some("both"),
                 },
                 args.percentiles(),
+                histograms,
             )
             .with_unsettled(&unsettled)
             .with_cluster(cluster);
