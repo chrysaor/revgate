@@ -3,10 +3,13 @@ use revgate::cli::{self, Cli, Command, CompareArgs, Sample};
 use revgate::clickhouse;
 use revgate::store::LiveQuery;
 use revgate::verdict::{Kind, Policy, judge_deadline, judge_routes};
+#[path = "rollout_report/view.rs"]
+mod view;
 use serde::Deserialize;
 use std::io::Write;
 use std::num::NonZeroU64;
 use std::process::ExitCode;
+use view::{Report, Row};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -49,6 +52,11 @@ fn label(s: &str) -> String {
 }
 
 pub fn evaluate(args: &CompareArgs, plan: &str) -> Result<(u8, String), &'static str> {
+    let report = collect(args, plan)?;
+    Ok((report.code, report.markdown()))
+}
+
+pub fn collect(args: &CompareArgs, plan: &str) -> Result<Report, &'static str> {
     let plan: Plan = serde_json::from_str(plan).map_err(|_| "invalid rollout policy")?;
     let selected = [("95", plan.p95), ("99", plan.p99)];
     let mut checks = vec![];
@@ -106,23 +114,38 @@ pub fn evaluate(args: &CompareArgs, plan: &str) -> Result<(u8, String), &'static
         strict: false,
         incomplete_probes: false,
     };
-    let mut body = format!(
-        "{} / {} · {} → {}\n\n{name} · {} to {} · minimum {floor} requests per revision and route · 5xx delta ≤ {} pp\n\n",
-        label(q.namespace.as_str()),
-        label(q.deployment.as_str()),
-        label(q.baseline.as_str()),
-        label(q.candidate.as_str()),
-        window.start(),
-        window.end(),
-        margin.nearest_f64()
-    );
-    if let Some(limit) = args.ceiling {
-        body.push_str(&format!(
-            "5xx ceiling {}% ({})\n\n",
-            limit.value(),
-            if policy.both { "both" } else { "candidate" }
-        ));
-    }
+    let mut report = Report {
+        code: 4,
+        status: "Query failed",
+        service: format!("{} / {}", q.namespace.as_str(), q.deployment.as_str()),
+        baseline: q.baseline.to_string(),
+        candidate: q.candidate.to_string(),
+        source: name,
+        window: format!("{} to {}", window.start(), window.end()),
+        floor: floor.get(),
+        margin: margin.nearest_f64(),
+        ceiling: args.ceiling.map(|value| {
+            format!(
+                "{}% ({})",
+                value.value(),
+                if policy.both { "both" } else { "candidate" }
+            )
+        }),
+        objectives: checks
+            .iter()
+            .zip(&limits)
+            .map(|((pct, mode), (ms, _))| {
+                format!(
+                    "p{pct} ≤ {ms} ms · {}",
+                    match mode {
+                        Mode::Required => "required",
+                        Mode::Report => "report",
+                    }
+                )
+            })
+            .collect(),
+        rows: vec![],
+    };
     let Ok(results) = aligned::read_many(
         source,
         args.baseline_pods.as_ref().ok_or("missing baseline pods")?,
@@ -133,12 +156,8 @@ pub fn evaluate(args: &CompareArgs, plan: &str) -> Result<(u8, String), &'static
         args.timeout,
         &limits,
     ) else {
-        return Ok((
-            4,
-            format!("# Rollout · Query failed\n\n{body}Hold promotion. No validated snapshot.\n"),
-        ));
+        return Ok(report);
     };
-    body.push_str("| Route | Check | Mode | Baseline | Candidate | Outcome | Evidence |\n|---|---|---|---:|---:|---|---|\n");
     if results.len() != checks.len() || results.is_empty() {
         return Err("incomplete objective set");
     }
@@ -154,7 +173,16 @@ pub fn evaluate(args: &CompareArgs, plan: &str) -> Result<(u8, String), &'static
             .into_iter()
             .zip(data.coverage)
         {
-            let route = label(r.route.as_str());
+            let raw = r.route.as_str();
+            let route = if raw.contains("://") || raw.contains('@') {
+                "[redacted route]"
+            } else {
+                raw.split(['?', '#']).next().unwrap_or("")
+            };
+            let coverage = format!(
+                "{} · {} / {} Pods",
+                c.reason, c.baseline_pods, c.candidate_pods
+            );
             let b = &r.baseline;
             let a = &r.candidate;
             if index == 0 {
@@ -168,10 +196,16 @@ pub fn evaluate(args: &CompareArgs, plan: &str) -> Result<(u8, String), &'static
                     || c.reason.to_owned(),
                     |v| format!("{} / {} / {}", c.reason, v.baseline, v.candidate),
                 );
-                body.push_str(&format!(
-                    "| {route} | 5xx | required | {}/{} | {}/{} | {rate:?} | {reason} |\n",
-                    b.http_5xx, b.observed, a.http_5xx, a.observed
-                ));
+                report.rows.push(Row {
+                    route: route.into(),
+                    check: "5xx".into(),
+                    mode: "required",
+                    baseline: format!("{}/{}", b.http_5xx, b.observed),
+                    candidate: format!("{}/{}", a.http_5xx, a.observed),
+                    outcome: format!("{rate:?}"),
+                    reason,
+                    coverage: coverage.clone(),
+                });
             }
             let sample = c.deadline.ok_or("missing objective")?;
             let v = judge_deadline(&sample, b.observed, a.observed, floor.get());
@@ -185,15 +219,16 @@ pub fn evaluate(args: &CompareArgs, plan: &str) -> Result<(u8, String), &'static
             let fraction = |n: Result<u64, &str>, total: u64| {
                 n.map_or_else(|_| "unknown".to_owned(), |x| format!("{x}/{total}"))
             };
-            body.push_str(&format!(
-                "| {route} | p{pct} ≤ {} ms | {role} | {} | {} | {:?} | {} / {} |\n",
-                sample.milliseconds,
-                fraction(sample.baseline, b.observed),
-                fraction(sample.candidate, a.observed),
-                v.kind,
-                v.baseline_reason,
-                v.candidate_reason
-            ));
+            report.rows.push(Row {
+                route: route.into(),
+                check: format!("p{pct} ≤ {} ms", sample.milliseconds),
+                mode: role,
+                baseline: fraction(sample.baseline, b.observed),
+                candidate: fraction(sample.candidate, a.observed),
+                outcome: format!("{:?}", v.kind),
+                reason: format!("{} / {}", v.baseline_reason, v.candidate_reason),
+                coverage,
+            });
         }
     }
     let code = match overall {
@@ -201,27 +236,107 @@ pub fn evaluate(args: &CompareArgs, plan: &str) -> Result<(u8, String), &'static
         Kind::Regression => 1,
         Kind::Inconclusive => 3,
     };
-    Ok((code, format!("# Rollout · {overall:?}\n\n{body}")))
+    report.code = code;
+    report.status = match overall {
+        Kind::Pass => "Pass",
+        Kind::Regression => "Regression",
+        Kind::Inconclusive => "Inconclusive",
+    };
+    Ok(report)
 }
 
-fn main() -> ExitCode {
+struct Destination {
+    dir: std::path::PathBuf,
+    _lock: std::fs::File,
+}
+impl Destination {
+    fn start(dir: std::path::PathBuf) -> std::io::Result<Self> {
+        let lock = std::fs::File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join(".revgate.lock"))?;
+        lock.try_lock()?;
+        let dest = Self { dir, _lock: lock };
+        dest.publish("<!doctype html><html lang=en><meta charset=utf-8><title>RevGate · Hold</title><h1>Hold promotion</h1><p>No completed report for this invocation.</p></html>")?;
+        Ok(dest)
+    }
+    fn publish(&self, html: &str) -> std::io::Result<()> {
+        let staging = self
+            .dir
+            .join(format!(".rollout-{}.tmp", std::process::id()));
+        let mut file = std::fs::File::create_new(&staging)?;
+        let result = (|| {
+            file.write_all(html.as_bytes())?;
+            file.sync_all()?;
+            drop(file);
+            std::fs::rename(&staging, self.dir.join("rollout.html"))
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(staging);
+        }
+        result
+    }
+}
+fn run() -> std::io::Result<u8> {
+    let dest = std::env::var_os("REVGATE_REPORT_DIR")
+        .map(|path| Destination::start(path.into()))
+        .transpose()?;
     let Command::Compare(args) = Cli::parse_args().command else {
-        return ExitCode::from(2);
+        return Ok(2);
+    };
+    let json = match std::env::var("REVGATE_REPORT_FORMAT") {
+        Ok(format) if format == "json" => true,
+        Ok(format) if format == "markdown" => false,
+        Err(std::env::VarError::NotPresent) => false,
+        _ => {
+            eprintln!("REVGATE_REPORT_FORMAT must be json or markdown");
+            return Ok(2);
+        }
     };
     let result = std::env::var("REVGATE_OBJECTIVES")
         .map_err(|_| "set REVGATE_OBJECTIVES")
-        .and_then(|plan| evaluate(&args, &plan));
-    match result {
-        Ok((code, body)) => {
-            if std::io::stdout().lock().write_all(body.as_bytes()).is_ok() {
-                ExitCode::from(code)
-            } else {
-                ExitCode::from(5)
-            }
-        }
+        .and_then(|plan| collect(&args, &plan));
+    let report = match result {
+        Ok(report) => report,
         Err(message) => {
             eprintln!("{message}");
-            ExitCode::from(2)
+            return Ok(2);
         }
+    };
+    let body = if json {
+        serde_json::to_string(&report)? + "\n"
+    } else {
+        report.markdown()
+    };
+    let mut stdout = std::io::stdout().lock();
+    stdout.write_all(body.as_bytes())?;
+    stdout.flush()?;
+    if let Some(d) = dest {
+        d.publish(&report.html())?;
     }
+    Ok(report.code)
+}
+fn main() -> ExitCode {
+    ExitCode::from(run().unwrap_or_else(|_| {
+        eprintln!("Report output failed. Hold promotion.");
+        5
+    }))
+}
+
+#[test]
+fn replace_prior_pass_before_parsing() -> std::io::Result<()> {
+    let dir = std::env::temp_dir().join(format!("revgate-report-{}", std::process::id()));
+    std::fs::create_dir(&dir)?;
+    let path = dir.join("rollout.html");
+    std::fs::write(&path, "Pass")?;
+    let dest = Destination::start(dir.clone())?;
+    assert!(std::fs::read_to_string(&path)?.contains("Hold promotion"));
+    assert!(Destination::start(dir.clone()).is_err());
+    dest.publish("Regression")?;
+    assert_eq!(std::fs::read_to_string(&path)?, "Regression");
+    drop(dest);
+    std::fs::remove_file(path)?;
+    std::fs::remove_file(dir.join(".revgate.lock"))?;
+    std::fs::remove_dir(dir)
 }

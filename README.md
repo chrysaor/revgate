@@ -15,6 +15,16 @@ Each square is one request in a [kind test](docs/testing.md). The candidate retu
 
 ## Quick start
 
+**Try four local outcomes.** With Rust 1.95 or later and a POSIX shell, run this from a source checkout. The first build downloads dependencies. No database, cloud account or cluster is needed.
+
+```sh
+sh scripts/quickstart.sh
+```
+
+The [pipeline example](examples/pipeline/README.md) prints four JSON reports. A complete run passes (0). One new 503 causes a regression (1). Raising the minimum above the sample count or interrupting the stream holds promotion (3). The demo itself exits 0 when all four outcomes match. Never use its exit code to promote a deployment.
+
+### Install the CLI
+
 Install with Rust 1.95 or later, or [download a binary](https://github.com/chrysaor/revgate/releases).
 
 ```sh

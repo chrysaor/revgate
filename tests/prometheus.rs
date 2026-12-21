@@ -770,7 +770,39 @@ fn evaluate_plan(rows: Vec<Value>, ch: bool, plan: &str, floor: u64) -> (u8, Str
         unreachable!()
     };
     args.expected_per_revision = floor.try_into().unwrap();
-    let out = rollout_report::evaluate(&args, plan).unwrap();
+    let snapshot = rollout_report::collect(&args, plan).unwrap();
+    let html = snapshot.html();
+    let json = serde_json::to_value(&snapshot).unwrap();
+    let out = (snapshot.code, snapshot.markdown());
+    let golden = match snapshot.code {
+        0 => "<h1>Pass</h1><p>All required checks passed. Review advisory results separately.</p>",
+        1 => "<h1>Regression</h1><p>Block promotion. A required check regressed.</p><ul>",
+        3 => "<h1>Inconclusive</h1><p>Hold promotion. Required evidence is incomplete.</p><ul>",
+        _ => unreachable!(),
+    };
+    assert!(html.contains(golden));
+    assert_eq!(html.matches("<tr><td").count(), snapshot.rows.len());
+    assert!(html.starts_with("<!doctype html>"));
+    assert!(html.contains(&format!("<h1>{}</h1>", json["status"].as_str().unwrap())));
+    assert!(html.contains(if ch { "ClickHouse" } else { "Prometheus" }));
+    assert!(html.contains("default-src 'none'"));
+    assert!(!html.contains("redaction-sentinel"));
+    for row in json["rows"].as_array().unwrap() {
+        for field in ["candidate", "baseline", "reason", "outcome", "mode"] {
+            assert!(html.contains(row[field].as_str().unwrap()), "{field}");
+        }
+    }
+    for tag in [
+        "<script",
+        "<link",
+        "<iframe",
+        "<img",
+        "http://127.",
+        "https://",
+        "url(",
+    ] {
+        assert!(!html.contains(tag));
+    }
     assert_eq!(server.request_count(), 1);
     out
 }
