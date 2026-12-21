@@ -17,6 +17,7 @@ This file lists the notable changes in each release. The format follows [Keep a 
 ### Changed
 
 - Limit Prometheus reads to the selected revisions, methods and paths. Long selectors use form POST on the instant query endpoint.
+- The GitHub Action now installs revgate 0.7.0 by default and keeps the checksums for earlier versions.
 
 ### Fixed
 
