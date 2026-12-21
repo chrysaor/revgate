@@ -327,6 +327,15 @@ def default_version():
 
 
 class Install(unittest.TestCase):
+    def test_default_supports_policy_flags_and_keeps_older_pins(self):
+        self.assertGreaterEqual(tuple(map(int, default_version().split("."))), (0, 7, 0))
+        with open(INSTALL, encoding="utf-8") as installer:
+            pins = installer.read()
+        for target in TARGETS.values():
+            for version in ("0.6.0", "0.7.0"):
+                prefix = re.escape(f'"{version} {target}") pinned=')
+                self.assertEqual(len(re.findall(prefix + r"[0-9a-f]{64} ;;", pins)), 1)
+
     def run_install(
         self, version, sha256="", binary="", platform=("Darwin", "arm64"), releases=None, prepare=None
     ):

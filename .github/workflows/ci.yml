@@ -144,6 +144,24 @@ jobs:
           candidate: ${{ steps.runs.outputs.pass-candidate }}
           expected-per-revision: 100
           timeout: 60s
+      - id: strict
+        continue-on-error: true
+        uses: ./
+        env:
+          REVGATE_IMBH_URL: ${{ steps.runs.outputs.imbh-url }}
+        with:
+          namespace: demo
+          deployment: checkout
+          run-id: ${{ steps.runs.outputs.pass-run }}
+          routes: GET /checkout
+          baseline: ${{ steps.runs.outputs.baseline }}
+          candidate: ${{ steps.runs.outputs.pass-candidate }}
+          expected-per-revision: 100
+          strict: "true"
+          max-delta-pp: "0"
+          max-5xx-pct: "1"
+          ceiling-scope: both
+          timeout: 60s
       - id: regression
         continue-on-error: true
         uses: ./
@@ -229,6 +247,8 @@ jobs:
           MISMATCH: ${{ steps.mismatch.outcome }} ${{ steps.mismatch.outputs.status }} ${{ steps.mismatch.outputs.binary }}
           CONTROL: ${{ steps.control.outputs.control }}
           HOSTILE: ${{ steps.hostile.outcome }} ${{ steps.hostile.outputs.status }} ${{ steps.hostile.outputs.exit-code }} ${{ steps.hostile.outputs.delta-pp }}
+          STRICT: ${{ steps.strict.outcome }} ${{ steps.strict.outputs.status }} ${{ steps.strict.outputs.exit-code }}
+          STRICT_REPORT: ${{ steps.strict.outputs.report }}
           PASS_REPORT: ${{ steps.pass.outputs.report }}
           ROUTES_REPORT: ${{ steps.routes.outputs.report }}
           HOSTILE_REPORT: ${{ steps.hostile.outputs.report }}
@@ -239,6 +259,9 @@ jobs:
             if [ "$2" = "$3" ]; then echo "ok    $1: $2"; else echo "FAIL  $1: got '$2', want '$3'"; failed=1; fi
           }
           expect pass "$PASS" "success pass 0 0.0"
+          expect strict "$STRICT" "failure inconclusive 3"
+          expect "strict confidence" "$(jq -r .policy.confidence.reason "$STRICT_REPORT")" unresolved
+          expect "baseline ceiling" "$(jq -r .policy.baseline "$STRICT_REPORT")" within_ceiling
           expect regression "$REGRESSION" "failure regression 1 10.0"
           expect inconclusive "$INCONCLUSIVE" "failure inconclusive 3 "
           expect routes "$ROUTES" "failure regression 1 10.0"
@@ -248,7 +271,7 @@ jobs:
           expect "pass report" "$(jq -r .status "$PASS_REPORT")" pass
           expect "routes report" "$(jq -r '[.routes[].status] | join(",")' "$ROUTES_REPORT")" "regression,inconclusive"
           expect "hostile report" "$(jq -r '.error | contains("HOSTILE")' "$HOSTILE_REPORT")" true
-          expect "pass binary" "$("$PASS_BINARY" --version)" "revgate 0.6.0"
+          expect "pass binary" "$("$PASS_BINARY" --version)" "revgate 0.7.0"
           exit "$failed"
       - if: ${{ always() }}
         run: scripts/verify-kind cleanup
