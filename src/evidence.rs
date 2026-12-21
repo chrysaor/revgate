@@ -351,6 +351,16 @@ mod pipeline_tests {
         assert!(run.evaluate(&b, None, true, 30).is_ok());
         assert!(run.evaluate(&all, None, true, 30).is_err());
         assert!(run.evaluate(&c, None, true, 30).is_err());
+        for history in [
+            json!({"run":"a","start":10,"end":20}),
+            json!({"run":"z","start":11,"end":21}),
+            json!({"run":"z","start":11,"end":20}),
+            json!({"run":"z","start":9,"end":20}),
+            json!({"run":"z","start":20,"end":10}),
+        ] {
+            p["history"] = history;
+            assert!(matches!(Run::parse(&p.to_string()), Err(2)), "{p}");
+        }
         p["history"] = json!({"run":"z","start":10,"end":20});
         let replay = Run::parse(&p.to_string()).unwrap();
         let header = replay.header(replay.p.history.as_ref().unwrap());
