@@ -1,0 +1,6 @@
+{"v":1,"run":"ci-42","route":"GET /checkout","source":"uid1.web.0","revision":"blue","seq":1,"status":200}
+{"v":1,"run":"ci-42","route":"GET /checkout","source":"uid1.web.0","revision":"blue","seq":2,"status":200}
+{"v":1,"run":"ci-42","route":"GET /checkout","source":"uid1.web.0","revision":"blue","seq":3,"end":true}
+{"v":1,"run":"ci-42","route":"GET /checkout","source":"uid2.web.0","revision":"green","seq":1,"status":200}
+{"v":1,"run":"ci-42","route":"GET /checkout","source":"uid2.web.0","revision":"green","seq":2,"status":200}
+{"v":1,"run":"ci-42","route":"GET /checkout","source":"uid2.web.0","revision":"green","seq":3,"end":true}

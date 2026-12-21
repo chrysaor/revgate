@@ -1,0 +1,13 @@
+{
+  "v": 1,
+  "run": "ci-42",
+  "route": "GET /checkout",
+  "baseline": "blue",
+  "candidate": "green",
+  "floor": 2,
+  "max_delta_pp": "1",
+  "streams": [
+    {"source":"uid1.web.0","revision":"blue","expected":2},
+    {"source":"uid2.web.0","revision":"green","expected":2}
+  ]
+}
