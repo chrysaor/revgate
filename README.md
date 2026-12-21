@@ -7,7 +7,7 @@
   &nbsp; <a href="#quick-start">Quick start</a> · <a href="docs/rollouts.md">Rollout guide</a> · <a href="docs/usage.md">CLI reference</a> · <a href="https://github.com/chrysaor/revgate/releases">Releases</a>
 </p>
 
-`revgate` is a Rust CLI that compares HTTP 5xx rates and optional [p95 latency](docs/usage.md#judge-the-p95-latency) across up to 32 routes. It reads OpenTelemetry data and returns a verdict, an exit code and trace IDs for investigating failures.
+`revgate` is a Rust CLI that compares HTTP 5xx rates and optional [p95 and p99 latency](docs/usage.md#select-tagged-percentiles) across up to 32 routes. It reads OpenTelemetry data and returns a verdict, an exit code and trace IDs for investigating failures.
 
 ![GET /checkout on kind. The baseline returned zero HTTP 5xx responses in 100 requests and the candidate returned ten. The increase of 10 percentage points exceeds the 5-point allowance. Regression, exit 1.](https://raw.githubusercontent.com/chrysaor/revgate/main/docs/assets/checkout-verdict.svg)
 

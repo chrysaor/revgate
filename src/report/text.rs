@@ -631,6 +631,32 @@ fn judged(page: &mut Page, output: &Judged<'_>) {
         ]);
     }
     if let Some(p) = output.policy {
+        for check in &p.percentiles {
+            let mode = if check.required {
+                "required"
+            } else {
+                "report only"
+            };
+            let ns = |value: Option<u64>| {
+                value.map_or_else(|| "unknown".to_owned(), |v| format!("{v} ns"))
+            };
+            let change = check
+                .increase_pct
+                .map_or_else(|| "undefined".to_owned(), |v| format!("{v:+.3}%"));
+            facts.push(vec![
+                left(format!("p{} {mode}", check.percentile)),
+                left(format!(
+                    "{:?} {} to {} ({change}, limit {}%, n={}/{}, {})",
+                    check.status,
+                    ns(check.baseline_ns),
+                    ns(check.candidate_ns),
+                    check.max_increase_pct,
+                    check.baseline_count,
+                    check.candidate_count,
+                    check.reason
+                )),
+            ]);
+        }
         if p.probes_complete == Some(false) {
             facts.push(vec![
                 left("probes"),

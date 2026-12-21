@@ -159,7 +159,23 @@ struct ConfidenceOutput {
 }
 
 #[derive(Debug, Serialize)]
+struct PercentileOutput {
+    percentile: u8,
+    required: bool,
+    status: Status,
+    reason: &'static str,
+    max_increase_pct: f64,
+    baseline_count: usize,
+    candidate_count: usize,
+    baseline_ns: Option<u64>,
+    candidate_ns: Option<u64>,
+    increase_pct: Option<f64>,
+}
+
+#[derive(Debug, Serialize)]
 struct PolicyOutput {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    percentiles: Vec<PercentileOutput>,
     #[serde(skip_serializing_if = "Option::is_none")]
     probes_complete: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -173,6 +189,29 @@ struct PolicyOutput {
 impl From<crate::verdict::Assessment> for PolicyOutput {
     fn from(a: crate::verdict::Assessment) -> Self {
         Self {
+            percentiles: a
+                .percentiles
+                .into_iter()
+                .map(|p| PercentileOutput {
+                    percentile: p.percentile,
+                    required: p.required,
+                    status: kind_status(p.kind),
+                    reason: p.reason,
+                    max_increase_pct: p.limit.nearest_f64(),
+                    baseline_count: p.baseline_count,
+                    candidate_count: p.candidate_count,
+                    baseline_ns: p.baseline_ns,
+                    candidate_ns: p.candidate_ns,
+                    increase_pct: p.baseline_ns.zip(p.candidate_ns).and_then(
+                        |(baseline_ns, candidate_ns)| {
+                            increase_pct(P95s {
+                                baseline_ns,
+                                candidate_ns,
+                            })
+                        },
+                    ),
+                })
+                .collect(),
             probes_complete: a.incomplete_probes.then_some(false),
             confidence: a.confidence.map(|c| ConfidenceOutput {
                 method: "fixed_one_sided_95_delta_hoeffding_absolute_cp_through_64_else_hoeffding",
@@ -948,8 +987,52 @@ pub fn compare_with_policy(
     max_p95_increase_pct: Option<MaxP95IncreasePct>,
     policy: crate::verdict::Policy,
 ) -> Report {
-    if let [one] = judged {
-        let assessment = policy.assess(one, expected_per_revision, max_delta_pp);
+    compare_assessed(
+        judged.iter().map(|route| {
+            (
+                route,
+                policy.assess(route, expected_per_revision, max_delta_pp),
+            )
+        }),
+        expected_per_revision,
+        max_delta_pp,
+        max_p95_increase_pct,
+    )
+}
+
+pub fn compare_observations(
+    observations: Vec<crate::domain::RouteObservation>,
+    expected: NonZeroU64,
+    margin: MaxDeltaPp,
+    legacy: Option<MaxP95IncreasePct>,
+    policy: crate::verdict::Policy,
+    selected: Option<crate::verdict::Percentiles>,
+) -> Report {
+    let Some(selected) = selected else {
+        let judged = crate::verdict::judge_routes(observations, expected, margin, legacy);
+        return compare_with_policy(&judged, expected, margin, legacy, policy);
+    };
+    let checks: Vec<_> = observations
+        .iter()
+        .map(|r| selected.evaluate(&r.observation, expected))
+        .collect();
+    let judged = crate::verdict::judge_routes(observations, expected, margin, None);
+    let assessed = judged
+        .iter()
+        .zip(checks)
+        .map(|(route, checks)| (route, policy.assess_with(route, expected, margin, checks)));
+    compare_assessed(assessed, expected, margin, None)
+}
+
+fn compare_assessed<'a>(
+    mut judged: impl ExactSizeIterator<Item = (&'a RouteVerdict, Option<crate::verdict::Assessment>)>,
+    expected_per_revision: NonZeroU64,
+    max_delta_pp: MaxDeltaPp,
+    max_p95_increase_pct: Option<MaxP95IncreasePct>,
+) -> Report {
+    if judged.len() == 1
+        && let Some((one, assessment)) = judged.next()
+    {
         let mut report = one_route(
             kind_status(assessment.as_ref().map_or_else(|| one.kind(), |a| a.kind)),
             &one.verdict,
@@ -964,13 +1047,7 @@ pub fn compare_with_policy(
         return report;
     }
     let routes: Vec<_> = judged
-        .iter()
-        .map(|route| {
-            route_output(
-                route,
-                policy.assess(route, expected_per_revision, max_delta_pp),
-            )
-        })
+        .map(|(route, assessment)| route_output(route, assessment))
         .collect();
     let status = kind_status(worst(routes.iter().map(|r| r.kind)));
     Report {

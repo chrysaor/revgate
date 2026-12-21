@@ -34,6 +34,7 @@ use revgate::store::{self, LiveQuery, TraceStore};
 use revgate::target;
 use revgate::tempo;
 use revgate::trace::TraceView;
+#[cfg(feature = "kubernetes")]
 use revgate::verdict::judge_routes;
 
 fn open(args: &StoreArgs) -> Box<dyn TraceStore> {
@@ -176,13 +177,8 @@ fn compare(args: &CompareArgs) -> Report {
     };
     match polled {
         Ok(observations) => {
-            let judged = report::compare_with_policy(
-                &judge_routes(
-                    observations,
-                    args.expected_per_revision,
-                    args.max_delta_pp,
-                    args.max_p95_increase_pct,
-                ),
+            let judged = report::compare_observations(
+                observations,
                 args.expected_per_revision,
                 args.max_delta_pp,
                 args.max_p95_increase_pct,
@@ -192,6 +188,7 @@ fn compare(args: &CompareArgs) -> Report {
                     ceiling: args.ceiling,
                     both: args.ceiling_scope.as_deref() == Some("both"),
                 },
+                args.percentiles(),
             )
             .with_unsettled(&unsettled)
             .with_cluster(cluster);
