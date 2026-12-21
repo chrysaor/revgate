@@ -6,6 +6,8 @@ This file lists the notable changes in each release. The format follows [Keep a 
 
 ### Added
 
+- Evaluate [optional p95 and p99 checks](examples/pipeline/README.md#select-latency-checks) from integer nanosecond durations in the Rust pipeline example. Each revision keeps its own planned request count.
+
 - Compare [live p95 and p99 ranges](docs/usage.md#compare-live-percentiles) on Prometheus and ClickHouse. Required checks hold when the histogram cannot resolve the limit.
 
 - Select [required or report-only p95 and p99 comparisons](docs/usage.md#select-tagged-percentiles) on tagged runs. Required checks hold on incomplete populations or insufficient non-5xx durations.
