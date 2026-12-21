@@ -4,15 +4,14 @@ This file lists the notable changes in each release. The format follows [Keep a 
 
 ## Unreleased
 
+## 0.8.0 - 2026-12-21
+
 ### Added
 
 - Compare [finite pipeline runs](docs/usage.md#evaluate-a-finite-pipeline-run) from stdin, files or mounted logs and reuse a complete baseline snapshot.
 - Evaluate [optional p95 and p99 checks](examples/pipeline/README.md#select-latency-checks) from integer nanosecond durations in the Rust pipeline example. Each revision keeps its own planned request count.
-
 - Compare [live p95 and p99 ranges](docs/usage.md#compare-live-percentiles) on Prometheus and ClickHouse. Required checks hold when the histogram cannot resolve the limit.
-
 - Select [required or report-only p95 and p99 comparisons](docs/usage.md#select-tagged-percentiles) on tagged runs. Required checks hold on incomplete populations or insufficient non-5xx durations.
-
 - Try four deterministic pipeline outcomes with `sh scripts/quickstart.sh` from a source checkout.
 - Export [offline HTML and JSON](docs/rollout-metrics.md#export-an-offline-html-report) from the same Rust rollout report as Markdown.
 - Compare [p95 and p99 against a selected baseline](examples/latency/README.md) with independent relative and absolute limits in the Rust example.
@@ -20,22 +19,18 @@ This file lists the notable changes in each release. The format follows [Keep a 
 - Save a [baseline distribution](examples/snapshot/README.md) from a complete sender run without overwriting an earlier artifact.
 - Select required or advisory p95 and p99 deadlines in the Rust rollout report example. One Prometheus or ClickHouse snapshot supplies the Markdown report.
 - Collect complete, bounded runs from [mounted container logs](examples/log-poll.md) at a configurable interval with a Rust example.
-
 - Export saved CLI verdicts with the optional [offline reporter](https://github.com/chrysaor/revgate/tree/main/report). The default crate omits the example renderer and assets.
 
 ### Changed
 
 - Query exact method and path pairs in one aligned Prometheus read. Mixed routes now require subqueries and negative offsets when their path sets differ.
-
 - Limit Prometheus reads to the selected revisions, methods and paths. Long selectors use form POST on the instant query endpoint.
 - The GitHub Action now installs revgate 0.7.0 by default and keeps the checksums for earlier versions.
 
 ### Fixed
 
 - Reject empty route results, identical revisions and impossible HTTP counts in Rust comparisons. Preserve a required legacy p95 when adding p99 and reject competing p95 settings.
-
 - Hold the rollout example when a passing comparison omits replies from either revision or includes more spans than replies.
-
 - Bound mounted log polling by the pipeline deadline. On Linux and macOS a timed-out stdin reader can no longer consume the next run.
 
 ## 0.7.0 - 2026-12-21

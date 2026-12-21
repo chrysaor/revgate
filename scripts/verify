@@ -732,6 +732,10 @@ journeys() {
 		--run-id journey-renamed --route 'GET /checkout'
 	unset REVGATE_REVISION_ATTRIBUTE REVGATE_RUN_ID_ATTRIBUTE REVGATE_STATUS_ATTRIBUTE
 	compare_deployment=latency
+	journey compare-p99-required-below-floor 3 '"percentile":99,"required":true,"status":"inconclusive","reason":"insufficient_samples"' \
+		--run-id journey-latency --route 'GET /checkout' --max-p99-increase-pct 20
+	journey compare-p99-advisory-below-floor 0 '"percentile":99,"required":false,"status":"inconclusive","reason":"insufficient_samples"' \
+		--run-id journey-latency --route 'GET /checkout' --report-p99-increase-pct 20
 	journey compare-p95-at-the-limit 0 '"latency":{"status":"pass","baseline_p95_ns":95000000,"candidate_p95_ns":114000000,"increase_pct":20.0},"regressions":[]' \
 		--run-id journey-latency --route 'GET /checkout' --max-p95-increase-pct 20
 	journey compare-p95-above-the-limit 1 '"candidate_p95_ns":114000095,' \
