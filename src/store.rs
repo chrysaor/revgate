@@ -492,6 +492,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_first_complete_observation_ends_polling_with_time_to_spare() {
+        let result = poll_until(
+            |_, attempt| {
+                assert_eq!(attempt, 1);
+                Ok(42)
+            },
+            |&value| value == 42,
+            Duration::from_secs(30),
+            Duration::ZERO,
+        );
+        assert!(matches!(result, Ok(42)));
+    }
+
+    #[test]
     fn the_closing_reserve_is_a_tenth_of_the_timeout_and_at_most_250_ms() {
         assert_eq!(
             closing_reserve(Duration::from_secs(1)),
