@@ -18,7 +18,7 @@
 3. Send probes through the Service until both revisions have answered one.
 4. Send the test requests with a run ID that no other run uses.
 5. Run `compare` with the smaller count of answered requests of the two revisions as `--expected-per-revision`.
-6. Before accepting a pass, require that both revisions account for every reply and each observed count equals its own reply count. A mismatch holds the rollout and the script saves an unverified comparison as `unverified.json`.
+6. Before accepting a pass, require that both revisions account for every reply and each observed count equals its own reply count. For a provisional pass with missing spans, the script reads the same run up to three more times, one second apart, with the configured timeout per command. It sends no additional requests. A remaining mismatch holds the rollout and the script saves an unverified comparison as `unverified.json`.
 7. Act on the result: resume on a pass, undo on a regression, and continue on nothing else.
 
 ## A Deployment

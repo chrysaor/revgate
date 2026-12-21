@@ -13,6 +13,10 @@ class KindSuite(unittest.TestCase):
             stub.write_text("""#!/bin/sh
 if [ "$1" = send ]; then
     echo "$REPLIES"
+    echo send >> "$REPORT_DIR/calls"
+elif [ -n "$FIRST" ] && [ ! -e "$REPORT_DIR/seen" ]; then
+    touch "$REPORT_DIR/seen"
+    echo "$FIRST"
 else
     echo "$OBSERVED"
     exit "$RESULT"
@@ -33,16 +37,23 @@ fi
                 observed = {"status": "pass" if result == 0 else "regression",
                             "baseline": {"revision": "blue", "observed": seen_b},
                             "candidate": {"revision": "green", "observed": seen_c}}
+                first = ""
+                if seen_c == 110 and seen_b == 90:
+                    early = dict(observed, status="pass", candidate={"revision": "green", "observed": 90})
+                    first = json.dumps(early)
+                (Path(work) / "seen").unlink(missing_ok=True)
+                (Path(work) / "calls").write_text("")
                 run = subprocess.run(
                     ["examples/rollout/judge.sh"],
                     env=dict(os.environ, PATH=work + os.pathsep + os.environ["PATH"],
                              NAMESPACE="demo", DEPLOYMENT="app", APP_URL="http://127.0.0.1",
                              ROUTE="GET /", BASELINE="blue", CANDIDATE="green", REQUESTS="200",
                              RUN_ID="test", REPORT_DIR=work, REPLIES=json.dumps(replies),
-                             OBSERVED=json.dumps(observed), RESULT=str(result)),
-                    capture_output=True, text=True, timeout=5,
+                             OBSERVED=json.dumps(observed), RESULT=str(result), FIRST=first),
+                    capture_output=True, text=True, timeout=15,
                 )
                 self.assertEqual(run.returncode, expected, run.stderr)
+                self.assertEqual((Path(work) / "calls").read_text().splitlines(), ["send", "send"])
                 if expected == 3:
                     self.assertNotIn('"pass"', run.stdout)
 

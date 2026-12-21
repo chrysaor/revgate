@@ -111,10 +111,28 @@ if [ "$expected" -eq 0 ]; then
 fi
 
 say "comparing $baseline and $candidate with at least $expected spans each"
-revgate compare --namespace "$namespace" --deployment "$deployment" --route "$route" --run-id "$run_id" \
-	--baseline "$baseline" --candidate "$candidate" --expected-per-revision "$expected" \
-	--max-delta-pp "$max_delta_pp" --timeout "$timeout" --output json \
-	>"$report_dir/compare.json" && compare_status=0 || compare_status=$?
+remaining=3
+while :; do
+	revgate compare --namespace "$namespace" --deployment "$deployment" --route "$route" --run-id "$run_id" \
+		--baseline "$baseline" --candidate "$candidate" --expected-per-revision "$expected" \
+		--max-delta-pp "$max_delta_pp" --timeout "$timeout" --output json \
+		>"$report_dir/compare.json" && compare_status=0 || compare_status=$?
+	if [ "$compare_status" -ne 0 ] || [ "$remaining" -eq 0 ]; then
+		break
+	fi
+	if ! jq -e --arg baseline "$baseline" --arg candidate "$candidate" \
+		--arg base "$baseline_answered" --arg cand "$candidate_answered" '
+		.status == "pass" and .baseline.revision == $baseline and .candidate.revision == $candidate and
+		(.baseline.observed | type) == "number" and (.candidate.observed | type) == "number" and
+		.baseline.observed <= ($base | tonumber) and .candidate.observed <= ($cand | tonumber) and
+		(.baseline.observed < ($base | tonumber) or .candidate.observed < ($cand | tonumber))
+	' "$report_dir/compare.json" >/dev/null; then
+		break
+	fi
+	say "waiting for outstanding spans of the same run, $remaining reads left"
+	remaining=$((remaining - 1))
+	sleep 1
+done
 if [ "$compare_status" -eq 0 ] && ! jq -e --arg baseline "$baseline" --arg candidate "$candidate" \
     --arg base "$baseline_answered" --arg cand "$candidate_answered" '
     .status == "pass" and .baseline.revision == $baseline and .candidate.revision == $candidate and
