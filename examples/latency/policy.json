@@ -1,0 +1,10 @@
+{
+  "v":1,"run":"live-8","baseline":"blue","candidate":"green","route":"GET /checkout",
+  "source":"sender","profile":"steady","start":100,"end":200,
+  "expected_baseline":1000,"expected_candidate":1000,"floor":1000,"max_delta_pp":"0.2",
+  "checks":[
+    {"p":95,"limit":"increase_pct","value":"10","mode":"required"},
+    {"p":99,"limit":"increase_pct","value":"20","mode":"required"},
+    {"p":99,"limit":"ms","value":"500","mode":"report"}
+  ]
+}
