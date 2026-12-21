@@ -1324,3 +1324,167 @@ fn mixed_method_gap_markers_never_replace_missing_samples() {
         assert_eq!(report["routes"][1]["coverage"]["reason"], "scrape_gap");
     }
 }
+
+fn profile(server: &FakeImbh, kind: &str, tenant: &str, exit: i32) -> Value {
+    let mut env = vec![
+        ("REVGATE_PROMETHEUS_PROFILE", kind),
+        ("REVGATE_PROMETHEUS_TOKEN", "redaction-sentinel"),
+    ];
+    if !tenant.is_empty() {
+        env.push(("REVGATE_METRICS_TENANT", tenant))
+    }
+    let output = run_with_env(&source_args(server, &[], false), &env);
+    assert_eq!(output.status.code(), Some(exit), "{kind}: {output:?}");
+    for stream in [&output.stdout, &output.stderr] {
+        assert!(!String::from_utf8_lossy(stream).contains("redaction-sentinel"))
+    }
+    common::json_stdout(&output, &serde_json::from_str(COMPARE_SCHEMA).unwrap())
+}
+#[test]
+fn profiles_select_raw_complete_reads_and_enforce_tenant_boundaries() {
+    let mut data = matrix(fixture(10000, 6));
+    let srv = FakeImbh::with_header("", data.to_string());
+    let golden = execute(&srv, &[], 0);
+    assert_eq!(profile(&srv, "thanos", "", 0), golden);
+    let (_, q) = &srv.get_requests()[1];
+    for (k, v) in [
+        ("dedup", "true"),
+        ("partial_response", "false"),
+        ("max_source_resolution", "0"),
+    ] {
+        assert!(q.contains(&(k.into(), v.into())), "{k}")
+    }
+    assert_eq!(profile(&srv, "victoriametrics", "17", 0), golden);
+    profile(&srv, "mimir", "org-a", 4);
+    data["isPartial"] = json!(false);
+    let vm = FakeImbh::with_header("", data.to_string());
+    assert_eq!(profile(&vm, "victoriametrics", "17", 0), golden);
+    let req = &vm.get_requests()[0];
+    assert_eq!(req.0, "/select/17/prometheus/api/v1/query");
+    assert!(
+        req.1
+            .contains(&("deny_partial_response".into(), "1".into()))
+    );
+    data["isPartial"] = json!(true);
+    profile(
+        &FakeImbh::with_header("", data.to_string()),
+        "victoriametrics",
+        "17",
+        4,
+    );
+    let mimir = FakeImbh::with_header(
+        "X-Scope-OrgID: org-a\r\n",
+        matrix(fixture(10000, 6)).to_string(),
+    );
+    assert_eq!(profile(&mimir, "mimir", "org-a", 0), golden);
+    assert_eq!(mimir.get_requests()[0].0, "/prometheus/api/v1/query");
+    assert!(
+        mimir.requests.lock().unwrap()[0]
+            .headers
+            .contains(&("x-scope-orgid".into(), "org-a".into()))
+    );
+    profile(&mimir, "mimir", "org-b", 4);
+}
+#[test]
+fn profiles_refuse_ambiguous_selection_before_io() {
+    let srv = FakeImbh::with_header("", matrix(fixture(10000, 6)).to_string());
+    for (kind, id) in [
+        ("unknown", ""),
+        ("mimir", ""),
+        ("mimir", "a|b"),
+        ("mimir", "../tenant"),
+        ("victoriametrics", "a"),
+        ("victoriametrics", ""),
+        ("thanos", "7"),
+        ("prometheus", "a"),
+    ] {
+        profile(&srv, kind, id, 4);
+    }
+    assert_eq!(srv.request_count(), 0);
+}
+
+#[test]
+fn profiles_preserve_counts_and_reject_incomplete_responses() {
+    for (kind, id) in [("victoriametrics", "17"), ("mimir", "org"), ("thanos", "")] {
+        let server = |v: Value| {
+            FakeImbh::with_header(
+                if kind == "mimir" {
+                    "X-Scope-OrgID: org\r\n"
+                } else {
+                    ""
+                },
+                v.to_string(),
+            )
+        };
+        for (n, f, code) in [(10000, 6, 0), (10000, 9, 1), (9999, 6, 3)] {
+            let data = matrix(fixture(n, f));
+            assert_eq!(
+                profile(&server(data.clone()), kind, id, code),
+                check(data, &[], code)
+            );
+        }
+        for index in 0..7 {
+            let mut data = matrix(fixture(10000, 6));
+            match index {
+                0 => data["warnings"] = json!(["partial"]),
+                1 => data["infos"] = json!(["dropped"]),
+                2 => data["data"]["result"][0]["histograms"] = json!([]),
+                3 => {
+                    let duplicate = data["data"]["result"][0].clone();
+                    data["data"]["result"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(duplicate);
+                }
+                4 => data["data"]["result"][1]["values"][3][1] = json!("0"),
+                5 => data["data"]["result"][1]["values"][3][0] = json!(END - 719),
+                _ => {
+                    data["data"]["result"][1]["values"]
+                        .as_array_mut()
+                        .unwrap()
+                        .remove(4);
+                }
+            }
+            profile(&server(data), kind, id, if index < 4 { 4 } else { 3 });
+        }
+    }
+}
+#[test]
+fn profiles_restrict_extended_metadata_and_proxy_trust() {
+    let mut body = matrix(fixture(10000, 6));
+    body["data"]["analysis"] = json!({});
+    let s = FakeImbh::with_header("", body.to_string());
+    profile(&s, "thanos", "", 0);
+    execute(&s, &[], 4);
+    body["data"]["analysis"] = json!({"warnings":["partial"]});
+    profile(
+        &FakeImbh::with_header("", body.to_string()),
+        "thanos",
+        "",
+        4,
+    );
+    let mut body = matrix(fixture(10000, 6));
+    body["isPartial"] = json!(false);
+    profile(
+        &FakeImbh::with_header("", body.to_string()),
+        "thanos",
+        "",
+        4,
+    );
+    let s = FakeImbh::with_header(
+        "X-Scope-OrgID: team\r\nX-Scope-OrgID: team\r\n",
+        matrix(fixture(10000, 6)).to_string(),
+    );
+    let out = run_with_env(
+        &source_args(&s, &[], false),
+        &[
+            ("REVGATE_PROMETHEUS_PROFILE", "mimir"),
+            ("REVGATE_METRICS_TENANT", "team"),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(4));
+    assert_eq!(s.request_count(), 0);
+    profile(&s, "mimir", "team", 4);
+    profile(&s, "victoriametrics", "01", 4);
+    assert_eq!(s.request_count(), 1);
+}

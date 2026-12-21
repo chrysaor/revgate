@@ -6,6 +6,8 @@ This file lists the notable changes in each release. The format follows [Keep a 
 
 ### Added
 
+- Select a [Prometheus read profile](docs/usage.md#prometheus-read-profiles-v1) for Thanos, VictoriaMetrics cluster or tenant-bound Mimir.
+
 - [Validate and evaluate a versioned rollout policy offline](docs/usage.md#validate-a-rollout-policy-offline) with optional JSON and YAML support, route overrides, fingerprints and matching CLI, Action and MCP results.
 
 ### Changed
