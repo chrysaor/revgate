@@ -4,6 +4,10 @@ This file lists the notable changes in each release. The format follows [Keep a 
 
 ## Unreleased
 
+### Added
+
+- Select required or advisory p95 and p99 deadlines in the Rust rollout report example. One Prometheus or ClickHouse snapshot supplies the Markdown report.
+
 ## 0.7.0 - 2026-12-21
 
 ### Added

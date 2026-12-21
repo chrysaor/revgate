@@ -1,0 +1,43 @@
+# Choosing rollout metrics
+
+For a live rollout, start with one customer-facing route, a minimum request count for **each** revision, a 5xx budget and a latency objective. Decide these before the run. A canary receiving 1% of traffic will often need a longer observation window than blue-green traffic split evenly.
+
+## One query and a Markdown report
+
+The Rust example runs from this checkout. It uses the [aligned counters](usage.md#aligned-prometheus-counters) of Prometheus or [ClickHouse](usage.md#aligned-clickhouse-counters). It needs no cluster credentials. Build once and call the binary directly so the caller receives its exit code.
+
+```sh
+cargo build --locked --example rollout_report
+export REVGATE_OBJECTIVES='{"p95":{"ms":250,"mode":"report"},"p99":{"ms":2000,"mode":"required"}}'
+target/debug/examples/rollout_report compare \
+  --namespace demo --deployment checkout --route 'GET /checkout' \
+  --baseline blue --candidate green --baseline-pods a,b --candidate-pods c,d \
+  --expected-per-revision 1000 --max-delta-pp 0.02 --max-5xx-pct 0.5 --ceiling-scope both \
+  --live 15m --until 2026-01-01T00:00:00Z \
+  --prometheus-url http://127.0.0.1:9090 > rollout.md
+```
+
+Replace the sample inventory, times, limits and origin. For ClickHouse replace the Prometheus option with `--store clickhouse --clickhouse-url http://127.0.0.1:8123 --clickhouse-metrics-table snapshots`. Use a fully ingested window with stable Pod identities. See [the exact deadline examples](usage.md#check-p95-and-p99-deadlines-together).
+
+Select p95, p99 or both. Omit an objective to disable it. Each selected objective needs a positive integer deadline in milliseconds and an explicit mode. Use `required` to block on a breach or missing evidence. Use `report` to observe an objective without giving it a vote. A missing advisory bucket can coexist with a passing required check. Invalid data or an unavailable query invalidates the snapshot. Request coverage, the sample floor and 5xx checks always apply. The example rejects strict mode, automatic cluster selection and separate deadline flags.
+
+Every row reports counts for the baseline and candidate, in that order. A latency row counts requests within the deadline. Only the candidate must meet the percentage. Both revisions must have the required evidence. Latency includes 5xx. Every required check on every route must pass. Exit 0 means pass, 1 regression, 2 invalid configuration, 3 inconclusive, 4 query failure and 5 report write failure. Only consider a complete successful invocation. A known regression remains visible when another check is inconclusive. The example writes Markdown only and never changes a Deployment.
+
+## Which signals deserve a vote?
+
+| Signal | Use | What could mislead a rollout |
+| --- | --- | --- |
+| Request volume and coverage | Require both revisions, every route and the expected replicas over the same fixed window. | A healthy high-volume route can hide a silent low-volume one. |
+| 5xx relative change and absolute ceiling | Check both. Use both-revision scope to hold on an unhealthy baseline. | An absolute outage can look like a relative improvement. |
+| p95 and p99 deadlines | Count requests at exact bucket boundaries. Aggregate counts across Pods before dividing. | Averaging Pod percentiles gives a low-traffic replica too much weight. |
+| Client timeouts, retries and incorrect successful responses | Measure at the caller or with an independent synthetic journey. | A server cannot count requests that never reached it. |
+| Saturation, restarts and readiness | Start with diagnostic context and require revision ownership before using an independent safety check. | HPA changes or a shared dependency can affect both revisions. |
+| Error budget burn | Track short and long windows separately from rollout comparisons. | A low-traffic canary can exhaust a short-window budget in one event. |
+
+The last three rows describe external signals. They are outside the example. A passing observed fraction gives no confidence guarantee about the next request. A threshold such as 99% is a service objective, not a statistical confidence level.
+
+## Design references
+
+- [Google SRE on the four golden signals](https://sre.google/sre-book/monitoring-distributed-systems/) and [low-traffic SLOs](https://sre.google/workbook/alerting-on-slos/) explain the limits of single-window alerts.
+- [Argo Rollouts analysis](https://argo-rollouts.readthedocs.io/en/stable/features/analysis/) keeps an inconclusive result distinct from success and failure. [Flagger metrics](https://docs.flagger.app/usage/metrics) combine HTTP checks with service-specific objectives.
+- [Prometheus histograms](https://prometheus.io/docs/practices/histograms/) describe interpolation error. [OpenTelemetry HTTP metrics](https://opentelemetry.io/docs/specs/semconv/http/http-metrics/) recommend explicit boundaries in seconds. The examples require custom aligned series. Configure an exact 2 s boundary since the recommended list jumps from 1 s to 2.5 s.
