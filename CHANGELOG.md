@@ -6,6 +6,7 @@ This file lists the notable changes in each release. The format follows [Keep a 
 
 ### Added
 
+- Export [offline HTML and JSON](docs/rollout-metrics.md#export-an-offline-html-report) from the same Rust rollout report as Markdown.
 - Compare [p95 and p99 against a selected baseline](examples/latency/README.md) with independent relative and absolute limits in the Rust example.
 - Feed a finite CI run to the [Rust pipeline example](examples/pipeline/README.md) through a file or standard input and check both revisions without a store.
 - Save a [baseline distribution](examples/snapshot/README.md) from a complete sender run without overwriting an earlier artifact.
