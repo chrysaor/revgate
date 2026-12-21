@@ -264,7 +264,7 @@ Print the JSON Schema of the output with `revgate schema compare`. The same sche
 
 ## Select tagged percentiles
 
-In a source build after 0.7.0, add one option per percentile to `compare --run-id`. Omit a percentile to skip it. Tagged comparisons use spans and reject `--rate-from metrics`. For `--live`, see [Compare live percentiles](#compare-live-percentiles).
+With revgate 0.8.0 or later, add one option per percentile to `compare --run-id`. Omit a percentile to skip it. Tagged comparisons use spans and reject `--rate-from metrics`. For `--live`, see [Compare live percentiles](#compare-live-percentiles).
 
 | Percentile | Required | Report only | Minimum non-5xx spans per side and route |
 | --- | --- | --- | --- |
@@ -336,9 +336,9 @@ The columns are `--max-delta-pp`. A test in `src/verdict.rs` computes the table 
 
 ## Compare in GitHub Actions
 
-The Action at tag `v0.7.0` defaults to the 0.6.0 binary. For the new policy inputs, pin a commit that includes the 0.7.0 hashes.
+The Action at tag `v0.8.0` defaults to the 0.7.0 binary. The Action at `v0.7.0` defaults to 0.6.0. To use 0.8.0, pin a commit that includes the 0.8.0 hashes.
 
-The current Action installs revgate 0.7.0, checks the SHA-256 of the archive against a hash that the action holds, runs `compare`, and sets the verdict as outputs. Pin it to a commit SHA, which also pins the hashes. The step fails on every status but `pass`, after it sets the outputs, so a later step can read them with `continue-on-error: true`:
+The current Action installs revgate 0.8.0, checks the SHA-256 of the archive against a hash that the action holds, runs `compare`, and sets the verdict as outputs. Pin it to a commit SHA, which also pins the hashes. The step fails on every status but `pass`, after it sets the outputs, so a later step can read them with `continue-on-error: true`:
 
 ```yaml
 - id: revgate
@@ -657,7 +657,7 @@ Replace the sample UIDs with the exact inventory. Optional job and instance labe
 
 ## Compare live percentiles
 
-In a source build after 0.7.0, append these options to the [Prometheus](#aligned-prometheus-counters) or [ClickHouse](#aligned-clickhouse-counters) command to require p95 and monitor p99.
+With revgate 0.8.0 or later, append these options to the [Prometheus](#aligned-prometheus-counters) or [ClickHouse](#aligned-clickhouse-counters) command to require p95 and monitor p99.
 
 ```sh
 --require-p95-increase-pct 10 --report-p99-increase-pct 20
