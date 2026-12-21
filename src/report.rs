@@ -165,8 +165,14 @@ struct PercentileOutput {
     status: Status,
     reason: &'static str,
     max_increase_pct: f64,
-    baseline_count: usize,
-    candidate_count: usize,
+    baseline_count: u64,
+    candidate_count: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    baseline_bounds_ms: Option<[u64; 2]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    candidate_bounds_ms: Option<[u64; 2]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    increase_bounds_pct: Option<[Option<f64>; 2]>,
     baseline_ns: Option<u64>,
     candidate_ns: Option<u64>,
     increase_pct: Option<f64>,
@@ -174,6 +180,8 @@ struct PercentileOutput {
 
 #[derive(Debug, Serialize)]
 struct PolicyOutput {
+    #[serde(skip)]
+    rate_kind: Kind,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     percentiles: Vec<PercentileOutput>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -189,6 +197,7 @@ struct PolicyOutput {
 impl From<crate::verdict::Assessment> for PolicyOutput {
     fn from(a: crate::verdict::Assessment) -> Self {
         Self {
+            rate_kind: a.rate_kind,
             percentiles: a
                 .percentiles
                 .into_iter()
@@ -200,6 +209,22 @@ impl From<crate::verdict::Assessment> for PolicyOutput {
                     max_increase_pct: p.limit.nearest_f64(),
                     baseline_count: p.baseline_count,
                     candidate_count: p.candidate_count,
+                    baseline_bounds_ms: p.baseline_bounds_ms,
+                    candidate_bounds_ms: p.candidate_bounds_ms,
+                    increase_bounds_pct: p.baseline_bounds_ms.zip(p.candidate_bounds_ms).map(
+                        |([lo, hi], [low, high])| {
+                            [
+                                increase_pct(P95s {
+                                    baseline_ns: hi,
+                                    candidate_ns: low,
+                                }),
+                                increase_pct(P95s {
+                                    baseline_ns: lo,
+                                    candidate_ns: high,
+                                }),
+                            ]
+                        },
+                    ),
                     baseline_ns: p.baseline_ns,
                     candidate_ns: p.candidate_ns,
                     increase_pct: p.baseline_ns.zip(p.candidate_ns).and_then(
@@ -287,11 +312,12 @@ fn deadline_output(
     b: u64,
     c: u64,
     floor: u64,
-    rate: Kind,
+    prior: Kind,
+    policy: Option<&PolicyOutput>,
 ) -> (Kind, Box<DeadlineOutput>) {
     let result = crate::verdict::judge_deadline(&sample, b, c, floor);
     (
-        rate.max(result.kind),
+        prior.max(result.kind),
         Box::new(DeadlineOutput {
             milliseconds: sample.milliseconds.get(),
             min_within_pct: sample.minimum.value(),
@@ -306,7 +332,7 @@ fn deadline_output(
                 reason: result.candidate_reason,
             },
             status: kind_status(result.kind),
-            rate_status: kind_status(rate),
+            rate_status: kind_status(policy.map_or(prior, |p| p.rate_kind)),
         }),
     )
 }
@@ -650,6 +676,7 @@ impl Report {
                         o.candidate.observed,
                         o.expected_per_revision,
                         rate,
+                        o.policy.as_deref(),
                     );
                     o.status = kind_status(kind);
                     self.status = o.status;
@@ -670,6 +697,7 @@ impl Report {
                             r.candidate.observed,
                             o.expected_per_revision,
                             r.kind,
+                            r.policy.as_deref(),
                         );
                         r.kind = kind;
                         r.status = kind_status(kind);
@@ -1008,14 +1036,45 @@ pub fn compare_observations(
     policy: crate::verdict::Policy,
     selected: Option<crate::verdict::Percentiles>,
 ) -> Report {
+    compare_samples(
+        observations,
+        expected,
+        margin,
+        legacy,
+        policy,
+        selected,
+        None,
+    )
+}
+
+pub fn compare_samples(
+    observations: Vec<crate::domain::RouteObservation>,
+    expected: NonZeroU64,
+    margin: MaxDeltaPp,
+    legacy: Option<MaxP95IncreasePct>,
+    policy: crate::verdict::Policy,
+    selected: Option<crate::verdict::Percentiles>,
+    histograms: Option<Vec<crate::domain::HistogramPair>>,
+) -> Report {
     let Some(selected) = selected else {
         let judged = crate::verdict::judge_routes(observations, expected, margin, legacy);
         return compare_with_policy(&judged, expected, margin, legacy, policy);
     };
-    let checks: Vec<_> = observations
-        .iter()
-        .map(|r| selected.evaluate(&r.observation, expected))
-        .collect();
+    let checks: Vec<_> = if let Some(pairs) = histograms {
+        if pairs.len() != observations.len() {
+            return query_failed("Aligned histogram route count mismatch");
+        }
+        observations
+            .iter()
+            .zip(pairs)
+            .map(|(r, pair)| selected.live(&r.observation, expected, &pair))
+            .collect()
+    } else {
+        observations
+            .iter()
+            .map(|r| selected.evaluate(&r.observation, expected))
+            .collect()
+    };
     let judged = crate::verdict::judge_routes(observations, expected, margin, None);
     let assessed = judged
         .iter()

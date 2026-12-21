@@ -352,7 +352,11 @@ fn parity(rows: Vec<Value>, flags: &[&str], code: i32) {
             "http_request_duration_seconds_bucket",
             "http_request_duration_seconds_count",
         ] {
-            assert_eq!(query.sql.contains(metric), flags.contains(&"--deadline-ms"));
+            assert_eq!(
+                query.sql.contains(metric),
+                flags.contains(&"--deadline-ms")
+                    || flags.iter().any(|arg| arg.ends_with("-increase-pct"))
+            );
         }
         assert!(!query.sql.contains("checkout"));
         assert_eq!(query.param("table"), Some("snapshots"));
@@ -1018,4 +1022,215 @@ fn crossed_method_and_path_pairs_never_supply_an_observation() {
     );
     assert_eq!(query.param("baseline"), Some("blue"));
     assert_eq!(query.param("candidate"), Some("green"));
+}
+
+fn live_distribution(slow: u64, upper: u64) -> Vec<Value> {
+    let mut rows = Vec::new();
+    for (rev, pod, n) in [
+        ("blue", "a", 9000),
+        ("blue", "b", 1000),
+        ("green", "c", 9000),
+        ("green", "d", 1000),
+    ] {
+        for status in ["other", "5xx"] {
+            let total = if status == "other" { n } else { 0 };
+            let mut count = series(rev, pod, status, total);
+            rows.push(count.clone());
+            count["metric"]["__name__"] = json!("http_request_duration_seconds_count");
+            rows.push(count);
+            for ms in [0, 100, 101, 109, 110, 111, 112, 120, 2000, u64::MAX] {
+                let fast = if rev == "blue" { 101 } else { 110 };
+                let k = if ms < fast {
+                    0
+                } else if pod == "d" && ms < upper {
+                    total.saturating_sub(slow)
+                } else {
+                    total
+                };
+                let mut bucket = series(rev, pod, status, total);
+                for (i, point) in bucket["values"]
+                    .as_array_mut()
+                    .unwrap()
+                    .iter_mut()
+                    .enumerate()
+                {
+                    point[1] = json!((100 + (total * i as u64 / 15).min(k)).to_string());
+                }
+                bucket["metric"]["__name__"] = json!("http_request_duration_seconds_bucket");
+                bucket["metric"]["le"] = if ms == u64::MAX {
+                    json!("+Inf")
+                } else {
+                    json!(format!("{}.{:03}", ms / 1000, ms % 1000))
+                };
+                rows.push(bucket);
+            }
+        }
+    }
+    rows
+}
+
+#[test]
+fn live_percentiles_weight_requests_and_keep_deadlines_independent() {
+    let flags = [
+        "--require-p95-increase-pct",
+        "10",
+        "--max-p99-increase-pct",
+        "10",
+        "--deadline-ms",
+        "2000",
+        "--min-within-pct",
+        "99",
+    ];
+    let rows = live_distribution(400, 120);
+    let server = FakeImbh::start(move |_| (200, matrix(rows.clone()).to_string()));
+    let report = execute(&server, &flags, 1);
+    assert_eq!(server.get_requests().len(), 1);
+    assert_eq!(report["deadline"]["status"], "pass");
+    let p = &report["policy"]["percentiles"];
+    assert_eq!(p[0]["status"], "pass");
+    assert_eq!(p[1]["status"], "regression");
+    assert_eq!(p[1]["candidate_count"], 10000);
+    assert_eq!(p[1]["baseline_bounds_ms"], json!([100, 101]));
+    assert_eq!(p[1]["candidate_bounds_ms"], json!([112, 120]));
+    assert!(p[1]["increase_pct"].is_null());
+    parity(live_distribution(400, 120), &flags, 1);
+}
+
+#[test]
+fn live_percentiles_hold_on_ambiguous_and_unbounded_tails() {
+    for (slow, upper, code, reason) in [
+        (100, 120, 0, "within_limit"),
+        (101, 111, 3, "ambiguous_bounds"),
+        (101, u64::MAX, 3, "unbounded_tail"),
+        (101, 120, 1, "above_limit"),
+    ] {
+        let flags = ["--max-p99-increase-pct", "10"];
+        let rows = live_distribution(slow, upper);
+        let report = check(matrix(rows.clone()), &flags, code);
+        assert_eq!(report["policy"]["percentiles"][0]["reason"], reason);
+        parity(rows, &flags, code);
+    }
+    parity(
+        live_distribution(101, 111),
+        &["--report-p99-increase-pct", "10"],
+        0,
+    );
+}
+#[test]
+fn live_percentiles_require_matching_complete_buckets() {
+    let flags = ["--require-p95-increase-pct", "10"];
+    for idx in [1, 3, 11] {
+        let mut rows = live_distribution(0, 110);
+        rows.remove(idx);
+        parity(rows, &flags, 3);
+    }
+    let mut rows = live_distribution(0, 110);
+    rows[1]["values"][15][1] = json!("9999");
+    parity(rows, &flags, 4);
+}
+
+#[test]
+fn live_percentiles_verify_support_exclusions_and_zero_baselines() {
+    use revgate::domain::{Histogram, Observation};
+    use revgate::verdict::{Kind, Percentiles};
+    let mut obs = Observation::from_spans(&"blue".parse().unwrap(), &"green".parse().unwrap(), &[]);
+    let checks = Percentiles {
+        p95: Some(("10".parse().unwrap(), true)),
+        p99: Some(("20".parse().unwrap(), true)),
+    };
+    let dist = |n, zero| Histogram::from([(0, zero), (100, zero), (101, n), (u64::MAX, n)]);
+    for (n, code) in [
+        (71, Kind::Inconclusive),
+        (72, Kind::Pass),
+        (367, Kind::Pass),
+        (368, Kind::Pass),
+    ] {
+        obs.baseline.observed = n + 2;
+        obs.baseline.http_5xx = 2;
+        obs.candidate.observed = n + 1;
+        obs.candidate.http_5xx = 1;
+        let run = |b, c, floor: u64| checks.live(&obs, floor.try_into().unwrap(), &Ok((b, c)));
+        let same = run(dist(n, 0), dist(n, 0), 1);
+        assert_eq!(same[0].kind, code);
+        assert_eq!(same[0].baseline_count, n);
+        assert_eq!(same[0].candidate_count, n);
+        assert_eq!(
+            same[1].kind,
+            if n < 368 {
+                Kind::Inconclusive
+            } else {
+                Kind::Pass
+            }
+        );
+        assert_eq!(
+            run(dist(n, 0), dist(n, 0), n + 2)[0].kind,
+            Kind::Inconclusive
+        );
+        for (b, c) in [(n, n + 1), (n + 1, n)] {
+            assert_eq!(
+                run(dist(b, 0), dist(c, 0), 1)[0].reason,
+                "incomplete_population"
+            );
+        }
+        if n == 368 {
+            assert_eq!(run(dist(n, n), dist(n, n), 1)[1].reason, "both_zero");
+            assert_eq!(run(dist(n, n), dist(n, 0), 1)[1].reason, "zero_baseline");
+            assert_eq!(run(dist(n, 0), dist(n, n), 1)[1].kind, Kind::Pass);
+        }
+    }
+}
+
+#[test]
+fn live_percentiles_check_bucket_coverage_and_rate_status() {
+    let flags = [
+        "--deadline-ms",
+        "2000",
+        "--min-within-pct",
+        "99",
+        "--max-p99-increase-pct",
+        "10",
+    ];
+    let rows = live_distribution(400, 120);
+    let report = check(matrix(rows), &flags, 1);
+    assert_eq!(report["deadline"]["rate_status"], "pass");
+    let flags = ["--max-p99-increase-pct", "10"];
+    for (finite, reason) in [(true, "ambiguous_bounds"), (false, "incompatible_buckets")] {
+        let mut rows = live_distribution(0, 110);
+        rows.retain(|r| {
+            let le = &r["metric"]["le"];
+            le.is_null() || le == "+Inf" || (finite && le == "2.000")
+        });
+        let report = check(matrix(rows), &flags, 3);
+        assert_eq!(report["policy"]["percentiles"][0]["reason"], reason);
+    }
+    let mut rows = live_distribution(0, 110);
+    rows[4]["values"].as_array_mut().unwrap().remove(1);
+    parity(rows, &flags, 3);
+    let mut rows = live_distribution(0, 110);
+    rows[5]["values"][8][1] = json!("0");
+    parity(rows, &flags, 3);
+    parity(
+        live_distribution(0, 110),
+        &[
+            "--route",
+            "GET /missing",
+            "--require-p95-increase-pct",
+            "10",
+        ],
+        3,
+    );
+}
+
+#[test]
+fn live_percentiles_refuse_unaligned_sources_before_reading() {
+    let server = FakeImbh::serving(vec![]);
+    let mut args = source_args(&server, &["--max-p99-increase-pct", "10"], false);
+    for flag in ["--prometheus-url", "--baseline-pods", "--candidate-pods"] {
+        let i = args.iter().position(|a| a == flag).unwrap();
+        args.drain(i..i + 2);
+    }
+    args.extend(["--imbh-url".to_owned(), server.url.clone()]);
+    let out = run_with_env(&args, &[]);
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(server.request_count(), 0);
 }

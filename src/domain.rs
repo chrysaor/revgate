@@ -427,6 +427,10 @@ pub struct RevisionTally {
     pub http_5xx: u64,
 }
 
+/// Cumulative non-5xx request counts by upper bound in milliseconds, including +Inf.
+pub type Histogram = BTreeMap<u64, u64>;
+pub type HistogramPair = Result<(Histogram, Histogram), &'static str>;
+
 #[derive(Clone, Debug)]
 pub struct DeadlineSample {
     pub milliseconds: NonZeroU64,

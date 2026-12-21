@@ -494,17 +494,17 @@ pub struct CompareArgs {
     /// point. Alone this retains the legacy small-sample warning.
     #[arg(long)]
     pub max_p95_increase_pct: Option<MaxP95IncreasePct>,
-    /// Require p95 with at least 72 non-5xx durations per revision and route.
-    #[arg(long, conflicts_with_all=["max_p95_increase_pct","report_p95_increase_pct","live"])]
+    /// Require p95 with at least 72 non-5xx observations per revision and route.
+    #[arg(long, conflicts_with_all=["max_p95_increase_pct","report_p95_increase_pct"])]
     pub require_p95_increase_pct: Option<MaxP95IncreasePct>,
     /// Report p95 against this percentage without blocking promotion.
-    #[arg(long, conflicts_with_all=["max_p95_increase_pct","live"])]
+    #[arg(long, conflicts_with = "max_p95_increase_pct")]
     pub report_p95_increase_pct: Option<MaxP95IncreasePct>,
-    /// Require p99 with at least 368 non-5xx durations per revision and route.
-    #[arg(long, conflicts_with_all=["report_p99_increase_pct","live"], value_parser=parse_p99)]
+    /// Require p99 with at least 368 non-5xx observations per revision and route.
+    #[arg(long, conflicts_with="report_p99_increase_pct", value_parser=parse_p99)]
     pub max_p99_increase_pct: Option<MaxP95IncreasePct>,
     /// Report p99 against this percentage without blocking promotion.
-    #[arg(long, conflicts_with="live", value_parser=parse_p99)]
+    #[arg(long, value_parser=parse_p99)]
     pub report_p99_increase_pct: Option<MaxP95IncreasePct>,
     /// Time limit for the whole command, such as `30s` or `2m`, at most `24h`.
     #[arg(long, default_value = "30s", value_parser = parse_timeout)]
@@ -893,6 +893,15 @@ impl Command {
             ));
         }
         let ch = args.clickhouse_metrics_table.is_some();
+        if args.live.is_some()
+            && args.percentiles().is_some()
+            && !ch
+            && args.prometheus_url.is_none()
+        {
+            return Err(conflict(
+                "live percentiles need aligned Prometheus or ClickHouse histograms",
+            ));
+        }
         if ch && args.store.store != StoreKind::Clickhouse {
             return Err(conflict(
                 "--clickhouse-metrics-table needs --store clickhouse",

@@ -1,5 +1,7 @@
 //! Common completeness checks for cumulative counters and classic histograms.
-use crate::domain::{Coverage, DeadlineSample, Percentage, RevisionTally, RouteObservation};
+use crate::domain::{
+    Coverage, DeadlineSample, Histogram, HistogramPair, Percentage, RevisionTally, RouteObservation,
+};
 use crate::store::{LiveQuery, QueryError};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -190,6 +192,17 @@ impl Population {
     }
 
     fn within(&self, deadline: u64) -> Result<Result<u64, &'static str>, QueryError> {
+        Ok(self.validate()?.and_then(|()| {
+            self.buckets
+                .get(&deadline)
+                .ok_or("missing_deadline_bucket")?
+                .as_ref()
+                .map(|b| b.total)
+                .map_err(|e| *e)
+        }))
+    }
+
+    fn validate(&self) -> Result<Result<(), &'static str>, QueryError> {
         let Ok(requests) = self.requests() else {
             return Ok(Err("missing_population"));
         };
@@ -207,7 +220,6 @@ impl Population {
             return Ok(Err("missing_infinite_bucket"));
         }
         let mut prior: Option<&Counter> = None;
-        let mut within = Err("missing_deadline_bucket");
         for (&ms, reading) in &self.buckets {
             let bucket = match reading {
                 Ok(b) => b,
@@ -226,13 +238,51 @@ impl Population {
                     last = distance;
                 }
             }
-            if ms != u64::MAX && ms == deadline {
-                within = Ok(bucket.total);
-            }
             prior = Some(bucket);
         }
-        Ok(within)
+        Ok(Ok(()))
     }
+}
+
+type Populations = BTreeMap<(String, String, String), Population>;
+
+fn distributions(
+    counts: &Populations,
+    route: &str,
+    baseline: &Pods,
+    candidate: &Pods,
+) -> Result<HistogramPair, QueryError> {
+    let mut boundaries = None;
+    let mut aggregate = |pods: &Pods| -> Result<Result<Histogram, &'static str>, QueryError> {
+        let mut totals = Histogram::new();
+        for pod in &pods.0 {
+            for status in ["other", "5xx"] {
+                let Some(population) =
+                    counts.get(&(route.to_owned(), pod.clone(), status.to_owned()))
+                else {
+                    return Ok(Err("missing_series"));
+                };
+                if let Err(reason) = population.validate()? {
+                    return Ok(Err(reason));
+                }
+                let keys = population.buckets.keys().copied().collect::<Vec<_>>();
+                if keys.len() < 2 || boundaries.get_or_insert_with(|| keys.clone()) != &keys {
+                    return Ok(Err("incompatible_buckets"));
+                }
+                if status == "other" {
+                    for (&ms, reading) in &population.buckets {
+                        let bucket = reading.as_ref().map_err(|_| invalid())?;
+                        let sum = totals.entry(ms).or_default();
+                        *sum = sum.checked_add(bucket.total).ok_or_else(invalid)?;
+                    }
+                }
+            }
+        }
+        Ok(Ok(totals))
+    };
+    let b = aggregate(baseline)?;
+    let c = aggregate(candidate)?;
+    Ok(b.and_then(|b| c.map(|c| (b, c))))
 }
 
 pub struct Readout {
@@ -263,6 +313,41 @@ pub fn read_many(
     timeout: Duration,
     deadlines: &[(NonZeroU64, Percentage)],
 ) -> Result<Vec<Readout>, QueryError> {
+    snapshots(source, baseline, candidate, q, timeout, deadlines, None)
+}
+
+/// Read counters and optional deadlines and distributions in the same request.
+pub fn read_snapshot(
+    source: Source<'_>,
+    baseline: &Pods,
+    candidate: &Pods,
+    q: &LiveQuery,
+    timeout: Duration,
+    deadline: Option<(NonZeroU64, Percentage)>,
+    histograms: Option<&mut Vec<HistogramPair>>,
+) -> Result<Readout, QueryError> {
+    snapshots(
+        source,
+        baseline,
+        candidate,
+        q,
+        timeout,
+        deadline.as_slice(),
+        histograms,
+    )?
+    .pop()
+    .ok_or_else(invalid)
+}
+
+fn snapshots(
+    source: Source<'_>,
+    baseline: &Pods,
+    candidate: &Pods,
+    q: &LiveQuery,
+    timeout: Duration,
+    deadlines: &[(NonZeroU64, Percentage)],
+    histograms: Option<&mut Vec<HistogramPair>>,
+) -> Result<Vec<Readout>, QueryError> {
     if deadlines.len() > 2
         || deadlines.iter().any(|(ms, _)| ms.get() == u64::MAX)
         || baseline.overlaps(candidate)
@@ -270,7 +355,7 @@ pub fn read_many(
     {
         return Err(invalid());
     }
-    let histogram = !deadlines.is_empty();
+    let histogram = histograms.is_some() || !deadlines.is_empty();
     let started = Instant::now();
     if timeout.is_zero() {
         return Err(transport());
@@ -334,6 +419,14 @@ pub fn read_many(
             deadlines.get(i).copied(),
         )?);
     }
+    if let Some(histograms) = histograms {
+        *histograms = q
+            .routes
+            .as_slice()
+            .iter()
+            .map(|r| distributions(&counts, r.as_str(), baseline, candidate))
+            .collect::<Result<_, _>>()?;
+    }
     if started.elapsed() >= timeout {
         return Err(transport());
     }
@@ -341,7 +434,7 @@ pub fn read_many(
 }
 
 fn summarize(
-    counts: &BTreeMap<(String, String, String), Population>,
+    counts: &Populations,
     baseline: &Pods,
     candidate: &Pods,
     q: &LiveQuery,

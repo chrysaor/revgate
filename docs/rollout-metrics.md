@@ -1,5 +1,7 @@
 # Choosing rollout metrics
 
+For a comparison against the baseline, see [live percentile bounds](usage.md#compare-live-percentiles). The objectives below use fixed deadlines.
+
 For a live rollout, start with one customer-facing route, a minimum request count for **each** revision, a 5xx budget and a latency objective. Decide these before the run. A canary receiving 1% of traffic will often need a longer observation window than blue-green traffic split evenly.
 
 ## One query and a Markdown report
