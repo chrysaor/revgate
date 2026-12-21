@@ -329,8 +329,8 @@ fn pipeline_stalled_stdin_exits_without_a_snapshot() {
         .spawn()
         .unwrap();
     let _writer = child.stdin.take().unwrap();
-    let result = child.wait_with_output().unwrap();
-    assert_eq!(result.status.code(), Some(3));
+    let result = bounded_wait(&mut child);
+    assert_eq!(result.code(), Some(3));
     assert!(!c.dir.join("old").exists());
 }
 
@@ -340,4 +340,65 @@ fn pipeline_one_poll_cannot_confirm_stability() {
     fs::write(c.dir.join("s1.ndjson"), c.rows(0, 200)).unwrap();
     fs::write(c.dir.join("s2.ndjson"), c.rows(1, 200)).unwrap();
     c.run(&["--log-dir", ".", "--poll-ms", "3000"], "", 3);
+}
+
+fn bounded_wait(child: &mut std::process::Child) -> std::process::ExitStatus {
+    let started = std::time::Instant::now();
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status;
+        }
+        if started.elapsed() > std::time::Duration::from_secs(6) {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("pipeline did not terminate");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn pipeline_reuses_stdin_after_a_timeout() {
+    use revgate::{cli::PipelineArgs, input::pipeline};
+    if std::env::var_os("REVGATE_TEST_REUSE_STDIN").is_some() {
+        let run = |timeout_ms| {
+            pipeline(PipelineArgs {
+                plan: "plan".into(),
+                input: None,
+                log_dir: None,
+                timeout_ms,
+                poll_ms: 10,
+                capture: None,
+                baseline_file: None,
+            })
+            .1
+        };
+        assert_eq!(run(60), 3);
+        fs::write("ready", "").unwrap();
+        assert_eq!(run(2000), 0);
+        return;
+    }
+    let c = Case::new();
+    fs::write(c.dir.join("plan"), c.plan.to_string()).unwrap();
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .current_dir(&c.dir)
+        .args([
+            "--exact",
+            "pipeline_reuses_stdin_after_a_timeout",
+            "--nocapture",
+        ])
+        .env("REVGATE_TEST_REUSE_STDIN", "1")
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let started = std::time::Instant::now();
+    while !c.dir.join("ready").exists() && started.elapsed() < std::time::Duration::from_secs(4) {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let ready = c.dir.join("ready").exists();
+    let data = format!("{}{}", c.rows(0, 200), c.rows(1, 200));
+    let write = child.stdin.take().unwrap().write_all(data.as_bytes());
+    let status = bounded_wait(&mut child);
+    assert!(ready && write.is_ok() && status.success());
 }

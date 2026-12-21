@@ -34,6 +34,8 @@ This file lists the notable changes in each release. The format follows [Keep a 
 
 - Hold the rollout example when a passing comparison omits replies from either revision or includes more spans than replies.
 
+- Bound mounted log polling by the pipeline deadline. On Linux and macOS a timed-out stdin reader can no longer consume the next run.
+
 ## 0.7.0 - 2026-12-21
 
 ### Added
