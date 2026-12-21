@@ -6,7 +6,7 @@ use std::{
     fs::{self, File},
     io::{self, Read, Write},
     path::Path,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 const MAX: usize = 16_777_216;
@@ -82,7 +82,40 @@ impl Log<'_> {
         Ok(true)
     }
 }
-fn poll(dir: &Path, run: &Run, capture: bool, interval: Duration) -> Result<String, u8> {
+#[cfg(unix)]
+struct TimedStdin<'a> {
+    input: io::StdinLock<'a>,
+    deadline: Instant,
+}
+
+#[cfg(unix)]
+impl Read for TimedStdin<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        use rustix::event::{PollFd, PollFlags, poll};
+        let mut fds = [PollFd::new(&self.input, PollFlags::IN)];
+        let timeout = self
+            .deadline
+            .checked_duration_since(Instant::now())
+            .ok_or(io::ErrorKind::TimedOut)?
+            .try_into()
+            .map_err(|_| io::ErrorKind::InvalidInput)?;
+        if poll(&mut fds, Some(&timeout))? == 0 {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        self.deadline
+            .checked_duration_since(Instant::now())
+            .ok_or(io::ErrorKind::TimedOut)?;
+        Ok(rustix::io::read(&self.input, buf)?)
+    }
+}
+
+fn poll(
+    dir: &Path,
+    run: &Run,
+    capture: bool,
+    interval: Duration,
+    deadline: Instant,
+) -> Result<String, u8> {
     let mut states = Vec::new();
     for (source, count) in run.sources(capture) {
         let path = dir.join(format!("{source}.ndjson"));
@@ -99,21 +132,33 @@ fn poll(dir: &Path, run: &Run, capture: bool, interval: Duration) -> Result<Stri
         let mut remaining = MAX;
         let mut stable = true;
         for state in &mut states {
+            deadline.checked_duration_since(Instant::now()).ok_or(3u8)?;
             stable &= state.update(&mut remaining)?;
         }
         if stable {
             return Ok(states.into_iter().map(|s| s.previous).collect());
         }
-        std::thread::sleep(interval);
+        std::thread::sleep(interval.min(deadline.saturating_duration_since(Instant::now())));
     }
 }
-fn collect(args: PipelineArgs) -> Result<Outcome, u8> {
+fn collect(args: PipelineArgs, deadline: Instant) -> Result<Outcome, u8> {
     let run = Run::parse(&file(&args.plan, 131072)?)?;
     let capture = args.capture.is_some();
     let data = match (args.input, args.log_dir) {
         (Some(path), None) => file(&path, MAX)?,
-        (None, Some(dir)) => poll(&dir, &run, capture, Duration::from_millis(args.poll_ms))?,
-        (None, None) => read(io::stdin().lock(), MAX)?,
+        (None, Some(dir)) => poll(
+            &dir,
+            &run,
+            capture,
+            Duration::from_millis(args.poll_ms),
+            deadline,
+        )?,
+        (None, None) => {
+            let input = io::stdin().lock();
+            #[cfg(unix)]
+            let input = TimedStdin { input, deadline };
+            read(input, MAX)?
+        }
         _ => return Err(2),
     };
     let history = args
@@ -125,7 +170,9 @@ fn collect(args: PipelineArgs) -> Result<Outcome, u8> {
         .duration_since(UNIX_EPOCH)
         .map_err(|_| 3u8)?
         .as_secs();
-    run.evaluate(&data, history.as_deref(), capture, now)
+    let outcome = run.evaluate(&data, history.as_deref(), capture, now)?;
+    deadline.checked_duration_since(Instant::now()).ok_or(3u8)?;
+    Ok(outcome)
 }
 fn publish(dest: &Path, text: &str) -> io::Result<()> {
     let staging = dest.with_file_name(format!(".revgate-{}.tmp", std::process::id()));
@@ -144,12 +191,15 @@ fn publish(dest: &Path, text: &str) -> io::Result<()> {
 }
 pub fn pipeline(args: PipelineArgs) -> (String, u8) {
     let dest = args.capture.clone();
-    let timeout = Duration::from_millis(args.timeout_ms);
+    let deadline = Instant::now() + Duration::from_millis(args.timeout_ms.min(300_000));
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let _ = tx.send(collect(args));
+        let _ = tx.send(collect(args, deadline));
     });
-    let (status, code) = match rx.recv_timeout(timeout).unwrap_or(Err(3)) {
+    let (status, code) = match rx
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .unwrap_or(Err(3))
+    {
         Ok(Outcome::Verdict(code, body)) => return (body.to_string(), code),
         Ok(Outcome::Snapshot(data)) => match dest {
             Some(path) if publish(&path, &data).is_ok() => ("captured", 0),
@@ -167,6 +217,35 @@ pub fn pipeline(args: PipelineArgs) -> (String, u8) {
 #[allow(clippy::unwrap_used)]
 mod pipeline_tests {
     use super::*;
+    #[test]
+    fn mounted_collection_stops_inside_the_worker() {
+        let dir = std::env::temp_dir().join(format!("rg-worker-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let plan = dir.join("plan");
+        fs::write(&plan,r#"{"v":2,"run":"a","start":20,"end":30,"max_age_s":10,"route":"GET /","profile":"one","baseline":"b","candidate":"c","floor":1,"max_delta_pp":"0","streams":[{"source":"b","revision":"b","expected":1},{"source":"c","revision":"c","expected":1}]}"#).unwrap();
+        for name in ["b.ndjson", "c.ndjson"] {
+            fs::write(dir.join(name), "").unwrap();
+        }
+        let args = PipelineArgs {
+            plan,
+            input: None,
+            log_dir: Some(dir.clone()),
+            poll_ms: 60000,
+            timeout_ms: 40,
+            capture: None,
+            baseline_file: None,
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let result = collect(args, Instant::now() + Duration::from_millis(40));
+            let _ = tx.send(result.err());
+        });
+        let result = rx.recv_timeout(Duration::from_secs(2));
+        fs::remove_dir_all(dir).unwrap();
+        assert_eq!(result, Ok(Some(3)));
+        worker.join().unwrap();
+    }
+
     #[test]
     fn bounded_reader_never_accepts_a_prefix() {
         assert_eq!(read("abc".as_bytes(), 3).unwrap(), "abc");
