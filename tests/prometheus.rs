@@ -552,7 +552,7 @@ fn mutation_exact_selector_and_token_validation() {
     assert_eq!(requests.len(), 1);
     assert!(requests[0].1.contains(&(
         "query".into(),
-        r#"{__name__="http_requests_total",namespace="demo",deployment="checkout"}[901s]"#.into()
+        r#"{__name__="http_requests_total",namespace="demo",deployment="checkout",revision=~"blue|green",method=~"GET",route=~"/checkout"}[901s]"#.into()
     )));
 }
 
@@ -896,4 +896,94 @@ fn invalid_snapshot_requests_fail_before_io() {
     check(&base, &q, &[]);
     q.baseline = q.candidate.clone();
     check(&cand, &q, &[]);
+}
+
+#[test]
+fn selector_escapes_and_scopes_without_filtering_pods() {
+    let data = matrix(fixture(10000, 6)).to_string();
+    let server = FakeImbh::start(move |_| (200, data.clone()));
+    execute(&server, &["--route", r#"POST /pay.+"|\한"#], 3);
+    let req = server.get_requests();
+    let query = &req[0].1.iter().find(|(k, _)| k == "query").unwrap().1;
+    assert!(query.contains(r#"method=~"GET|POST",route=~"/checkout|/pay\\x{2e}\\x{2b}\\x{22}\\x{7c}\\x{5c}\\x{d55c}""#),"{query}");
+    assert!(!query.contains("pod_uid"));
+}
+
+#[test]
+fn long_snapshot_queries_use_one_read_only_form() {
+    let data = matrix(fixture(10000, 6)).to_string();
+    let server = FakeImbh::start(move |_| (200, data.clone()));
+    let path = format!("GET /{}", "(".repeat(500));
+    execute(&server, &["--route", &path], 3);
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    let req = &requests[0];
+    assert!(req.request_line.starts_with("POST /api/v1/query "));
+    assert!(req.body.starts_with("query="));
+    assert!(req.body.ends_with("&time=1767225600"));
+    assert!(
+        req.headers
+            .iter()
+            .any(|(k, v)| k == "content-type" && v == "application/x-www-form-urlencoded")
+    );
+    assert!(
+        req.headers
+            .iter()
+            .any(|(k, v)| k == "authorization" && v == "Bearer redaction-sentinel")
+    );
+}
+
+#[test]
+fn selector_transport_boundary_and_unexpected_pod() {
+    let data = matrix(fixture(10000, 6)).to_string();
+    let server = FakeImbh::start(move |_| (200, data.clone()));
+    let expected = r#"{__name__="http_requests_total",namespace="demo",deployment="checkout",revision=~"blue|green",method=~"GET",route=~"/a|/b|/checkout"}[901s]"#;
+    for extra in 0..=1 {
+        let a = format!("GET /a{}", "x".repeat(450));
+        let b = format!("GET /b{}", "y".repeat(1024 - expected.len() - 450 + extra));
+        execute(&server, &["--route", &a, "--route", &b], 3);
+    }
+    let lines = server.request_lines();
+    assert!(lines[0].starts_with("GET "));
+    assert!(lines[1].starts_with("POST "));
+    let mut rows = fixture(10000, 6);
+    rows[0]["metric"]["pod_uid"] = json!("unexpected");
+    parity(rows, &[], 4);
+}
+
+#[test]
+fn crossed_method_and_path_pairs_never_supply_an_observation() {
+    let mut rows = fixture(10000, 6);
+    let mut crossed = rows.clone();
+    for r in &mut crossed {
+        r["metric"]["method"] = json!("POST");
+        r["metric"]["pod_uid"] = json!("outside");
+    }
+    rows.extend(crossed);
+    let flags = ["--route", "POST /checkout/submit"];
+    parity(rows.clone(), &flags, 3);
+    let data = clickhouse_rows(rows);
+    let server = FakeImbh::start(move |_| (200, data.to_string()));
+    let report = execute_source(&server, &flags, 3, true);
+    assert_eq!(report["routes"][0]["status"], "pass");
+    assert_eq!(report["routes"][1]["status"], "inconclusive");
+    let requests = server.clickhouse_queries();
+    assert_eq!(requests.len(), 1);
+    let query = &requests[0];
+    assert!(
+        query
+            .sql
+            .contains("revision IN ({baseline:String},{candidate:String})")
+    );
+    assert!(
+        query
+            .sql
+            .contains("concat(method,' ',route) IN {routes:Array(String)}")
+    );
+    assert_eq!(
+        query.param("routes"),
+        Some("['GET /checkout','POST /checkout/submit']")
+    );
+    assert_eq!(query.param("baseline"), Some("blue"));
+    assert_eq!(query.param("candidate"), Some("green"));
 }

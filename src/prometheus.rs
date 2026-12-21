@@ -34,6 +34,27 @@ fn transport() -> QueryError {
     QueryError::new("Prometheus request failed".into())
 }
 
+fn alternatives<'a>(values: impl IntoIterator<Item = &'a str>) -> String {
+    let distinct = values
+        .into_iter()
+        .collect::<std::collections::BTreeSet<_>>();
+    distinct
+        .into_iter()
+        .map(|s| {
+            let mut escaped = String::new();
+            for c in s.chars() {
+                if c.is_ascii_alphanumeric() || matches!(c, '/' | '_' | '-') {
+                    escaped.push(c);
+                } else {
+                    escaped.push_str(&format!(r"\\x{{{:x}}}", c as u32));
+                }
+            }
+            escaped
+        })
+        .collect::<Vec<_>>()
+        .join("|")
+}
+
 pub(crate) fn fetch(
     endpoint: &Endpoint,
     query: &LiveQuery,
@@ -47,8 +68,17 @@ pub(crate) fn fetch(
     } else {
         r#"__name__="http_requests_total""#
     };
+    let routes = query
+        .routes
+        .as_slice()
+        .iter()
+        .map(|r| r.as_str().split_once(' ').ok_or_else(invalid))
+        .collect::<Result<Vec<_>, _>>()?;
+    let revisions = alternatives([query.baseline.as_str(), query.candidate.as_str()]);
+    let methods = alternatives(routes.iter().map(|&(method, _)| method));
+    let paths = alternatives(routes.iter().map(|&(_, path)| path));
     let selector = format!(
-        "{{{metric},namespace=\"{}\",deployment=\"{}\"}}[{}s]",
+        r#"{{{metric},namespace="{}",deployment="{}",revision=~"{revisions}",method=~"{methods}",route=~"{paths}"}}[{}s]"#,
         query.namespace.as_str(),
         query.deployment.as_str(),
         end - start + 1
@@ -58,18 +88,33 @@ pub(crate) fn fetch(
         .timeout_global(Some(timeout))
         .build()
         .into();
-    let mut request = agent
-        .get(format!("{}/api/v1/query", endpoint.0))
-        .query("query", selector)
-        .query("time", end.to_string());
-    if let Some(token) = std::env::var_os("REVGATE_PROMETHEUS_TOKEN") {
-        let token = token
-            .to_str()
-            .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_graphic()))
-            .ok_or_else(transport)?;
-        request = request.header("Authorization", format!("Bearer {token}"));
+    let url = format!("{}/api/v1/query", endpoint.0);
+    let token = std::env::var_os("REVGATE_PROMETHEUS_TOKEN")
+        .map(|token| {
+            token
+                .to_str()
+                .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_graphic()))
+                .map(|s| format!("Bearer {s}"))
+                .ok_or_else(transport)
+        })
+        .transpose()?;
+    let mut response = if selector.len() > 1024 {
+        let mut req = agent.post(url);
+        if let Some(value) = token {
+            req = req.header("Authorization", value);
+        }
+        req.send_form([("query", selector), ("time", end.to_string())])
+    } else {
+        let mut req = agent
+            .get(url)
+            .query("query", selector)
+            .query("time", end.to_string());
+        if let Some(value) = token {
+            req = req.header("Authorization", value);
+        }
+        req.call()
     }
-    let mut response = request.call().map_err(|_| transport())?;
+    .map_err(|_| transport())?;
     if response.status().as_u16() != 200 {
         return Err(transport());
     }
