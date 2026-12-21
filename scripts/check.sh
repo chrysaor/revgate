@@ -11,6 +11,7 @@ python3 -I scripts/check-mutation-plan.py
 cargo clippy --all-targets --locked -- --deny warnings
 cargo test --locked
 cargo test --locked --examples
+python3 -I scripts/check-quickstart.py
 python3 -I scripts/check-action.py target/debug/revgate
 cargo clippy --all-targets --locked --features kubernetes -- --deny warnings
 cargo test --locked --features kubernetes
