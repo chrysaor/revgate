@@ -597,6 +597,29 @@ fn judged(page: &mut Page, output: &Judged<'_>) {
     );
     page.blank();
     let mut facts = Vec::new();
+    coverage_facts(&mut facts, output);
+    policy_facts(&mut facts, output);
+    comparison_facts(&mut facts, output);
+    page.table("  ", facts);
+    let warnings = output.resolution.iter().flat_map(|r| &r.warnings);
+    for (index, warning) in warnings.enumerate() {
+        if index == 0 {
+            page.blank();
+        }
+        page.lines.push(vec![
+            plain("  "),
+            toned(Tone::Warn, "warning"),
+            plain(format!("  {}", warning_text(*warning))),
+        ]);
+    }
+    if !output.evidence.is_empty() {
+        page.blank();
+        page.text("  evidence");
+        page.table("    ", evidence_rows(output.evidence));
+    }
+}
+
+fn coverage_facts(facts: &mut Vec<Vec<Cell>>, output: &Judged<'_>) {
     if let Some(d) = output.deadline {
         facts.push(vec![
             left("deadline"),
@@ -630,6 +653,8 @@ fn judged(page: &mut Page, output: &Judged<'_>) {
             )),
         ]);
     }
+}
+fn policy_facts(facts: &mut Vec<Vec<Cell>>, output: &Judged<'_>) {
     if let Some(p) = output.policy {
         for check in &p.percentiles {
             let mode = if check.required {
@@ -703,6 +728,8 @@ fn judged(page: &mut Page, output: &Judged<'_>) {
             ]);
         }
     }
+}
+fn comparison_facts(facts: &mut Vec<Vec<Cell>>, output: &Judged<'_>) {
     if let Some(delta) = output.delta_pp {
         facts.push(vec![
             left("difference"),
@@ -760,23 +787,6 @@ fn judged(page: &mut Page, output: &Judged<'_>) {
     if let Some(gate) = output.gate {
         facts.push(gate_fact(gate));
     }
-    page.table("  ", facts);
-    let warnings = output.resolution.iter().flat_map(|r| &r.warnings);
-    for (index, warning) in warnings.enumerate() {
-        if index == 0 {
-            page.blank();
-        }
-        page.lines.push(vec![
-            plain("  "),
-            toned(Tone::Warn, "warning"),
-            plain(format!("  {}", warning_text(*warning))),
-        ]);
-    }
-    if !output.evidence.is_empty() {
-        page.blank();
-        page.text("  evidence");
-        page.table("    ", evidence_rows(output.evidence));
-    }
 }
 
 /// The routes from the worst verdict to the best, in the order given within one kind.
@@ -786,9 +796,7 @@ fn worst_first(output: &RoutesOutput) -> Vec<&RouteOutput> {
     order
 }
 
-/// The headline with the worst status, a table of the status of each route, worst first,
-/// and the text of each route as `compare` draws one route, under its name.
-fn routes(page: &mut Page, output: &RoutesOutput) {
+fn route_summary(output: &RoutesOutput) -> String {
     let total = output.routes.len();
     let worst = output
         .routes
@@ -797,7 +805,7 @@ fn routes(page: &mut Page, output: &RoutesOutput) {
         .count();
     let judged_latency = output.max_p95_increase_pct.is_some();
     let unit = Counted::of(output.rate_from, false).unit();
-    let summary = match (output.status, judged_latency) {
+    match (output.status, judged_latency) {
         _ if output
             .routes
             .iter()
@@ -830,7 +838,13 @@ fn routes(page: &mut Page, output: &RoutesOutput) {
         (_, true) => format!(
             "the 5xx rate and the p95 latency of the candidate stayed within their allowances on all {total} routes"
         ),
-    };
+    }
+}
+/// The headline with the worst status, a table of the status of each route, worst first,
+/// and the text of each route as `compare` draws one route, under its name.
+fn routes(page: &mut Page, output: &RoutesOutput) {
+    let judged_latency = output.max_p95_increase_pct.is_some();
+    let summary = route_summary(output);
     page.headline(output.status, &summary);
     page.blank();
     let order = worst_first(output);

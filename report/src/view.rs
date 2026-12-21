@@ -105,88 +105,95 @@ impl Report {
             if r.get("baseline").is_none() {
                 continue;
             }
-            let source = if pipeline {
-                "pipeline"
-            } else {
-                r["coverage"]["source"]
-                    .as_str()
-                    .or(v["rate_from"].as_str())
-                    .unwrap_or("spans")
-            };
-            let route = r["route"]
-                .as_str()
-                .map(label)
-                .unwrap_or_else(|| "missing".into());
-            let mut fields = vec![
-                ("Status".into(), show(&r["status"])),
-                ("Source".into(), source.into()),
-                ("Reason".into(), show(&r["reason"])),
-                ("Baseline".into(), population(&r["baseline"])),
-                ("Candidate".into(), population(&r["candidate"])),
-                (
-                    "Minimum per revision".into(),
-                    show(if pipeline {
-                        &v["floor"]
-                    } else {
-                        &v["expected_per_revision"]
-                    }),
-                ),
-                (
-                    "HTTP 5xx · required · max delta (pp)".into(),
-                    show(&v["max_delta_pp"]),
-                ),
-                ("Observed delta (pp)".into(), show(&r["delta_pp"])),
-            ];
-            if !r["interval_pp"].is_null() {
-                details(&mut fields, "Estimated interval (pp)", &r["interval_pp"]);
-            }
-            for key in ["warnings", "regressions", "metrics_settled"] {
-                if let Some(val) = r.get(key) {
-                    fields.push((key.replace('_', " "), show(val)));
-                }
-            }
-            if let Some(limit) = v.get("max_p95_increase_pct") {
-                fields.push(("p95 · required · max increase (%)".into(), show(limit)));
-                details(&mut fields, "p95", &r["latency"]);
-            }
-            details(&mut fields, "Deadline · required", &r["deadline"]);
-            details(&mut fields, "Coverage", &r["coverage"]);
-            details(&mut fields, "Policy", &r["policy"]);
-            let checks = if pipeline {
-                &r["percentiles"]
-            } else {
-                &r["policy"]["percentiles"]
-            };
-            if let Some(items) = checks.as_array() {
-                for c in items {
-                    let mode = if c["required"] == true {
-                        "required"
-                    } else {
-                        "advisory"
-                    };
-                    let name = format!("p{} · {mode}", c["percentile"]);
-                    for (k, val) in c.as_object()? {
-                        if matches!(k.as_str(), "required" | "percentile") {
-                            continue;
-                        }
-                        let estimate = if k.contains("bounds") {
-                            "estimated "
-                        } else {
-                            ""
-                        };
-                        fields.push((
-                            format!(
-                                "{name} · {estimate}{}",
-                                k.replace('_', " ").replace(" pct", " (%)")
-                            ),
-                            show(val),
-                        ));
-                    }
-                }
-            }
-            sections.push((format!("Route {} · {route}", i + 1), fields));
+            sections.push(Self::route(&v, r, pipeline, i)?);
         }
         Some(Self { status, sections })
+    }
+    fn route(v: &Value, r: &Value, pipeline: bool, i: usize) -> Option<(String, Fields)> {
+        let source = if pipeline {
+            "pipeline"
+        } else {
+            r["coverage"]["source"]
+                .as_str()
+                .or(v["rate_from"].as_str())
+                .unwrap_or("spans")
+        };
+        let route = r["route"]
+            .as_str()
+            .map(label)
+            .unwrap_or_else(|| "missing".into());
+        let mut fields = vec![
+            ("Status".into(), show(&r["status"])),
+            ("Source".into(), source.into()),
+            ("Reason".into(), show(&r["reason"])),
+            ("Baseline".into(), population(&r["baseline"])),
+            ("Candidate".into(), population(&r["candidate"])),
+            (
+                "Minimum per revision".into(),
+                show(if pipeline {
+                    &v["floor"]
+                } else {
+                    &v["expected_per_revision"]
+                }),
+            ),
+            (
+                "HTTP 5xx · required · max delta (pp)".into(),
+                show(&v["max_delta_pp"]),
+            ),
+            ("Observed delta (pp)".into(), show(&r["delta_pp"])),
+        ];
+        if !r["interval_pp"].is_null() {
+            details(&mut fields, "Estimated interval (pp)", &r["interval_pp"]);
+        }
+        for key in ["warnings", "regressions", "metrics_settled"] {
+            if let Some(val) = r.get(key) {
+                fields.push((key.replace('_', " "), show(val)));
+            }
+        }
+        if let Some(limit) = v.get("max_p95_increase_pct") {
+            fields.push(("p95 · required · max increase (%)".into(), show(limit)));
+            details(&mut fields, "p95", &r["latency"]);
+        }
+        details(&mut fields, "Deadline · required", &r["deadline"]);
+        details(&mut fields, "Coverage", &r["coverage"]);
+        details(&mut fields, "Policy", &r["policy"]);
+        Self::percentile_fields(&mut fields, r, pipeline)?;
+        Some((format!("Route {} · {route}", i + 1), fields))
+    }
+    fn percentile_fields(fields: &mut Fields, r: &Value, pipeline: bool) -> Option<()> {
+        let checks = if pipeline {
+            &r["percentiles"]
+        } else {
+            &r["policy"]["percentiles"]
+        };
+        if let Some(items) = checks.as_array() {
+            for c in items {
+                let mode = if c["required"] == true {
+                    "required"
+                } else {
+                    "advisory"
+                };
+                let name = format!("p{} · {mode}", c["percentile"]);
+                for (k, val) in c.as_object()? {
+                    if matches!(k.as_str(), "required" | "percentile") {
+                        continue;
+                    }
+                    let estimate = if k.contains("bounds") {
+                        "estimated "
+                    } else {
+                        ""
+                    };
+                    fields.push((
+                        format!(
+                            "{name} · {estimate}{}",
+                            k.replace('_', " ").replace(" pct", " (%)")
+                        ),
+                        show(val),
+                    ));
+                }
+            }
+        }
+        Some(())
     }
     pub fn json(&self) -> String {
         format!(

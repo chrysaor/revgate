@@ -8,7 +8,6 @@
 mod common;
 
 use std::collections::BTreeSet;
-use std::net::TcpListener;
 use std::path::Path;
 use std::process::Output;
 use std::thread;
@@ -476,23 +475,13 @@ fn the_error_body_of_the_store_reaches_stderr_and_the_report_without_a_hidden_ch
 fn an_unparseable_response_is_a_query_failure_with_exit_4() {
     let imbh = FakeImbh::start(|_| (200, r#"{"rows":[]}"#.to_owned()));
 
-    let output = run(&base_args(Some(&imbh.url)));
-
-    assert_eq!(output.status.code(), Some(4));
-    assert_eq!(json_stdout(&output)["status"], "query_failed");
+    common::assert_query_failure(&run(&base_args(Some(&imbh.url))), &schema());
 }
 
 #[test]
 fn an_unreachable_imbh_is_a_query_failure_with_exit_4() {
-    let url = {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        format!("http://{}", listener.local_addr().unwrap())
-    };
-
-    let output = run(&base_args(Some(&url)));
-
-    assert_eq!(output.status.code(), Some(4));
-    assert_eq!(json_stdout(&output)["status"], "query_failed");
+    let args = base_args(Some(&common::closed_endpoint()));
+    common::assert_query_failure(&run(&args), &schema());
 }
 
 #[test]
@@ -1340,7 +1329,7 @@ mod over_tls {
 
     #[test]
     fn a_stalled_tls_handshake_still_ends_within_the_timeout() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("https://{}", listener.local_addr().unwrap());
         thread::spawn(move || {
             let held: Vec<TcpStream> = listener.incoming().map(Result::unwrap).collect();
