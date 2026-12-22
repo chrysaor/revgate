@@ -361,13 +361,14 @@ The current Action installs revgate 0.9.0, checks the SHA-256 of the archive aga
 
 | Output | Value |
 | --- | --- |
-| `status` | `pass`, `regression`, `inconclusive`, or `query_failed`. Empty when `compare` wrote no report. |
-| `exit-code` | The exit code of `compare`. |
+| `status` | `pass`, `regression`, `inconclusive`, or `query_failed`. Empty for an unrecognized failure report. |
+| `exit-code` | The exit code of `compare`, or 3 for an invalid success report. |
 | `delta-pp` | The largest `delta_pp` of the judged routes. Empty when no route was judged. |
 | `report` | The path of the JSON report. |
 | `binary` | The path of the revgate binary, for the next commands. |
 
 - Set the store in the `env:` of the step with the variables of `compare`. For ClickHouse, set `REVGATE_STORE: clickhouse`, `REVGATE_CLICKHOUSE_URL`, `REVGATE_CLICKHOUSE_USER`, and `REVGATE_CLICKHOUSE_PASSWORD: ${{ secrets.<name> }}`. The action has no input for a password.
+- The Action checks the compare v1 success report against the requested revision pair, sample floor, limits and route list. A single-route report omits the route name, so the trusted binary must bind it to the request. An empty, contradictory or unsupported success report makes the step fail with `inconclusive` and exit 3. Keep the raw report for diagnosis. Never promote from that file alone. The wrapper relies on the trusted binary for the actual statistical judgment.
 - `routes` takes one route per line, up to 32.
 - `version` installs another release. A version that the action does not pin needs `sha256`, the SHA-256 of the archive for the runner, and for a pinned version `sha256` must equal the pin.
 - `binary` runs a revgate binary that an earlier step built, and nothing is downloaded.
@@ -812,4 +813,4 @@ The example passes the required 5xx check and reports p99 as inconclusive. Use a
 
 The CLI reads a single JSON policy line followed by a JSON evidence document to EOF. Limit policy and evidence to 64 KiB and 512 KiB respectively. The `policy-yaml` feature adds `--yaml` for the policy only. Separate a YAML policy from JSON evidence by a line containing `---`. The YAML subset rejects `&`, `*` and `!`.
 
-With `policy,mcp`, start `revgate mcp --policy-tool` to expose the offline `policy` tool. Pass `policy` and `evidence` as JSON strings. The optional composite Action in `action/policy` takes the same inputs plus a trusted `binary` path. Use compact JSON that fits runner environment limits. Both entry points require evidence and use the same evaluator. Neither reads a store or changes the cluster.
+With `policy,mcp`, start `revgate mcp --policy-tool` to expose the offline `policy` tool. Pass `policy` and `evidence` as JSON strings. The optional composite Action in `action/policy` takes the same inputs plus a trusted `binary` path. Use compact JSON that fits runner environment limits. The policy Action uses Python 3 to check a successful evaluation for a fingerprint, the exact route set and a pass on each required rule. Advisory outcomes can hold or regress without blocking a pass. Both entry points require evidence and use the same evaluator. Neither reads a store or changes the cluster.

@@ -7,6 +7,8 @@ on:
       - .github/workflows/release.yml
       - action.yml
       - action/install.sh
+      - action/compare.py
+      - scripts/check-action.py
       - scripts/check-compat.py
       - scripts/check-upgrade.sh
       - scripts/check-crate.py
