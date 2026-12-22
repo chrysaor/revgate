@@ -139,6 +139,31 @@ INPUTS = {
 }
 
 
+class Policy(unittest.TestCase):
+    def test_policy_success_requires_pass_on_all_required_checks(self):
+        directory, _, _ = workspace(self)
+        binary = os.path.join(directory, "fixture")
+        with open(binary, "w") as script:
+            script.write("#!/bin/sh\ncat >/dev/null\nprintf '%s' \"$BODY\"\n")
+        os.chmod(binary, 0o700)
+        rules = {"floor": 100, "max_age_s": 60, "http_5xx": {"required": "5"}, "p95": "disabled", "p99": {"advisory": {"max_ns": 10}}}
+        policy = {"v": 1, "run": "smoke-42", "baseline": BASELINE, "candidate": CANDIDATE,
+                  "rules": rules, "routes": [{"route": CHECKOUT, "expected": 100}]}
+        row = {"route": CHECKOUT, "http_5xx": "pass", "p99": "inconclusive"}
+        report = {"status": "pass", "fingerprint": "a" * 64, "routes": [row]}
+        for change, expected in [({}, 0), ({"status": "valid"}, 3), ({"routes": []}, 3),
+                                 ({"routes": [dict(row, http_5xx="regression")]}, 3),
+                                 ({"routes": [dict(row, route=CART)]}, 3),
+                                 ({"fingerprint": None}, 3)]:
+            with self.subTest(change=change):
+                result = subprocess.run(["sh", os.path.join(ROOT, "action/policy/run.sh")],
+                                        env=dict(PATH=os.environ["PATH"], BINARY=binary,
+                                                 POLICY=json.dumps(policy), EVIDENCE="{}",
+                                                 BODY=json.dumps(dict(report, **change))),
+                                        capture_output=True, timeout=10)
+                self.assertEqual(result.returncode, expected)
+
+
 class Compare(unittest.TestCase):
     def run_step(self, store, extra_env=None, **inputs):
         directory, output, temp = workspace(self)
@@ -179,6 +204,62 @@ class Compare(unittest.TestCase):
     def report(self, step):
         with open(step.outputs["report"], encoding="utf-8") as report:
             return json.load(report)
+
+    def replay(self, raw, code=0, **inputs):
+        directory, output, temp = workspace(self)
+        binary = os.path.join(directory, "fixture")
+        with open(binary, "w") as script:
+            script.write("#!/bin/sh\nprintf '%s' \"$BODY\"\nexit \"$CODE\"\n")
+        os.chmod(binary, 0o700)
+        env = dict(INPUTS, PATH=os.environ["PATH"], GITHUB_OUTPUT=output, RUNNER_TEMP=temp,
+                   REVGATE_ACTION_BINARY=binary, BODY=raw, CODE=str(code))
+        env.update({f"REVGATE_ACTION_{key.upper()}": value for key, value in inputs.items()})
+        return Step(subprocess.run([sys.executable, "-I", COMPARE], env=env,
+                                   capture_output=True, text=True, timeout=10), output)
+
+    def test_only_a_matching_complete_v1_pass_can_succeed(self):
+        valid = self.report(self.run_step(Store.serving(rows(BASELINE, 100) + rows(CANDIDATE, 100))))
+        self.assertEqual(self.replay(json.dumps(valid)).code, 0)
+        for raw in ["", "null", "{}", "invalid", '{"status":"regression",' + json.dumps(valid)[1:]]:
+            with self.subTest(raw=raw):
+                self.assert_blocked(self.replay(raw))
+        for change in [{"schema_version": 2}, {"schema_version": True}, {"status": "valid"},
+                       {"status": "inconclusive"}, {"expected_per_revision": 99},
+                       {"delta_pp": None}, {"metrics_settled": False}, {"candidate": None},
+                       {"interval_pp": {}}, {"max_delta_pp": 10}, {"delta_pp": 10},
+                       {"policy": {"probes_complete": False}},
+                       {"candidate": dict(valid["candidate"], observed=99)},
+                       {"baseline": dict(valid["baseline"], revision=CANDIDATE)}]:
+            with self.subTest(change=change):
+                self.assert_blocked(self.replay(json.dumps(dict(valid, **change))))
+        self.assert_blocked(self.replay(json.dumps(valid), 1), 1)
+        self.assert_blocked(self.replay(json.dumps(valid), strict="true"))
+        self.assert_blocked(self.replay(json.dumps(valid), max_5xx_pct="1"))
+
+    def test_a_pass_with_explicit_ceiling_and_confidence(self):
+        step = self.run_step(Store.serving(rows(BASELINE, 100) + rows(CANDIDATE, 100)),
+                             strict="true", max_delta_pp="50", max_5xx_pct="50", ceiling_scope="both")
+        self.assertEqual(step.code, 0, step.log)
+        self.assertEqual(self.report(step)["policy"]["confidence"]["reason"], "supported")
+
+    def assert_blocked(self, step, expected=3):
+        self.assertEqual(step.code, expected, step.log)
+        self.assertEqual(step.outputs["exit-code"], str(expected))
+        self.assertNotEqual(step.outputs.get("status"), "pass")
+        self.assertNotIn("delta-pp", step.outputs)
+        self.assertTrue(os.path.isfile(step.outputs["report"]))
+
+    def test_a_pass_requires_every_requested_route(self):
+        spans = rows(BASELINE, 100) + rows(CANDIDATE, 100)
+        spans += rows(BASELINE, 100, route=CART) + rows(CANDIDATE, 100, route=CART)
+        routes = CHECKOUT + "\n" + CART
+        step = self.run_step(Store.serving(spans), routes=routes)
+        self.assertEqual(step.code, 0, step.log)
+        valid = self.report(step)
+        first, second = valid["routes"]
+        for bad in [[], [first], [first, first], [first, None], [first, dict(second, status="regression")]]:
+            with self.subTest(bad=bad):
+                self.assert_blocked(self.replay(json.dumps(dict(valid, routes=bad)), routes=routes))
 
     def test_a_pass_sets_every_output_and_exits_0(self):
         step = self.run_step(Store.serving(rows(BASELINE, 100) + rows(CANDIDATE, 100)))
@@ -506,6 +587,11 @@ if __name__ == "__main__":
     if len(sys.argv) == 3 and sys.argv[1] == "hostile-store":
         Store(500, HOSTILE, int(sys.argv[2]))
         threading.Event().wait()
+    if len(sys.argv) == 3 and sys.argv[1] == "--compat":
+        revgate = os.path.abspath(sys.argv[2])
+        unittest.main(argv=[sys.argv[0], "Compare.test_a_pass_sets_every_output_and_exits_0",
+                            "Compare.test_a_pass_requires_every_requested_route",
+                            "Compare.test_an_inconclusive_run_exits_3_without_a_delta"], verbosity=2)
     if len(sys.argv) != 2:
         print("usage: python3 -I scripts/check-action.py <revgate binary>", file=sys.stderr)
         print("       python3 -I scripts/check-action.py hostile-store <port>", file=sys.stderr)

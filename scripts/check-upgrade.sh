@@ -16,5 +16,6 @@ for version in 0.6.0 0.7.0 0.8.0 "$default" 0.8.0; do
     binary=$(sed -n 's/^binary=//p' "$dir/$version")
     test "$("$binary" --version)" = "revgate $version"
     REVGATE_GOLDEN_BINARY="$binary" cargo test --locked --test golden
+    python3 -I scripts/check-action.py --compat "$binary"
     python3 -I scripts/check-compat.py "$binary"
 done

@@ -4,6 +4,10 @@ This file lists the notable changes in each release. The format follows [Keep a 
 
 ## Unreleased
 
+### Fixed
+
+- The compare and policy Actions now withhold approval when a zero exit code accompanies a missing, incompatible or incomplete verdict.
+
 ### Changed
 
 - The GitHub Action defaults to revgate 0.9.0 and retains earlier release checksums.

@@ -57,10 +57,10 @@ inputs:
     default: ""
 outputs:
   status:
-    description: pass, regression, inconclusive, or query_failed. Empty when compare wrote no report.
+    description: pass, regression, inconclusive, or query_failed. An invalid success report becomes inconclusive.
     value: ${{ steps.compare.outputs.status }}
   exit-code:
-    description: The exit code of compare.
+    description: The compare exit code, or 3 for an invalid success report.
     value: ${{ steps.compare.outputs.exit-code }}
   delta-pp:
     description: The largest delta_pp of the judged routes, in percentage points. Empty when no route was judged.
