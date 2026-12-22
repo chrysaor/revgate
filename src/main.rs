@@ -364,18 +364,18 @@ fn gate(args: &GateArgs) -> Report {
         namespace: &args.namespace,
         deployment: &args.deployment,
     };
-    let chosen = cluster::read_rollout(target, left(5)).and_then(|rollout| {
+    let chosen = cluster::read_gate(target, left(5)).and_then(|(rollout, guard)| {
         let (baseline, candidate) = rollout
             .in_progress()
             .map_err(|reason| reason.message(&args.deployment))?;
         Ok((
             baseline.clone(),
             candidate.clone(),
-            rollout.generation,
+            guard,
             rollout.sides(&baseline.revision, &candidate.revision, true),
         ))
     });
-    let (baseline, candidate, generation, sides) = match chosen {
+    let (baseline, candidate, guard, sides) = match chosen {
         Ok(chosen) => chosen,
         Err(error) => {
             eprintln!("revgate: {error}");
@@ -432,7 +432,7 @@ fn gate(args: &GateArgs) -> Report {
     let result = apply_gate(
         args,
         target,
-        generation,
+        &guard,
         (&baseline, &candidate),
         judged,
         tally,
@@ -447,7 +447,7 @@ fn gate(args: &GateArgs) -> Report {
 fn apply_gate(
     args: &GateArgs,
     target: cluster::Target<'_>,
-    generation: Option<i64>,
+    guard: &cluster::Guard,
     (baseline, candidate): (
         &revgate::domain::ClusterRevision,
         &revgate::domain::ClusterRevision,
@@ -496,7 +496,7 @@ fn apply_gate(
         eprintln!("revgate: dry run: would {verb} {rollout}");
         return judged.with_gate(run);
     }
-    match cluster::write_change(target, generation, change, deadline) {
+    match cluster::write_change(target, guard, change, deadline) {
         Ok(()) => {
             run.applied = true;
             eprintln!("revgate: {done} {rollout}");
@@ -504,7 +504,7 @@ fn apply_gate(
         }
         Err(error) => {
             let error = format!(
-                "the verdict is {verdict}, but revgate did not {verb} the rollout: {error}"
+                "the verdict is {verdict}, but revgate could not confirm {verb} for the rollout: {error}"
             );
             eprintln!("revgate: {error}");
             report::cluster_failed(&error)

@@ -50,32 +50,136 @@ pub fn read_rollout(target: Target<'_>, timeout: Duration) -> Result<Rollout, St
     })
 }
 
-/// Writes `change` to the Deployment, unless its `metadata.generation` is no longer
-/// `generation`: then someone changed its spec after revgate read it, and nothing is written.
-/// Reads the Deployment and its ReplicaSets again and sends one PUT that carries the
-/// `resourceVersion` it read, so the API server refuses it when the Deployment changed in
-/// between. No update starts at or after `deadline`.
+#[derive(PartialEq)]
+pub struct Guard {
+    deployment: String,
+    generation: i64,
+    baseline: Identity,
+    candidate: Identity,
+}
+
+#[derive(PartialEq)]
+struct Identity {
+    uid: String,
+    revision: Revision,
+    number: NonZeroU64,
+    template: k8s_openapi::api::core::v1::PodTemplateSpec,
+}
+
+fn live_uid(metadata: &kube::core::ObjectMeta) -> Result<String, String> {
+    if metadata.deletion_timestamp.is_some() {
+        return Err("rollout object is being deleted".into());
+    }
+    metadata
+        .uid
+        .clone()
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| "missing rollout UID".into())
+}
+
+fn guarded(
+    target: Target<'_>,
+    found: &Deployment,
+    listed: &[ReplicaSet],
+) -> Result<(Rollout, Guard), String> {
+    let deployment = live_uid(&found.metadata)?;
+    let generation = found
+        .metadata
+        .generation
+        .ok_or("missing Deployment generation")?;
+    if found.spec.as_ref().and_then(|spec| spec.paused) != Some(true) {
+        return Err(format!("Deployment {} must be paused", target.deployment));
+    }
+    if found
+        .metadata
+        .resource_version
+        .as_deref()
+        .unwrap_or_default()
+        .is_empty()
+    {
+        return Err("missing Deployment resourceVersion".into());
+    }
+    let rollout = rollout(found, listed)?;
+    let (baseline, candidate) = rollout
+        .in_progress()
+        .map_err(|e| e.message(target.deployment))?;
+    let identity = |side: &ClusterRevision| -> Result<Identity, String> {
+        let number = side.replica_set.revision;
+        let mut matches = listed
+            .iter()
+            .filter(|rs| is_controlled_by(rs, &deployment))
+            .filter(|rs| {
+                rs.metadata
+                    .annotations
+                    .as_ref()
+                    .and_then(|a| a.get(REVISION_ANNOTATION))
+                    .and_then(|n| revision_number(n))
+                    == Some(number)
+            });
+        let rs = matches.next().ok_or("missing rollout ReplicaSet")?;
+        if matches.next().is_some() {
+            return Err("ambiguous ReplicaSet revision".into());
+        }
+        Ok(Identity {
+            uid: live_uid(&rs.metadata)?,
+            revision: side.revision.clone(),
+            number,
+            template: rs
+                .spec
+                .as_ref()
+                .and_then(|s| s.template.clone())
+                .ok_or("missing ReplicaSet template")?,
+        })
+    };
+    let baseline = identity(baseline)?;
+    let candidate = identity(candidate)?;
+    Ok((
+        rollout,
+        Guard {
+            deployment,
+            generation,
+            baseline,
+            candidate,
+        },
+    ))
+}
+
+pub fn read_gate(target: Target<'_>, timeout: Duration) -> Result<(Rollout, Guard), String> {
+    block_on(timeout, async {
+        let client = client(target.context).await?;
+        let (found, listed) = read(&client, target).await?;
+        guarded(target, &found, &listed)
+    })
+}
+
+/// Rereads the paused Deployment and both ReplicaSets before one resourceVersion-conditional PUT.
 pub fn write_change(
     target: Target<'_>,
-    generation: Option<i64>,
+    guard: &Guard,
     change: Change<'_>,
     deadline: Instant,
 ) -> Result<(), String> {
     let time_left = || crate::store::budget(deadline, Instant::now()).map_err(|e| e.to_string());
     let timeout = time_left()?;
-    block_on(timeout, async {
+    let attempted = std::cell::Cell::new(false);
+    let result = block_on(timeout, async {
         let client = client(target.context).await?;
         let (found, listed) = read(&client, target).await?;
-        if found.metadata.generation != generation {
+        if found.metadata.generation != Some(guard.generation) {
             return Err(format!(
                 "Deployment {} changed while revgate judged it, from generation {} to {}",
                 target.deployment,
-                shown(generation),
+                guard.generation,
                 shown(found.metadata.generation)
             ));
         }
+        let (_, current) = guarded(target, &found, &listed)?;
+        if &current != guard {
+            return Err("the Deployment or its rollout ReplicaSets changed".into());
+        }
         let updated = changed(found, &listed, change)?;
         time_left()?;
+        attempted.set(true);
         Api::<Deployment>::namespaced(client, target.namespace.as_str())
             .replace(target.deployment.as_str(), &PostParams::default(), &updated)
             .await
@@ -88,6 +192,13 @@ pub fn write_change(
                 )
             })?;
         Ok(())
+    });
+    result.map_err(|error| {
+        if attempted.get() {
+            format!("{error}. Update unconfirmed, verify the Deployment before retrying")
+        } else {
+            error
+        }
     })
 }
 

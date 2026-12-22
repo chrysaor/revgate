@@ -87,6 +87,9 @@ impl FakeImbh {
                     all.len() - 1
                 };
                 let (status, header, body) = respond(index, &request_line);
+                if status == 0 {
+                    continue;
+                }
                 let head = format!(
                     "HTTP/1.1 {status} Fake\r\n{header}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     body.len()
