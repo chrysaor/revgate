@@ -474,13 +474,13 @@ impl Policy {
             };
             result
         });
-        if self.incomplete_probes {
-            kind = kind.max(Kind::Inconclusive);
-        }
         let rate_kind = kind;
         kind = kind.max(worst(
             percentiles.iter().filter(|p| p.required).map(|p| p.kind),
         ));
+        if self.incomplete_probes {
+            kind = Kind::Inconclusive;
+        }
         Some(Assessment {
             rate_kind,
             percentiles,

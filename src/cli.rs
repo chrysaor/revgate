@@ -436,6 +436,9 @@ pub struct ClusterArgs {
 
 #[derive(Debug, Args)]
 pub struct CompareArgs {
+    /// Match every span to a reply recorded by send for this run.
+    #[arg(long, requires = "run_id", conflicts_with = "rate_from")]
+    pub probe_file: Option<std::path::PathBuf>,
     #[command(flatten)]
     pub store: StoreArgs,
     /// Kubernetes namespace of the Deployment.
@@ -826,6 +829,9 @@ impl HttpMethod {
 
 #[derive(Debug, Args)]
 pub struct SendArgs {
+    /// Create a file of trace IDs, revision headers and HTTP statuses for compare.
+    #[arg(long)]
+    pub probe_file: Option<std::path::PathBuf>,
     /// URL of the app under test, starting with `http://` or `https://`. Every request goes
     /// to it, and a redirect is counted, not followed.
     #[arg(long, value_parser = Url::parse)]

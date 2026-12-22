@@ -3364,3 +3364,81 @@ fn mutation_partial_http_cannot_approve_complete_looking_spans() {
     assert_eq!(json_stdout(&out)["status"], "query_failed");
     assert!(!String::from_utf8_lossy(&out.stdout).contains("trace_id"));
 }
+
+#[test]
+fn probe_receipts_bind_each_observed_request_to_one_answer() {
+    let dir = std::env::temp_dir().join(format!("revgate-probes-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("replies.json");
+    let file = path.to_str().unwrap();
+    let app = FakeImbh::responding("http", Ok, |i, _| {
+        let revision = if i == 0 { BASELINE } else { CANDIDATE };
+        (
+            200,
+            format!("x-revgate-revision: {revision}\r\n"),
+            String::new(),
+        )
+    });
+    let send = [
+        "send",
+        "--url",
+        &app.url,
+        "--count",
+        "2",
+        "--run-id",
+        "smoke-42",
+        "--probe-file",
+        file,
+    ]
+    .map(String::from);
+    let output = run(&send);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(run(&send).status.code(), Some(2));
+    assert_eq!(app.request_count(), 2);
+    let data: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let mut spans = vec![row(BASELINE, 1, json!(200)), row(CANDIDATE, 2, json!(200))];
+    for (i, r) in app.requests.lock().unwrap().iter().enumerate() {
+        let (_, parent) = r.headers.iter().find(|(k, _)| k == "traceparent").unwrap();
+        spans[i]["trace_id"] = json!(&parent[3..35]);
+    }
+    let check = |rows: Vec<Value>, code| {
+        let store = FakeImbh::serving(rows);
+        let mut args = with(base_args(Some(&store.url)), "--expected-per-revision", "1");
+        args.extend(["--probe-file", file].map(String::from));
+        let output = run(&args);
+        assert_eq!(output.status.code(), Some(code), "{output:?}");
+    };
+    check(spans.clone(), 0);
+    for (key, val) in [
+        ("trace_id", json!(trace_id(BASELINE, 9))),
+        ("revision", json!(CANDIDATE)),
+        ("http_status", json!(500)),
+    ] {
+        let mut wrong = spans.clone();
+        wrong[0][key] = val;
+        check(wrong, 3);
+    }
+    let mut extra = spans.clone();
+    extra.push(row(BASELINE, 3, json!(200)));
+    check(extra, 3);
+    let mut repeated = spans.clone();
+    repeated[1]["trace_id"] = spans[0]["trace_id"].clone();
+    repeated[1]["revision"] = json!(BASELINE);
+    check(repeated, 3);
+    for (key, val) in [
+        ("run_id", json!("other")),
+        ("requested", json!(3)),
+        ("answers", json!([data["answers"][0], data["answers"][0]])),
+    ] {
+        let mut wrong = data.clone();
+        wrong[key] = val;
+        std::fs::write(&path, wrong.to_string()).unwrap();
+        check(spans.clone(), 4);
+    }
+    let mut unknown = data;
+    unknown["answers"][0][1] = json!("unknown");
+    std::fs::write(&path, unknown.to_string()).unwrap();
+    check(spans, 3);
+    std::fs::remove_file(&path).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+}

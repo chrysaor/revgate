@@ -11,6 +11,10 @@ class KindSuite(unittest.TestCase):
         with tempfile.TemporaryDirectory() as work:
             stub = Path(work) / "revgate"
             stub.write_text("""#!/bin/sh
+case "$*" in
+  *test-probe*|*"--probe-file $REPORT_DIR/replies.json"*) ;;
+  *) exit 42 ;;
+esac
 if [ "$1" = send ]; then
     echo "$REPLIES"
     echo send >> "$REPORT_DIR/calls"
@@ -25,6 +29,7 @@ fi
             stub.chmod(0o755)
             for b, c, seen_b, seen_c, result, expected in [
                 (90, 110, 90, 90, 0, 3),
+                (90, 110, 90, 90, 1, 3),
                 (110, 90, 90, 90, 0, 3),
                 (90, 110, 91, 110, 0, 3),
                 (90, 109, 90, 109, 0, 3),

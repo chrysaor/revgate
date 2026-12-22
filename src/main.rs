@@ -97,6 +97,7 @@ fn compare_before(args: &CompareArgs, deadline: Instant) -> Report {
         window,
         coverage,
         histograms,
+        incomplete_probes,
         unsettled,
     } = match collect_sample(args, sample, baseline, candidate, timeout) {
         Ok(result) => result,
@@ -111,7 +112,7 @@ fn compare_before(args: &CompareArgs, deadline: Instant) -> Report {
         args.max_delta_pp,
         args.max_p95_increase_pct,
         revgate::verdict::Policy {
-            incomplete_probes: false,
+            incomplete_probes,
             strict: args.strict,
             ceiling: args.ceiling,
             both: args.ceiling_scope.as_deref() == Some("both"),
@@ -136,6 +137,7 @@ struct Collected {
     window: Option<revgate::domain::LiveWindow>,
     coverage: Option<(RateSource, Vec<revgate::domain::Coverage>)>,
     histograms: Option<Vec<revgate::domain::HistogramPair>>,
+    incomplete_probes: bool,
     unsettled: Vec<revgate::domain::Route>,
 }
 
@@ -156,6 +158,7 @@ fn collect_sample(
             args.store.attributes(),
         )
     };
+    let mut incomplete_probes = false;
     let mut unsettled = Vec::new();
     let mut record = |counts: &Vec<revgate::domain::CountedRequests>| {
         unsettled = args
@@ -170,15 +173,30 @@ fn collect_sample(
         Sample::Run(run_id) => {
             let client = open(&args.store);
             let query = args.span_query(run_id, baseline, candidate);
-            let polled = match args.rate_from {
-                RateFrom::Spans => store::poll(
+            let polled = match (args.rate_from, args.probe_file.as_deref()) {
+                (RateFrom::Spans, Some(path)) => {
+                    let probes = target::load_probes(path, &query.run_id)?;
+                    store::poll_probes(
+                        client.as_ref(),
+                        &query,
+                        Some(&probes),
+                        args.expected_per_revision,
+                        timeout,
+                        args.poll_interval,
+                    )
+                    .map(|(rows, complete)| {
+                        incomplete_probes = !complete;
+                        rows
+                    })
+                }
+                (RateFrom::Spans, None) => store::poll(
                     client.as_ref(),
                     &query,
                     args.expected_per_revision,
                     timeout,
                     args.poll_interval,
                 ),
-                RateFrom::Metrics => {
+                (RateFrom::Metrics, _) => {
                     let metrics = metrics();
                     store::poll_counted(
                         client.as_ref(),
@@ -228,6 +246,7 @@ fn collect_sample(
         window,
         coverage,
         histograms,
+        incomplete_probes,
         unsettled,
     })
 }
@@ -367,21 +386,24 @@ fn gate(args: &GateArgs) -> Report {
         "revgate: the rollout of Deployment {} is at revision {}: baseline {}, candidate {}",
         args.deployment, candidate.replica_set.revision, baseline.revision, candidate.revision
     );
-    let tally = SendTally::of(args.count, &target::send(&args.plan(), left(5)));
+    let replies = target::send(&args.plan(), left(5));
+    let tally = SendTally::of(args.count, &replies);
+    let probes = revgate::send::Probes::from_answers(args.count, &replies);
     eprintln!(
         "revgate: sent {} of {} requests, {} answered",
         tally.sent, tally.requested, tally.answered
     );
     let client = open(&args.store);
     let query = args.span_query(baseline.revision.clone(), candidate.revision.clone());
-    let judged = match store::poll(
+    let judged = match store::poll_probes(
         client.as_ref(),
         &query,
+        probes.as_ref(),
         args.expected_per_revision,
         left(9),
         args.poll_interval,
     ) {
-        Ok(observations) => report::compare_with_policy(
+        Ok((observations, complete)) => report::compare_with_policy(
             &judge_routes(
                 observations,
                 args.expected_per_revision,
@@ -393,7 +415,7 @@ fn gate(args: &GateArgs) -> Report {
             args.max_p95_increase_pct,
             revgate::verdict::Policy {
                 strict: args.strict,
-                incomplete_probes: !tally.is_complete(),
+                incomplete_probes: !complete,
                 ..Default::default()
             },
         )
@@ -591,8 +613,22 @@ fn trace(args: &TraceArgs) -> Report {
 }
 
 fn send(args: &SendArgs) -> Report {
+    let receipts = match args
+        .probe_file
+        .as_ref()
+        .map(std::fs::File::create_new)
+        .transpose()
+    {
+        Ok(file) => file,
+        Err(error) => Cli::reject(error.to_string()),
+    };
     let outcomes = target::send(&args.plan(), args.timeout);
     let tally = SendTally::of(args.count, &outcomes);
+    if let Some(file) = receipts
+        && let Err(error) = target::save_probes(file, &args.run_id, args.count, &outcomes)
+    {
+        Cli::reject(error);
+    }
     eprintln!(
         "revgate: sent {} of {} requests, {} answered",
         tally.sent, tally.requested, tally.answered
@@ -722,6 +758,9 @@ fn read_line(input: &mut impl BufRead, limit: usize) -> io::Result<Line> {
 #[cfg(feature = "mcp")]
 fn run_tool(argv: &[String], store: &StoreArgs) -> Result<Report, String> {
     match Cli::parse_tool_call(argv, store)? {
+        Command::Compare(args) if args.probe_file.is_some() => {
+            Err("probe files require the CLI".into())
+        }
         Command::Compare(args) => Ok(compare(&args)),
         Command::Revisions(args) => Ok(revisions(&args)),
         Command::Doctor(args) => Ok(doctor(&args)),
