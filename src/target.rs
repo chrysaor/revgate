@@ -137,6 +137,68 @@ pub fn send(plan: &Plan, timeout: Duration) -> Vec<Outcome> {
     sent.into_iter().map(|(_, outcome)| outcome).collect()
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Receipts {
+    run_id: String,
+    requested: u64,
+    answers: Vec<(String, String, u16)>,
+}
+
+pub fn save_probes(
+    file: std::fs::File,
+    run: &RunId,
+    requested: u64,
+    outcomes: &[Outcome],
+) -> Result<(), String> {
+    let answers = outcomes
+        .iter()
+        .filter_map(|o| {
+            let Outcome::Answered(a) = o else { return None };
+            Some((
+                a.trace_id.as_str().to_owned(),
+                a.revision.as_ref()?.to_string(),
+                a.status.code(),
+            ))
+        })
+        .collect();
+    serde_json::to_writer(
+        file,
+        &Receipts {
+            run_id: run.to_string(),
+            requested,
+            answers,
+        },
+    )
+    .map_err(|e| e.to_string())
+}
+
+pub fn load_probes(path: &std::path::Path, run: &RunId) -> Result<crate::send::Probes, String> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let invalid = "invalid or incomplete probe file";
+    if !(1..=16_000_000).contains(&file.metadata().map_err(|e| e.to_string())?.len()) {
+        return Err(invalid.into());
+    }
+    let data: Receipts = serde_json::from_reader(file.take(16_000_000)).map_err(|_| invalid)?;
+    if data.run_id != run.as_str() {
+        return Err("probe run ID mismatch".into());
+    }
+    let outcomes = data
+        .answers
+        .into_iter()
+        .map(|(id, revision, code)| {
+            Some(Outcome::Answered(Answer {
+                trace_id: id.parse().ok()?,
+                revision: Some(revision.parse().ok()?),
+                status: HttpStatus::try_from(code).ok()?,
+            }))
+        })
+        .collect::<Option<Vec<_>>>()
+        .ok_or(invalid)?;
+    crate::send::Probes::from_answers(data.requested, &outcomes).ok_or_else(|| invalid.to_owned())
+}
+
 /// A trace ID and a parent span ID for one request, from the keyed hash of its index. Both
 /// are never zero, as W3C Trace Context requires.
 fn trace_context(ids: &RandomState, index: u64) -> (TraceId, u64) {

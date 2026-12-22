@@ -697,7 +697,7 @@ fn policy_facts(facts: &mut Vec<Vec<Cell>>, output: &Judged<'_>) {
         if p.probes_complete == Some(false) {
             facts.push(vec![
                 left("probes"),
-                left("some requested probes were unanswered"),
+                left("probe replies and observed spans do not match"),
             ]);
         }
         facts.push(vec![left("relative"), left(format!("{:?}", p.relative))]);
@@ -1791,7 +1791,7 @@ mod tests {
                     assert_eq!(output.gate_action(), Nothing);
                     let text = render(&output, &rerun(), false);
                     assert_eq!(
-                        text.contains("some requested probes were unanswered"),
+                        text.contains("probe replies and observed spans do not match"),
                         policy.incomplete_probes,
                         "{text}"
                     );

@@ -55,6 +55,63 @@ pub struct SendTally {
     pub first_error: Option<String>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum Match {
+    Missing,
+    Invalid,
+    Complete,
+}
+
+pub struct Probes(BTreeMap<TraceId, (Revision, HttpStatus)>);
+
+impl Probes {
+    pub fn from_answers(requested: u64, outcomes: &[Outcome]) -> Option<Self> {
+        let mut replies = BTreeMap::new();
+        for outcome in outcomes {
+            let Outcome::Answered(answer) = outcome else {
+                return None;
+            };
+            let pair = (answer.revision.clone()?, answer.status);
+            if replies.insert(answer.trace_id.clone(), pair).is_some() {
+                return None;
+            }
+        }
+        (requested != 0 && requested == replies.len() as u64).then_some(Self(replies))
+    }
+
+    pub fn check(
+        &self,
+        baseline: &Revision,
+        candidate: &Revision,
+        spans: &[crate::domain::RoutedSpan],
+    ) -> Match {
+        if self
+            .0
+            .values()
+            .any(|(r, _)| r != baseline && r != candidate)
+        {
+            return Match::Invalid;
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for row in spans {
+            let span = &row.span;
+            let Some((revision, status)) = self.0.get(&span.trace_id) else {
+                return Match::Invalid;
+            };
+            if revision != &span.revision
+                || status != &span.http_status
+                || !seen.insert(&span.trace_id)
+            {
+                return Match::Invalid;
+            }
+        }
+        if seen.len() == self.0.len() {
+            Match::Complete
+        } else {
+            Match::Missing
+        }
+    }
+}
 impl SendTally {
     /// Tallies the outcomes of the sent requests, in the order they were sent.
     pub fn of(requested: u64, outcomes: &[Outcome]) -> Self {
@@ -140,6 +197,16 @@ mod tests {
             status: HttpStatus::try_from(status).unwrap(),
             revision: revision.map(|r| r.parse().unwrap()),
         })
+    }
+
+    #[test]
+    fn a_probe_set_needs_nonempty_distinct_labeled_answers() {
+        assert!(Probes::from_answers(0, &[]).is_none());
+        let a = answer(1, 200, Some("blue"));
+        assert!(Probes::from_answers(1, std::slice::from_ref(&a)).is_some());
+        assert!(Probes::from_answers(2, &[a.clone(), a]).is_none());
+        assert!(Probes::from_answers(1, &[answer(2, 200, None)]).is_none());
+        assert!(Probes::from_answers(1, &[Outcome::Unanswered("lost".into())]).is_none());
     }
 
     fn evidence(trace: u128, status: u16) -> Evidence {

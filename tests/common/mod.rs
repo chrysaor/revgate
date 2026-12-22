@@ -57,6 +57,17 @@ impl FakeImbh {
         header: &'static str,
         respond: impl Fn(usize, &str) -> (u16, String) + Send + 'static,
     ) -> Self {
+        Self::responding(scheme, accept, move |i, line| {
+            let (code, body) = respond(i, line);
+            (code, header.to_owned(), body)
+        })
+    }
+
+    pub fn responding<S: Read + Write>(
+        scheme: &str,
+        accept: impl Fn(TcpStream) -> io::Result<S> + Send + 'static,
+        respond: impl Fn(usize, &str) -> (u16, String, String) + Send + 'static,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("{scheme}://{}", listener.local_addr().unwrap());
         let requests = Arc::new(Mutex::new(Vec::new()));
@@ -75,7 +86,7 @@ impl FakeImbh {
                     all.push(request);
                     all.len() - 1
                 };
-                let (status, body) = respond(index, &request_line);
+                let (status, header, body) = respond(index, &request_line);
                 let head = format!(
                     "HTTP/1.1 {status} Fake\r\n{header}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     body.len()

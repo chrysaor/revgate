@@ -409,6 +409,37 @@ pub fn poll(
     )
 }
 
+pub fn poll_probes(
+    store: &dyn TraceStore,
+    query: &SpanQuery,
+    probes: Option<&crate::send::Probes>,
+    expected: NonZeroU64,
+    timeout: Duration,
+    interval: Duration,
+) -> Result<(Vec<RouteObservation>, bool), QueryError> {
+    use crate::send::Match;
+    let (observations, state) = poll_until(
+        |deadline, attempt| {
+            let spans = store.spans(query, remaining(deadline)?)?;
+            let state = probes.map_or(Match::Invalid, |p| {
+                p.check(&query.baseline, &query.candidate, &spans)
+            });
+            let observations = RouteObservation::of_routes(
+                &query.routes,
+                &query.baseline,
+                &query.candidate,
+                &spans,
+            );
+            progress(attempt, &observations, expected, "spans");
+            Ok((observations, state))
+        },
+        |(_, state)| *state != Match::Missing,
+        timeout,
+        interval,
+    )?;
+    Ok((observations, state == Match::Complete))
+}
+
 /// Polls as `poll` does, with the request counts of `count` in place of the span counts of
 /// each route. The spans still give the failures and the durations. Polling also waits until
 /// the counts are settled, so that a count that reached `expected` before the metrics of the

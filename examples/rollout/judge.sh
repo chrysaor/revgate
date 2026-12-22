@@ -85,7 +85,7 @@ until [ "$(answered "$report_dir/probe.json" "$baseline")" -gt 0 ] && [ "$(answe
 done
 
 say "sending $requests requests of run $run_id"
-revgate send --url "$app_url" --run-id "$run_id" --count "$requests" --concurrency 4 --timeout "$timeout" --output json \
+revgate send --probe-file "$report_dir/replies.json" --url "$app_url" --run-id "$run_id" --count "$requests" --concurrency 4 --timeout "$timeout" --output json \
 	>"$report_dir/send.json" && send_status=0 || send_status=$?
 if [ "$send_status" -ne 0 ]; then
 	say "no verdict: revgate send exited $send_status, $(status_word "$report_dir/send.json"), so some requests got no response"
@@ -113,7 +113,7 @@ fi
 say "comparing $baseline and $candidate with at least $expected spans each"
 remaining=3
 while :; do
-	revgate compare --namespace "$namespace" --deployment "$deployment" --route "$route" --run-id "$run_id" \
+	revgate compare --probe-file "$report_dir/replies.json" --namespace "$namespace" --deployment "$deployment" --route "$route" --run-id "$run_id" \
 		--baseline "$baseline" --candidate "$candidate" --expected-per-revision "$expected" \
 		--max-delta-pp "$max_delta_pp" --timeout "$timeout" --output json \
 		>"$report_dir/compare.json" && compare_status=0 || compare_status=$?
@@ -133,14 +133,18 @@ while :; do
 	remaining=$((remaining - 1))
 	sleep 1
 done
-if [ "$compare_status" -eq 0 ] && ! jq -e --arg baseline "$baseline" --arg candidate "$candidate" \
+if [ "$compare_status" -eq 0 ] || [ "$compare_status" -eq 1 ]; then
+    verdict=pass
+    if [ "$compare_status" -eq 1 ]; then verdict=regression; fi
+    if ! jq -e --arg verdict "$verdict" --arg baseline "$baseline" --arg candidate "$candidate" \
     --arg base "$baseline_answered" --arg cand "$candidate_answered" '
-    .status == "pass" and .baseline.revision == $baseline and .candidate.revision == $candidate and
+    .status == $verdict and .baseline.revision == $baseline and .candidate.revision == $candidate and
     .baseline.observed == ($base | tonumber) and .candidate.observed == ($cand | tonumber)
 ' "$report_dir/compare.json" >/dev/null; then
 	mv "$report_dir/compare.json" "$report_dir/unverified.json"
 	say "no verdict: collected spans do not match replies per revision, see $report_dir/unverified.json"
 	exit 3
+    fi
 fi
 cat "$report_dir/compare.json"
 

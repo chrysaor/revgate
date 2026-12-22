@@ -6,6 +6,8 @@ This file lists the notable changes in each release. The format follows [Keep a 
 
 ### Fixed
 
+- Match every gate and rollout Job probe to its trace, revision and HTTP status. Hold both actions when coverage is incomplete. Standalone send and compare can share a new `--probe-file`.
+
 - Withhold late verdicts after response decoding and evaluation. Check the remaining write budget again immediately before updating a Deployment.
 
 - Reject partial trace-store responses, mismatched ClickHouse row counts, reported ClickHouse exceptions and unconfirmed Tempo search results before judging the sample.
