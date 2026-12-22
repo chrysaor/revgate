@@ -891,3 +891,28 @@ fn a_trace_that_clickhouse_does_not_hold_is_not_found_with_exit_6() {
         format!("revgate: trace {TRACE}: no spans in ClickHouse\n")
     );
 }
+
+#[test]
+fn mutation_partial_clickhouse_never_approves_enough_spans() {
+    let mut spans = rows(BASELINE, 100, 0);
+    spans.extend(rows(CANDIDATE, 100, 0));
+    let check = |body: Value, header: &'static str| {
+        let server = FakeImbh::with_header(header, body.to_string());
+        let out = run(&compare_args(&server.url), &login(&password()));
+        assert_eq!(out.status.code(), Some(4));
+        assert_eq!(json_stdout(&out, COMPARE_SCHEMA)["status"], "query_failed");
+        assert!(!stdout_and_stderr(&out).contains("redaction-sentinel"));
+    };
+    for count in [0, 199, 201] {
+        check(json!({"data":spans,"rows":count}), "");
+    }
+    check(json!({"data":spans}), "");
+    check(
+        json!({"data":spans,"rows":200,"exception":"redaction-sentinel"}),
+        "",
+    );
+    check(
+        json!({"data":spans,"rows":200}),
+        "X-ClickHouse-Exception-Code: 159\r\n",
+    );
+}

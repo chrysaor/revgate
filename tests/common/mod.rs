@@ -127,7 +127,7 @@ pub fn clickhouse_body(rows: Vec<Value>) -> String {
     serde_json::json!({
         "meta": [],
         "data": rows,
-        "rows": 0,
+        "rows": rows.len(),
         "statistics": {"elapsed": 0.001, "rows_read": 0, "bytes_read": 0},
     })
     .to_string()

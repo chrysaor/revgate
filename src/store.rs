@@ -258,6 +258,16 @@ fn answer(
     mut response: ureq::http::Response<ureq::Body>,
 ) -> Result<String, QueryError> {
     let status = response.status();
+    if status.is_success()
+        && (status != ureq::http::StatusCode::OK
+            || response
+                .headers()
+                .contains_key("X-ClickHouse-Exception-Code"))
+    {
+        return Err(QueryError::new(format!(
+            "{store} returned an incomplete response"
+        )));
+    }
     let text = response
         .body_mut()
         .with_config()

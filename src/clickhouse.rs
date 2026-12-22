@@ -249,16 +249,25 @@ impl TraceQuery {
 #[derive(Deserialize)]
 struct Answer<R> {
     data: Vec<R>,
+    rows: usize,
+    #[serde(default)]
+    exception: Option<serde::de::IgnoredAny>,
 }
 
 fn decode_rows<R: DeserializeOwned>(body: &str) -> Result<Vec<R>, QueryError> {
-    serde_json::from_str::<Answer<R>>(body)
-        .map(|answer| answer.data)
-        .map_err(|e| {
-            QueryError::new(format!(
-                "ClickHouse response is not a JSON answer of span rows: {e}"
-            ))
-        })
+    let answer = serde_json::from_str::<Answer<R>>(body).map_err(|e| {
+        QueryError::new(format!(
+            "ClickHouse response is not a JSON answer of span rows: line {}, column {}",
+            e.line(),
+            e.column()
+        ))
+    })?;
+    if answer.exception.is_some() || answer.rows != answer.data.len() {
+        return Err(QueryError::new(
+            "ClickHouse returned incomplete span rows".into(),
+        ));
+    }
+    Ok(answer.data)
 }
 
 /// Parses a `FORMAT JSON` answer of `SpanQuery::clickhouse_sql` with `rows::spans`.
@@ -612,7 +621,7 @@ mod tests {
     }
 
     fn answer(rows: serde_json::Value) -> String {
-        json!({"meta": [], "data": rows, "rows": 0}).to_string()
+        json!({"meta": [], "data": rows, "rows": rows.as_array().unwrap().len()}).to_string()
     }
 
     fn doctor_query(run_id: Option<&str>, route: Option<&str>) -> DoctorQuery {

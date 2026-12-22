@@ -161,6 +161,14 @@ impl DoctorQuery {
 struct SearchAnswer {
     #[serde(default)]
     traces: Vec<FoundTrace>,
+    metrics: Option<SearchMetrics>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SearchMetrics {
+    completed_jobs: std::num::NonZeroU32,
+    total_jobs: std::num::NonZeroU32,
 }
 
 #[derive(Deserialize)]
@@ -271,8 +279,22 @@ struct Answer {
 }
 
 fn search_answer(body: &str, limit: usize) -> Result<Answer, QueryError> {
-    let answer: SearchAnswer = serde_json::from_str(body)
-        .map_err(|e| QueryError::new(format!("Tempo response is not a search answer: {e}")))?;
+    let answer: SearchAnswer = serde_json::from_str(body).map_err(|e| {
+        QueryError::new(format!(
+            "Tempo response is not a search answer: line {}, column {}",
+            e.line(),
+            e.column()
+        ))
+    })?;
+    match answer.metrics {
+        Some(metrics) if metrics.completed_jobs == metrics.total_jobs => {}
+        None if answer.traces.is_empty() => {}
+        _ => {
+            return Err(QueryError::new(
+                "Tempo search job completion is unconfirmed".into(),
+            ));
+        }
+    }
     let mut cut = (answer.traces.len() >= limit).then(|| {
         format!("Tempo returned {limit} traces, the most that revgate asks for, so the answer may be cut")
     });

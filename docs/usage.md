@@ -398,6 +398,7 @@ revgate compare --namespace demo --deployment checkout --run-id smoke-42 --route
 	--baseline 64b8d95f77 --candidate 75bc9649b6 --expected-per-revision 100
 ```
 
+- Trace queries require HTTP 200, no ClickHouse exception header or non-null exception value and an exact match between the reported row count and the data array length. Other successful HTTP codes, including 206, cannot authorize promotion on any trace store.
 - revgate reads over the HTTP interface, port 8123 by default, not the native port 9000 that the exporter writes to. `https://` and `--clickhouse-ca-file` work as `--imbh-url` and `--imbh-ca-file` do.
 - `--clickhouse-database` and `--clickhouse-table` default to `otel` and `otel_traces`, the defaults of the exporter. Set them to its `database` and `traces_table_name`.
 - The user and the password come only from `REVGATE_CLICKHOUSE_USER` and `REVGATE_CLICKHOUSE_PASSWORD`, and travel in headers. No flag takes them, and a URL with a user, a password, or a query is an argument error.
@@ -424,6 +425,7 @@ revgate compare --namespace demo --deployment checkout --run-id smoke-42 --route
 ```
 
 - revgate reads the HTTP API, port 3200 by default. `https://` and `--tempo-ca-file` work as `--imbh-url` and `--imbh-ca-file` do. revgate sends no credential.
+- Nonempty search results must include positive, equal `metrics.completedJobs` and `metrics.totalJobs` in the [Tempo response](https://github.com/grafana/tempo/blob/main/pkg/tempopb/tempo.proto). Missing or conflicting job counts give `query_failed` even with enough spans. Empty results without metrics still support diagnostics. Completed search jobs alone cannot prove all requests were ingested.
 - Each search looks back `--tempo-window` from now, one hour by default and at most 168 hours.
 - Record the status as an integer attribute. A search shows a status recorded as the string `"500"` as no value, so `compare` fails with `query_failed` and `doctor` names the spans.
 - Tempo keeps at most 10000 live traces per tenant by default and drops the spans of more. For a run of more requests, raise `max_traces_per_user` in the overrides of Tempo.
