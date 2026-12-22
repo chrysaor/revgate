@@ -1,0 +1,59 @@
+{
+  "start": 100,
+  "warmup": 10,
+  "width": 10,
+  "count": 4,
+  "max_wait": 60,
+  "now": 151,
+  "routes": [
+    {
+      "route": "GET /checkout",
+      "min": 500,
+      "candidate_bps": 5000,
+      "tolerance_bps": 100,
+      "budget_ppm": 1000,
+      "consecutive": 2,
+      "short": 2,
+      "short_limit": 4,
+      "long_limit": 3,
+      "windows": [
+        {
+          "start": 110,
+          "end": 120,
+          "ready": 121,
+          "quality": "complete",
+          "baseline": 1000,
+          "candidate": 1000,
+          "http_5xx": 1
+        },
+        {
+          "start": 120,
+          "end": 130,
+          "ready": 131,
+          "quality": "complete",
+          "baseline": 1000,
+          "candidate": 1000,
+          "http_5xx": 1
+        },
+        {
+          "start": 130,
+          "end": 140,
+          "ready": 141,
+          "quality": "complete",
+          "baseline": 1000,
+          "candidate": 1000,
+          "http_5xx": 1
+        },
+        {
+          "start": 140,
+          "end": 150,
+          "ready": 151,
+          "quality": "complete",
+          "baseline": 1000,
+          "candidate": 1000,
+          "http_5xx": 1
+        }
+      ]
+    }
+  ]
+}

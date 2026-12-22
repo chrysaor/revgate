@@ -1651,3 +1651,56 @@ fn collector_fails_closed_on_unsupported_histograms_and_restarts() {
         "partial_run"
     );
 }
+
+#[path = "../examples/windows/decision.rs"]
+mod windows;
+
+#[test]
+fn sustained_counter_replay() {
+    let mut outcomes = Vec::new();
+    for ch in [false, true] {
+        let mut frozen = Vec::new();
+        for (i, f) in [6, 6, 9, 9].into_iter().enumerate() {
+            let mut rows = fixture(10000, f);
+            let offset = i as u64 * 900;
+            for row in &mut rows {
+                for point in row["values"].as_array_mut().unwrap() {
+                    point[0] = json!(point[0].as_u64().unwrap() + offset);
+                }
+            }
+            let data = if ch {
+                clickhouse_rows(rows)
+            } else {
+                matrix(rows)
+            };
+            let server = FakeImbh::start(move |_| (200, data.to_string()));
+            let mut args = source_args(&server, &[], ch);
+            let until = args.iter_mut().find(|v| v.ends_with("00:00:00Z")).unwrap();
+            *until = format!("2026-01-01T00:{:02}:00Z", i * 15);
+            let out = run_with_env(
+                &args,
+                &[
+                    ("REVGATE_PROMETHEUS_TOKEN", "test"),
+                    ("REVGATE_CLICKHOUSE_PASSWORD", "test"),
+                ],
+            );
+            assert_eq!(
+                out.status.code(),
+                Some(if f == 6 { 0 } else { 1 }),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let r: Value = serde_json::from_slice(&out.stdout).unwrap();
+            let end = END + offset;
+            frozen.push(json!({"start":end-900,"end":end,"ready":end,"quality":r["coverage"]["reason"],
+                "baseline":r["baseline"]["observed"],"candidate":r["candidate"]["observed"],"http_5xx":r["candidate"]["http_5xx"]}));
+        }
+        let data = json!({"start":END-900,"warmup":0,"width":900,"count":4,"max_wait":3700,"now":END+2700,
+        "routes":[{"route":"GET /checkout","min":10000,"candidate_bps":5000,"tolerance_bps":0,
+        "budget_ppm":100,"consecutive":2,"short":2,"short_limit":9,"long_limit":7,"windows":frozen}]});
+        let result = windows::evaluate(&data.to_string()).unwrap();
+        assert_eq!(result["status"], "regression", "{result}");
+        outcomes.push(result);
+    }
+    assert_eq!(outcomes[0], outcomes[1]);
+}

@@ -53,3 +53,24 @@ Create a private output directory for each invocation and set `REVGATE_REPORT_DI
 The report starts with the verdict and blocking checks, followed by the selected policy, coverage and counts. Unknown means the observation was unavailable. Omitted means the policy did not request that objective. The HTML needs no network or JavaScript. Use the browser print dialog for A4 or Letter PDF output. Share only after reviewing the route labels. Use normalized routes without identifiers or credentials. Query parameters and URL-like routes are redacted.
 
 Use a dedicated local directory with locking and atomic rename support. After it acquires the directory lock, the program replaces an old result with a hold page before parsing arguments. A completed page replaces the hold only after stdout succeeds. On a lock or filesystem error a prior file can still exist. Always verify the exit code of the current job before using its artifact. No upload occurs.
+
+## Replay fixed SLO windows
+
+Run `cargo run --locked --example windows < examples/windows/pass.json` from source. This optional Rust example adds a required check to an existing decision. Never promote on this output alone. A trusted producer must pin the rollout, revisions, routes, policy and clock, verify coverage and freeze counts before evaluation. Include every mandatory route even when evidence is unavailable. This example cannot detect a producer omitting a route from the plan or falsely asserting completeness.
+
+Set times in seconds. Skip warmup after start, then collect 2–256 adjacent equal windows per route, in order. Use counter differences between each pair of boundaries. Only complete windows with a finalization time from end through now count. Emit a non-complete quality for resets, partial queries or unknown coverage. Missing, repeated, displaced, delayed or extra windows hold. Retry the same plan only to fill missing observations. Never replace finalized observations, slide boundaries or restart the clock. Stop at the first complete evaluation or at start plus max_wait, whichever comes first. At or beyond that deadline the outcome is always hold.
+
+Both revisions must reach min in **each** window. Candidate share of combined requests must be within tolerance_bps of candidate_bps in basis points. Burn is candidate HTTP 5xx divided by all observed candidate HTTP requests, divided by the allowed error fraction (budget_ppm / 1,000,000). For example, a 99.9% objective allows 1,000 ppm. Sum counts before division. Compare exact integers, using floating point only for display.
+
+- Regression requires burn at or above both limits over the last short windows and all windows, plus at least consecutive trailing windows individually at or above short_limit.
+- A breach of either aggregate or the latest window alone holds. An earlier spike can recover when both aggregates and the last window clear.
+- All routes must pass. Hold takes precedence over regression across routes. Exit codes are 0 for pass, 1 for regression, 2 for invalid input and 3 for hold. Input is limited to 4 MiB and 32 routes.
+
+Following the [Google SRE Workbook](https://sre.google/workbook/alerting-on-slos/), evaluate the two time scales together. This is a single fixed decision with no repeated confidence claim. Run `cargo test --locked --example windows seeded_frozen_trials -- --nocapture` to reproduce these synthetic results with seed 134 and the [example settings](../examples/windows/pass.json). Each trial uses four independent 1,000-request candidate windows with matching baseline volume.
+
+| Candidate error probability | Pass | Hold | Regression |
+| --- | ---: | ---: | ---: |
+| 0.1% (healthy) | 975 | 25 | 0 |
+| 0.6% (sustained incident) | 0 | 284 | 716 |
+
+There were 25 false holds and zero observed false promotions in these two sets of 1,000 trials. Correlated bursts, skewed traffic and delayed ingestion can change both rates. Calibrate against local history before selecting thresholds.

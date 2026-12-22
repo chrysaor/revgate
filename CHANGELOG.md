@@ -6,6 +6,8 @@ This file lists the notable changes in each release. The format follows [Keep a 
 
 ### Added
 
+- [Replay fixed SLO windows](docs/rollout-metrics.md#replay-fixed-slo-windows) with optional per-route burn and traffic rules.
+
 - [Confirm rollouts](docs/rollouts.md#confirm-a-rollout-with-an-authenticated-result) with optional Argo and Flagger examples that preserve holds.
 
 - Preflight [bounded Collector and Istio exports](examples/collector.md) with a standalone Rust example.
