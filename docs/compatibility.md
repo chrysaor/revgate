@@ -2,9 +2,11 @@
 
 [Tracking issue](https://github.com/chrysaor/revgate/issues/136) · [Command contracts](usage.md) · [Schemas](../schema) · [Test layers](testing.md)
 
-## Proposed v1 boundary
+## v0.11.0 compatibility target
 
-Retain the default v0.6 and v0.7 compare paths and their field meanings through v1. Maintain compatible changes within the major version. Announce removals in the changelog at least two minor releases before the next major. Keep readers for an older format available through that migration period. Stop promotion on an unsupported version. Move consumers before producers, retain original evidence and rerun both readers before retiring a format. The support window and the stability of Rust modules require maintainer sign-off before v1. Pin crate consumers to an exact version until then.
+Keep the default v0.6 and v0.7 compare paths and their field meanings. The release number is independent of the schema versions below. A stable public Rust API and a v1 deprecation window remain open decisions. Pin crate consumers to an exact version. [Security fixes](../SECURITY.md#supported-versions) go to the latest release.
+
+Document planned removals in the changelog. Upgrade readers before producers, retain original evidence and compare both readers on the same inputs. Stop promotion on an unsupported version or inconsistent verdict. Roll back the binary, policy and inputs together if compatibility checks fail.
 
 | Surface | Contract and upgrade rule |
 | --- | --- |
@@ -13,7 +15,7 @@ Retain the default v0.6 and v0.7 compare paths and their field meanings through 
 | JSON | Select the explicit schema for compare, doctor, revisions, send or trace v1. Validate field types and recognized statuses. Reject missing required fields and unknown versions. |
 | Policy v1 | Opt-in. Retain the resolved policy fingerprint, route overrides and required/advisory roles. Validation alone cannot pass a rollout. |
 | Pipeline v2 | Pin the independent plan, source inventory, closed window and response/completion records. A v2 snapshot starts with its window, profile, route, revision and ns unit. Preserve the original header and events. Recapture after incompatible changes. Capture success is a receipt. |
-| Action | Pin a reviewed commit and its version/checksum pair. Treat action execution, compare exit code and status separately. Verify the downloaded executable. The v0.8.0 tag still selects 0.7.0. [The subsequent pin update](https://github.com/chrysaor/revgate/commit/927e1caa5c268a4c7b0e715c6d1bdc24f8ec7adb) selects 0.8.0. |
+| Action | Pin a reviewed commit and its version/checksum pair. Treat action execution, compare exit code and status separately. Verify the downloaded executable. The v0.9.0 tag selects 0.8.0. [The guarded Action](https://github.com/chrysaor/revgate/commit/9ffc275db38e702033750018c13e5fab25849412) selects 0.9.0 and checks success reports. |
 | MCP | Use initialized 2025-11-25 sessions or the stateless 2026-07-28 metadata protocol. Negotiate again on restart. Discover tools and their schemas. Reject errors and unsupported revisions. |
 
 ## Evidence and permissions
