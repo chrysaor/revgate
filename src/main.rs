@@ -884,3 +884,37 @@ fn a_finished_evaluation_cannot_return_a_pass_at_expiry() {
         report::Status::QueryFailed
     );
 }
+
+#[cfg(feature = "mcp")]
+#[test]
+fn mcp_rejects_local_probe_files_before_reading() {
+    use clap::Parser;
+    let argv = [
+        "revgate",
+        "compare",
+        "--namespace",
+        "demo",
+        "--deployment",
+        "checkout",
+        "--run-id",
+        "test",
+        "--route",
+        "GET /checkout",
+        "--baseline",
+        "blue",
+        "--candidate",
+        "green",
+        "--expected-per-revision",
+        "1",
+        "--probe-file",
+        "unavailable.json",
+    ]
+    .map(String::from);
+    let cli = Cli::parse_from(&argv);
+    let Command::Compare(args) = cli.command else {
+        unreachable!()
+    };
+    assert!(
+        matches!(run_tool(&argv, &args.store),Err(error) if error == "probe files require the CLI")
+    );
+}
