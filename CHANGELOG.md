@@ -4,6 +4,12 @@ This file lists the notable changes in each release. The format follows [Keep a 
 
 ## Unreleased
 
+## 0.11.0 - 2026-12-23
+
+### Added
+
+- Replay late incidents, ingestion delays and incomplete collection in the fixed-window example. This release includes the work planned for 0.10.0.
+
 ### Fixed
 
 - Confirm the paused Deployment and both ReplicaSets before updating. Never retry a lost update response automatically.

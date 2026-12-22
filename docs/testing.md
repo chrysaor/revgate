@@ -197,11 +197,10 @@ Write the result in the description of the release pull request: the number of t
 
 ## Excluded mutants
 
-`.cargo/mutants.toml` excludes four mutants.
+`.cargo/mutants.toml` excludes three mutants.
 
 | Mutant | Why it is excluded |
 | --- | --- |
-| `src/store.rs`: replace `<` with `<=` in `poll_until` | The loop condition `Instant::now() + interval < deadline` and its `<=` form differ only when the sum equals the deadline to the nanosecond, which no test can arrange. The `<=` form then sleeps once more, finds no time left, and ends with the same observation. |
 | `src/store.rs`: replace `CaCertificates::read` with `Ok(Default::default())`, and `CaCertificates::trust` with `Default::default()` | The `read` and `trust` of the build without TLS are code that the default build does not compile, so no test of the default build reaches them. The build without TLS rejects both mutants, because `CaCertificates` is an empty enum there, and neither it nor `ConfigBuilder<AgentScope>` implements `Default`. The patterns also match `read` and `trust` of the default build, whose same mutants are unviable for the same reason. |
 | `src/target.rs`: replace `\|` with `^` in `trace_context` | The two halves of the trace ID are a `u64` shifted 64 bits left and a `u64`, so no bit is set in both. Exclusive or and inclusive or then give the same number for every input. |
 
