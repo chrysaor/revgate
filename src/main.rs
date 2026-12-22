@@ -61,7 +61,22 @@ fn open(args: &StoreArgs) -> Box<dyn TraceStore> {
 }
 
 fn compare(args: &CompareArgs) -> Report {
-    let started = Instant::now();
+    let deadline = Instant::now() + args.timeout;
+    let judged = compare_before(args, deadline);
+    on_time(deadline, judged)
+}
+
+fn on_time(deadline: Instant, judged: Report) -> Report {
+    if judged.status != report::Status::Pass {
+        return judged;
+    }
+    match store::budget(deadline, Instant::now()) {
+        Ok(_) => judged,
+        Err(error) => report::query_failed(&error.to_string()),
+    }
+}
+
+fn compare_before(args: &CompareArgs, deadline: Instant) -> Report {
     let sample = match args.sample(cli::now()) {
         Ok(sample) => sample,
         Err(message) => Cli::reject(message),
@@ -73,7 +88,10 @@ fn compare(args: &CompareArgs) -> Report {
             return report::cluster_failed(&error);
         }
     };
-    let timeout = args.timeout.saturating_sub(started.elapsed());
+    let timeout = match store::budget(deadline, Instant::now()) {
+        Ok(timeout) => timeout,
+        Err(error) => return report::query_failed(&error.to_string()),
+    };
     let Collected {
         observations,
         window,
@@ -385,15 +403,22 @@ fn gate(args: &GateArgs) -> Report {
             return report::query_failed(&error.to_string());
         }
     };
-    apply_gate(
+    let deadline = started + args.timeout;
+    if let Err(error) = store::budget(deadline, Instant::now()) {
+        return report::query_failed(&error.to_string());
+    }
+    let result = apply_gate(
         args,
         target,
         generation,
         (&baseline, &candidate),
         judged,
         tally,
-        || left(10).saturating_sub(store::closing_reserve(args.timeout)),
-    )
+        deadline
+            .checked_sub(store::closing_reserve(args.timeout))
+            .unwrap_or(started),
+    );
+    on_time(deadline, result)
 }
 
 #[cfg(feature = "kubernetes")]
@@ -407,7 +432,7 @@ fn apply_gate(
     ),
     judged: Report,
     tally: SendTally,
-    remaining: impl FnOnce() -> std::time::Duration,
+    deadline: Instant,
 ) -> Report {
     let action = judged.gate_action();
     let mut run = GateRun {
@@ -449,8 +474,7 @@ fn apply_gate(
         eprintln!("revgate: dry run: would {verb} {rollout}");
         return judged.with_gate(run);
     }
-    let write_time = remaining();
-    match cluster::write_change(target, generation, change, write_time) {
+    match cluster::write_change(target, generation, change, deadline) {
         Ok(()) => {
             run.applied = true;
             eprintln!("revgate: {done} {rollout}");
@@ -805,4 +829,19 @@ mod read_line_tests {
             ]
         );
     }
+}
+
+#[test]
+fn a_finished_evaluation_cannot_return_a_pass_at_expiry() {
+    let failure = report::cluster_failed("fixture");
+    assert_eq!(
+        on_time(Instant::now(), failure).status,
+        report::Status::ClusterFailed
+    );
+    let mut result = report::query_failed("fixture");
+    result.status = report::Status::Pass;
+    assert_eq!(
+        on_time(Instant::now(), result).status,
+        report::Status::QueryFailed
+    );
 }
