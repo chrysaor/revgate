@@ -6,13 +6,13 @@ trap 'rm -rf "$dir"' EXIT
 export RUNNER_TEMP="$dir"
 default=$(awk '/^  version:/{v=1; next} v && /default:/{gsub(/"/,"",$2);print $2;exit}' action.yml)
 test -n "$default"
-for version in 0.6.0 0.7.0 "$default"; do
+for version in 0.6.0 0.7.0 0.8.0 "$default"; do
     export GITHUB_OUTPUT="$dir/$version"
     if [ ! -f "$GITHUB_OUTPUT" ]; then
         sh action/install.sh https://github.com/chrysaor/revgate/releases/download "$version" '' ''
     fi
 done
-for version in 0.6.0 0.7.0 "$default" 0.7.0; do
+for version in 0.6.0 0.7.0 0.8.0 "$default" 0.8.0; do
     binary=$(sed -n 's/^binary=//p' "$dir/$version")
     test "$("$binary" --version)" = "revgate $version"
     REVGATE_GOLDEN_BINARY="$binary" cargo test --locked --test golden

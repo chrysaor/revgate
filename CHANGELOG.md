@@ -4,6 +4,10 @@ This file lists the notable changes in each release. The format follows [Keep a 
 
 ## Unreleased
 
+### Changed
+
+- The GitHub Action defaults to revgate 0.9.0 and retains earlier release checksums.
+
 ## 0.9.0 - 2026-12-22
 
 ### Added
