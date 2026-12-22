@@ -1,0 +1,29 @@
+apiVersion: flagger.app/v1beta1
+kind: Canary
+metadata:
+  name: checkout
+  namespace: default
+spec:
+  provider: kubernetes
+  targetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: checkout
+  service:
+    port: 80
+    targetPort: 80
+  analysis:
+    interval: 5s
+    threshold: 3
+    iterations: 1
+    webhooks:
+      - name: revgate
+        type: confirm-promotion
+        url: http://127.0.0.1:18080/flagger
+        timeout: 3s
+        retries: 1
+        metadata:
+          attempt: smoke-1
+          baseline: blue
+          candidate: green
+          policy: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"

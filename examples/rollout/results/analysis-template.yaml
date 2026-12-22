@@ -1,0 +1,47 @@
+apiVersion: argoproj.io/v1alpha1
+kind: AnalysisTemplate
+metadata:
+  name: revgate-result
+spec:
+  args:
+    - name: attempt
+    - name: workload
+    - name: namespace
+    - name: baseline
+    - name: candidate
+    - name: policy
+    - name: token
+      valueFrom:
+        secretKeyRef:
+          name: result-reader
+          key: token
+  metrics:
+    - name: rollout-decision
+      initialDelay: 8s
+      count: 1
+      interval: 3s
+      failureLimit: 0
+      inconclusiveLimit: 0
+      consecutiveErrorLimit: 1
+      successCondition: result == 'pass'
+      failureCondition: result == 'regression'
+      provider:
+        web:
+          url: http://result.default.svc.cluster.local:8080/argo
+          method: POST
+          timeoutSeconds: 2
+          headers:
+            - key: Authorization
+              value: "Bearer {{args.token}}"
+            - key: Content-Type
+              value: application/json
+          jsonBody:
+            name: "{{args.workload}}"
+            namespace: "{{args.namespace}}"
+            checksum: "{{args.candidate}}"
+            metadata:
+              attempt: "{{args.attempt}}"
+              baseline: "{{args.baseline}}"
+              candidate: "{{args.candidate}}"
+              policy: "{{args.policy}}"
+          jsonPath: "{$.verdict}"

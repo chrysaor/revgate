@@ -6,6 +6,8 @@ This file lists the notable changes in each release. The format follows [Keep a 
 
 ### Added
 
+- [Confirm rollouts](docs/rollouts.md#confirm-a-rollout-with-an-authenticated-result) with optional Argo and Flagger examples that preserve holds.
+
 - Preflight [bounded Collector and Istio exports](examples/collector.md) with a standalone Rust example.
 
 - Select a [Prometheus read profile](docs/usage.md#prometheus-read-profiles-v1) for Thanos, VictoriaMetrics cluster or tenant-bound Mimir.
