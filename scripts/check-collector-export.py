@@ -83,7 +83,9 @@ def run(cid, path):
                                 input=json.dumps(payload), capture_output=True, timeout=10)
         answer = json.loads(result.stdout)
         print(expected, result.returncode, answer["status"], answer.get("reason", ""))
-        if result.returncode != code:
+        if (result.returncode != code
+                or answer["status"] != ("validated" if code == 0 else "inconclusive")
+                or (code == 3 and answer.get("reason") != "partial_run")):
             raise RuntimeError(str(answer)[:256])
 
 
