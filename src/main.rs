@@ -67,6 +67,9 @@ fn compare(args: &CompareArgs) -> Report {
 }
 
 fn on_time(deadline: Instant, judged: Report) -> Report {
+    if judged.status != report::Status::Pass {
+        return judged;
+    }
     match store::budget(deadline, Instant::now()) {
         Ok(_) => judged,
         Err(error) => report::query_failed(&error.to_string()),
@@ -102,9 +105,6 @@ fn compare_before(args: &CompareArgs, deadline: Instant) -> Report {
             return report::query_failed(&error);
         }
     };
-    if let Err(error) = store::budget(deadline, Instant::now()) {
-        return report::query_failed(&error.to_string());
-    }
     let judged = report::compare_samples(
         observations,
         args.expected_per_revision,
@@ -833,6 +833,11 @@ mod read_line_tests {
 
 #[test]
 fn a_finished_evaluation_cannot_return_a_pass_at_expiry() {
+    let failure = report::cluster_failed("fixture");
+    assert_eq!(
+        on_time(Instant::now(), failure).status,
+        report::Status::ClusterFailed
+    );
     let mut result = report::query_failed("fixture");
     result.status = report::Status::Pass;
     assert_eq!(

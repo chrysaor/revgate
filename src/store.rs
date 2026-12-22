@@ -380,7 +380,9 @@ fn poll_with_clock<T>(
             Err(error) => return Err(error),
         }
     }
-    budget(hard, now())?;
+    if done(&observation) {
+        budget(hard, now())?;
+    }
     Ok(observation)
 }
 
@@ -533,6 +535,24 @@ mod tests {
             || start,
         );
         assert!(matches!(result, Ok(42)));
+    }
+
+    #[test]
+    fn an_expired_incomplete_sample_remains_available_for_diagnosis() {
+        let start = Instant::now();
+        let clock = std::cell::Cell::new(start);
+        let timeout = Duration::from_secs(1);
+        let result = poll_with_clock(
+            |_, _| {
+                clock.set(start + timeout);
+                Ok(7)
+            },
+            |_| false,
+            timeout,
+            Duration::ZERO,
+            || clock.get(),
+        );
+        assert!(matches!(result, Ok(7)));
     }
 
     #[test]
