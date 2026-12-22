@@ -138,3 +138,28 @@ Argo CD was not installed or run for this page. Nothing in this section is confi
 - **The Deployment script works against a sync.** Argo CD compares the live Deployment with Git. The script changes `minReadySeconds`, `progressDeadlineSeconds`, and `spec.paused` while it holds, and `kubectl rollout undo` writes the template of the baseline into the live object. With self-heal on, Argo CD syncs the object back to Git and undoes what the script did. With automated sync on, the template that failed comes back from Git after an undo. Use the script with Argo CD only for an Application without automated sync, and revert the change in Git after an undo.
 - **A Rollout fits.** Argo CD applies the Rollout from Git, and Argo Rollouts runs the canary step and the analysis Job inside the cluster, so the check needs nothing from Argo CD. Argo CD shows the health of a Rollout. After an abort the Rollout stays `Degraded` with the template of Git, until a commit changes it.
 - **A `PostSync` hook comes too late for this check.** Argo CD runs it after the resources are synced and healthy, which for a Deployment means that the rollout has finished and only the candidate serves. It is the place for a smoke test of the candidate alone, not for a comparison of two revisions.
+
+## Confirm a rollout with an authenticated result
+
+Run `scripts/verify-results` with Docker, kind, kubectl, Python 3.10+, curl and shasum. It creates and removes an isolated Kubernetes 1.36.4 cluster, installs pinned controllers and checks stable revision and HTTP responses through Services. The [fixture](../scripts/check-controller-results.py) supplies synthetic decisions. The existing Job still has two outcomes.
+
+| Evidence | [Argo Rollouts 1.10.2](../examples/rollout/results/analysis-template.yaml) | [Flagger 1.45.0](../examples/rollout/results/flagger.yaml) |
+| --- | --- | --- |
+| Verified pass | Successful, new stable revision | Both confirmations succeed, primary updated |
+| Regression | Failed, abort | Confirmation withheld |
+| Insufficient evidence or query failure | Inconclusive, paused | Confirmation withheld |
+| Timeout | One retry after a two-second deadline. Two errors abort | Non-success leaves approval pending |
+
+Argo uses a canary analysis step or a blue-green pre-promotion analysis. Supply the stable and latest Pod template hashes, workload, namespace, fresh attempt ID and policy digest. See [Argo analysis](https://argo-rollouts.readthedocs.io/en/stable/features/analysis/). A [Flagger confirmation](https://docs.flagger.app/usage/webhooks) cannot request rollback. The Kubernetes provider checks twice, at iterations 1 and 2 for this one-iteration example. The [loopback sidecar](../examples/rollout/results/loopback.py) reads only the fixed checkout Canary with the controller service account. It forwards the iteration and bearer credential to a fixed destination. Both confirmations require identical unexpired evidence, in order, once each.
+
+### Trust boundary
+
+The [reader](../examples/rollout/results/server.py) has no Kubernetes credentials or query interface. A trusted publisher must verify revgate exit status, schema, evidence completeness, revisions and required policy outcomes before atomically replacing `/result/claim.json`. Issue a pass only for a verified pass. Bind all fields independently to the current rollout. Never derive authorization from a webhook. The harness captures the checksum of a blocked test request solely to simulate the publisher. Replace the static example attempt and policy for each rollout.
+
+```json
+{"controller":"flagger","namespace":"default","name":"checkout","checksum":"568f58c79c","metadata":{"attempt":"smoke-1","baseline":"blue","candidate":"green","policy":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},"expires":1700000000,"status":"inconclusive"}
+```
+
+Expiry is exclusive Unix time in seconds. Argo uses the candidate hash for checksum. Flagger uses the controller checksum. Other publisher statuses are `pass`, `regression` and `query_failed`. Unknown statuses hold. A lost acknowledgement can consume a receipt. Re-evaluate under a new attempt if that happens.
+
+This local demonstration shares a test secret and uses HTTP and ephemeral receipts. Before any deployment, isolate callers, use authenticated TLS, separate controller secrets, protect rollout edits and mount claims read-only. Use a durable shared receipt store with atomic exclusive creation and retain receipts beyond the replay horizon. Restrict the sidecar to its controller Pod. Never deploy the fixture server or expose it to untrusted networks.

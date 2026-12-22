@@ -8,6 +8,7 @@ scripts/check-no-comments.sh
 scripts/check-architecture.sh
 scripts/check-report.sh
 python3 -I scripts/check-kind.py
+python3 -I scripts/check-results.py
 python3 -I scripts/check-mutation-plan.py
 cargo clippy --all-targets --locked -- --deny warnings
 cargo clippy --locked --all-features --lib --bins -- --deny warnings --deny clippy::too_many_lines --deny clippy::cognitive_complexity

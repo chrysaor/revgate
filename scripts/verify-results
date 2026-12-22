@@ -1,0 +1,38 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+dir=$(mktemp -d)
+export KUBECONFIG="$dir/config"
+name=rg133-local
+clusters=$(kind get clusters)
+if printf '%s\n' "$clusters" | grep -Fxq "$name"; then
+    echo "Cluster $name already exists" >&2
+    exit 1
+fi
+download() {
+    curl --fail --silent --show-error --location "$1" -o "$dir/$2"
+    printf '%s  %s\n' "$3" "$dir/$2" | shasum -a 256 -c -
+}
+base=https://raw.githubusercontent.com/fluxcd/flagger/v1.45.0/artifacts/flagger
+download https://github.com/argoproj/argo-rollouts/releases/download/v1.10.2/install.yaml argo.yaml b8280994791eaee7eb91c8b84450efcc6e0292fca5aafc18c1b0ebc5d18dbefe
+download "$base/account.yaml" account.yaml c13afcde0a6450e67bd32f377e870adfe5e44eba5c486eb40e4a86f395b3892d
+download "$base/crd.yaml" crd.yaml 58bd594b9e33deb0edceac81f6ed160b458a7933039fb295552724f656033ee5
+download "$base/deployment.yaml" flagger.yaml 263c423deb8970ac31a42003a1da5f8d1222c862ff93b7f63057bf1af4dc9c7e
+kind create cluster --name "$name" --image kindest/node:v1.36.4@sha256:099e049362a1526b2db71494e1947aae99bd16290d7c895f2b7ea312e3cbfaed --kubeconfig "$KUBECONFIG" --wait 180s
+trap 'kind delete cluster --name "$name"; rm -rf "$dir"' EXIT
+test "$(kubectl config current-context)" = "kind-$name"
+kubectl create namespace argo-rollouts
+sed 's/imagePullPolicy: Always/imagePullPolicy: IfNotPresent/;s@argo-rollouts:v1.10.2$@argo-rollouts:v1.10.2\@sha256:2a395642ea411ae7b09274a560c3934b16134dfe36f5ffaaa6054c8a21a2eecf@' "$dir/argo.yaml" | kubectl apply --server-side -n argo-rollouts -f -
+kubectl apply -f "$dir/account.yaml" -f "$dir/crd.yaml"
+sed 's@flagger:1.45.0$@flagger:1.45.0\@sha256:15b372d35012f9ae450f9030bc82217369c0aee082ed5a5225830010cf972b2b@; /- -log-level=info/a\
+        - -mesh-provider=kubernetes\
+        - -metrics-server=http://localhost:9090
+' "$dir/flagger.yaml" | kubectl apply -f -
+python3 -I -c 'import secrets,sys;sys.stdout.write(secrets.token_hex(24))' | kubectl create secret generic result-reader --from-file=token=/dev/stdin
+kubectl create configmap result-code --from-file=examples/rollout/results/server.py
+kubectl create configmap flagger-proxy --from-file=examples/rollout/results/loopback.py
+kubectl apply -f examples/rollout/results/analysis-template.yaml
+kubectl patch deploy flagger --type strategic --patch '{"spec":{"template":{"spec":{"volumes":[{"name":"code","configMap":{"name":"flagger-proxy"}},{"name":"auth","secret":{"secretName":"result-reader"}}],"containers":[{"name":"confirm","image":"python:3.13-alpine@sha256:2dafa4c95926379dcc636436837cce19e084c7c42cf65f141e011529febca06e","command":["python","-I","-B","/code/loopback.py"],"volumeMounts":[{"mountPath":"/auth","name":"auth","readOnly":true},{"mountPath":"/code","name":"code","readOnly":true}]}]}}}}'
+kubectl rollout status -n argo-rollouts deploy/argo-rollouts --timeout=180s
+kubectl rollout status deploy/flagger --timeout=180s
+python3 -I scripts/check-controller-results.py
