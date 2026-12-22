@@ -1,0 +1,39 @@
+name: compatibility
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/compatibility.yml
+      - .github/workflows/release.yml
+      - action.yml
+      - action/install.sh
+      - scripts/check-compat.py
+      - scripts/check-upgrade.sh
+      - scripts/check-crate.py
+      - scripts/release-sbom.sh
+      - tests/golden.rs
+
+permissions:
+  contents: read
+
+jobs:
+  upgrade:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal
+      - run: scripts/check-upgrade.sh
+      - run: cargo build --locked --release
+      - run: python3 -I scripts/check-compat.py target/release/revgate
+      - run: |
+          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
+          cargo package --locked --no-verify
+          python3 -I scripts/check-crate.py "target/package/revgate-$version.crate" "$version"
+      - name: Inventory locked packages
+        run: scripts/release-sbom.sh "revgate.spdx.json"

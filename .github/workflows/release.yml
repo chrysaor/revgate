@@ -33,17 +33,21 @@ jobs:
         run: |
           version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
           test "$TAG" = "v$version"
+          cargo package --locked --no-verify
+          python3 -I scripts/check-crate.py "target/package/revgate-$version.crate" "$version"
       - name: Create the release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
-        run: gh release create "$TAG" --title "$TAG" --notes "See CHANGELOG.md for the changes in this release." --verify-tag
+        run: gh release create "$TAG" --draft --title "$TAG" --notes "See CHANGELOG.md for the changes in this release." --verify-tag
 
   build:
     needs: create
     if: ${{ !cancelled() && (needs.create.result == 'success' || (github.ref_type != 'tag' && needs.create.result == 'skipped')) }}
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     strategy:
       fail-fast: false
       matrix:
@@ -77,9 +81,60 @@ jobs:
           tar -czf "$name.tar.gz" "$name"
           shasum -a 256 "$name.tar.gz" >"$name.tar.gz.sha256"
           cat "$name.tar.gz.sha256"
+          shasum -a 256 -c "$name.tar.gz.sha256"
+          echo "ARCHIVE=$name.tar.gz" >>"$GITHUB_ENV"
+          python3 -I scripts/check-compat.py "$name/revgate"
+      - name: Inventory locked packages
+        run: scripts/release-sbom.sh "$ARCHIVE.spdx.json"
+      - name: Attest the archive and inventory
+        if: github.ref_type == 'tag'
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-path: |
+            ${{ env.ARCHIVE }}
+            ${{ env.ARCHIVE }}.spdx.json
+          create-storage-record: false
+      - name: Bind the inventory to the archive
+        if: github.ref_type == 'tag'
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-path: ${{ env.ARCHIVE }}
+          sbom-path: ${{ env.ARCHIVE }}.spdx.json
+          create-storage-record: false
+      - name: Verify the signer, tag and source commit
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          verify() {
+            for delay in 0 5 15 30; do
+              sleep "$delay"
+              if gh attestation verify "$@" --repo "$GITHUB_REPOSITORY" --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" --source-ref "$GITHUB_REF" --source-digest "$GITHUB_SHA"; then
+                return 0
+              fi
+            done
+            return 1
+          }
+          verify "$ARCHIVE"
+          verify "$ARCHIVE.spdx.json"
+          verify "$ARCHIVE" --predicate-type https://spdx.dev/Document
       - name: Attach the archive to the release
         if: github.ref_type == 'tag'
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
-        run: gh release upload "$TAG" revgate-*.tar.gz revgate-*.tar.gz.sha256
+        run: gh release upload "$TAG" "$ARCHIVE" "$ARCHIVE.sha256" "$ARCHIVE.spdx.json"
+
+  publish:
+    needs: build
+    if: github.ref_type == 'tag' && needs.build.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Publish after all targets pass
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: gh release edit "$TAG" --draft=false

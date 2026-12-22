@@ -242,3 +242,5 @@ done
 Unpack the default crate outside the checkout. Run `cargo install --locked --path . --root "$destination"`, `cargo build --locked --release --lib` and `"$destination/bin/revgate" schema pipeline`. The companion is absent from this tree. In a checkout, run `scripts/check-report.sh` to compare the bundled schema, logo and licenses with their originals, check package exclusions and render the v0.6.0 and v0.7.0 fixtures offline.
 
 See the [optional evidence reader study](reader-study.md) for coverage faults and local cost measurements.
+
+See [compatibility and release proof](compatibility.md) for upgrade, rollback and performance checks.

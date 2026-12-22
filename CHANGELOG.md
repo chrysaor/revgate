@@ -18,6 +18,8 @@ This file lists the notable changes in each release. The format follows [Keep a 
 
 ### Changed
 
+- [Check release integrity](docs/compatibility.md) with cross-version replay, a draft release, locked dependency inventory and archive attestations.
+
 - The GitHub Action installs revgate 0.8.0 by default and keeps the checksums for earlier releases.
 
 ## 0.8.0 - 2026-12-21
