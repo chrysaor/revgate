@@ -97,3 +97,113 @@ fn seeded_frozen_trials() {
         );
     }
 }
+
+#[test]
+fn compare_bursts_and_collection_faults() {
+    let mut counts = [[0usize; 3]; 6];
+    let mut record = |case: usize, errors| {
+        for ready in 151..160 {
+            let mut trial = input(errors);
+            trial["routes"][0]["windows"][3]["ready"] = json!(ready);
+            let (aggregate, sustained, elapsed) = compare_trial(trial.clone());
+            assert_eq!(elapsed, ready - 100);
+            trial["routes"][0]["short_limit"] = json!(3);
+            let (_, sensitive, _) = compare_trial(trial);
+            counts[case * 3][aggregate] += 1;
+            counts[case * 3 + 1][sustained] += 1;
+            counts[case * 3 + 2][sensitive] += 1;
+        }
+    };
+    for i in 0..4 {
+        for errors in 4..=7 {
+            let mut spike = [0; 4];
+            spike[i] = errors;
+            record(0, spike);
+        }
+    }
+    for burst in 3..=8 {
+        record(1, [0, 0, burst, burst]);
+    }
+    println!("healthy then incident, each aggregate, sustained 4x and sustained 3x {counts:?}");
+    assert_eq!(
+        counts,
+        [
+            [144, 0, 0],
+            [108, 36, 0],
+            [90, 54, 0],
+            [27, 0, 27],
+            [9, 18, 27],
+            [0, 27, 27]
+        ]
+    );
+    for fault in 0..6 {
+        let mut trial = input([0; 4]);
+        let w = &mut trial["routes"][0]["windows"];
+        match fault {
+            0 => w[3]["ready"] = json!(160),
+            1 => w[3]["ready"] = json!(161),
+            2 => {
+                w.as_array_mut().unwrap().pop();
+            }
+            3 => {
+                w[1]["baseline"] = json!(100);
+                w[1]["candidate"] = json!(100);
+            }
+            4 => w[2]["candidate"] = json!(800),
+            _ => w[0]["quality"] = json!("partial"),
+        }
+        let (single, sustained, elapsed) = compare_trial(trial.clone());
+        trial["routes"][0]["short_limit"] = json!(3);
+        assert_eq!(compare_trial(trial), (1, 1, elapsed));
+        assert_eq!((single, sustained), (1, 1));
+        assert_eq!(elapsed, if fault < 3 { 60 } else { 51 });
+    }
+}
+
+fn compare_trial(mut trial: Value) -> (usize, usize, u64) {
+    let windows = trial["routes"][0]["windows"].as_array().unwrap();
+    let ready = if windows.len() == 4 {
+        windows
+            .iter()
+            .map(|w| w["ready"].as_u64().unwrap())
+            .max()
+            .unwrap()
+            .min(160)
+    } else {
+        160
+    };
+    let mut total = 0;
+    let mut failed = 0;
+    let mut eligible = ready < 160;
+    for w in windows {
+        let a = w["baseline"].as_u64().unwrap();
+        let b = w["candidate"].as_u64().unwrap();
+        eligible &= a.min(b) >= 500 && w["quality"] == "complete" && 50 * a.abs_diff(b) <= a + b;
+        total += b;
+        failed += w["http_5xx"].as_u64().unwrap();
+    }
+    let aggregate = if !eligible {
+        1
+    } else if failed * 1000 >= 3 * total {
+        2
+    } else {
+        0
+    };
+    trial["now"] = json!(ready);
+    let report = evaluate(&trial.to_string()).unwrap();
+    let sustained = ["pass", "hold", "regression"]
+        .iter()
+        .position(|status| report["status"] == *status)
+        .unwrap();
+    (aggregate, sustained, ready - 100)
+}
+
+#[test]
+fn high_initial_volume_does_not_hide_a_late_incident() {
+    let mut trial = input([0, 0, 6, 6]);
+    assert_eq!(compare_trial(trial.clone()), (2, 2, 51));
+    let first = &mut trial["routes"][0]["windows"][0];
+    first["candidate"] = json!(10000);
+    first["baseline"] = json!(10000);
+    assert_eq!(compare_trial(trial), (0, 1, 51));
+}
