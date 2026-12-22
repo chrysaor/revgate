@@ -85,15 +85,7 @@ jobs:
           echo "ARCHIVE=$name.tar.gz" >>"$GITHUB_ENV"
           python3 -I scripts/check-compat.py "$name/revgate"
       - name: Inventory locked packages
-        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56
-        with:
-          file: Cargo.lock
-          format: spdx-json
-          output-file: ${{ env.ARCHIVE }}.spdx.json
-          upload-artifact: false
-          upload-release-assets: false
-      - name: Require a nonempty SPDX inventory
-        run: jq -e '.spdxVersion == "SPDX-2.3" and any(.packages[]; .name == "serde")' "$ARCHIVE.spdx.json"
+        run: scripts/release-sbom.sh "$ARCHIVE.spdx.json"
       - name: Attest the archive and inventory
         if: github.ref_type == 'tag'
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6

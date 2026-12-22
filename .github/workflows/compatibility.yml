@@ -10,6 +10,7 @@ on:
       - scripts/check-compat.py
       - scripts/check-upgrade.sh
       - scripts/check-crate.py
+      - scripts/release-sbom.sh
       - tests/golden.rs
 
 permissions:
@@ -35,12 +36,4 @@ jobs:
           cargo package --locked --no-verify
           python3 -I scripts/check-crate.py "target/package/revgate-$version.crate" "$version"
       - name: Inventory locked packages
-        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56
-        with:
-          file: Cargo.lock
-          format: spdx-json
-          output-file: revgate.spdx.json
-          upload-artifact: false
-          upload-release-assets: false
-      - name: Require a nonempty SPDX inventory
-        run: jq -e '.spdxVersion == "SPDX-2.3" and any(.packages[]; .name == "serde")' "revgate.spdx.json"
+        run: scripts/release-sbom.sh "revgate.spdx.json"
