@@ -4,6 +4,8 @@ This file lists the notable changes in each release. The format follows [Keep a 
 
 ## Unreleased
 
+## 0.9.0 - 2026-12-22
+
 ### Added
 
 - [Replay fixed SLO windows](docs/rollout-metrics.md#replay-fixed-slo-windows) with optional per-route burn and traffic rules.
