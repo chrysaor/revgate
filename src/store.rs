@@ -286,10 +286,14 @@ fn answer(
 }
 
 fn remaining(deadline: Instant) -> Result<Duration, QueryError> {
-    let remaining = deadline.saturating_duration_since(Instant::now());
+    budget(deadline, Instant::now())
+}
+
+pub fn budget(deadline: Instant, now: Instant) -> Result<Duration, QueryError> {
+    let remaining = deadline.saturating_duration_since(now);
     if remaining.is_zero() {
         return Err(QueryError {
-            message: "the timeout ran out before the query".to_owned(),
+            message: "the timeout ran out before the operation completed".to_owned(),
             timed_out: true,
         });
     }
@@ -345,15 +349,26 @@ pub fn closing_reserve(timeout: Duration) -> Duration {
 /// observation. Polling time is `timeout` minus the closing reserve. Once one observation has
 /// succeeded, a later one cut off by the polling time ends polling instead of failing it.
 fn poll_until<T>(
-    mut observe: impl FnMut(Instant, u32) -> Result<T, QueryError>,
+    observe: impl FnMut(Instant, u32) -> Result<T, QueryError>,
     done: impl Fn(&T) -> bool,
     timeout: Duration,
     interval: Duration,
 ) -> Result<T, QueryError> {
-    let deadline = Instant::now() + timeout - closing_reserve(timeout);
+    poll_with_clock(observe, done, timeout, interval, Instant::now)
+}
+
+fn poll_with_clock<T>(
+    mut observe: impl FnMut(Instant, u32) -> Result<T, QueryError>,
+    done: impl Fn(&T) -> bool,
+    timeout: Duration,
+    interval: Duration,
+    now: impl Fn() -> Instant,
+) -> Result<T, QueryError> {
+    let hard = now() + timeout;
+    let deadline = hard - closing_reserve(timeout);
     let mut attempt = 1;
     let mut observation = observe(deadline, attempt)?;
-    while !done(&observation) && Instant::now() + interval < deadline {
+    while !done(&observation) && now() + interval < deadline {
         thread::sleep(interval);
         attempt += 1;
         match observe(deadline, attempt) {
@@ -365,6 +380,7 @@ fn poll_until<T>(
             Err(error) => return Err(error),
         }
     }
+    budget(hard, now())?;
     Ok(observation)
 }
 
@@ -500,6 +516,48 @@ pub fn query_trace(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn polling_does_not_start_an_attempt_exactly_at_the_reserve() {
+        let start = Instant::now();
+        let timeout = Duration::from_millis(100);
+        assert!(matches!(budget(start + timeout, start), Ok(left) if left == timeout));
+        let result = poll_with_clock(
+            |_, attempt| {
+                assert_eq!(attempt, 1);
+                Ok(42)
+            },
+            |_| false,
+            timeout,
+            Duration::from_millis(90),
+            || start,
+        );
+        assert!(matches!(result, Ok(42)));
+    }
+
+    #[test]
+    fn decoding_may_use_the_reserve_but_never_exhaust_the_hard_deadline() {
+        let start = Instant::now();
+        for millis in [89, 90, 99, 100, 101] {
+            let clock = std::cell::Cell::new(start);
+            let result = poll_with_clock(
+                |deadline, _| {
+                    assert_eq!(deadline, start + Duration::from_millis(90));
+                    clock.set(start + Duration::from_millis(millis));
+                    Ok(42)
+                },
+                |_| true,
+                Duration::from_millis(100),
+                Duration::ZERO,
+                || clock.get(),
+            );
+            if millis < 100 {
+                assert!(matches!(result, Ok(42)));
+            } else {
+                assert!(matches!(result, Err(e) if e.timed_out));
+            }
+        }
+    }
 
     #[test]
     fn the_first_complete_observation_ends_polling_with_time_to_spare() {

@@ -4,7 +4,7 @@
 
 use std::future::Future;
 use std::num::NonZeroU64;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use k8s_openapi::api::apps::v1::{Deployment, ReplicaSet};
 use kube::api::{Api, ListParams, PostParams};
@@ -54,13 +54,15 @@ pub fn read_rollout(target: Target<'_>, timeout: Duration) -> Result<Rollout, St
 /// `generation`: then someone changed its spec after revgate read it, and nothing is written.
 /// Reads the Deployment and its ReplicaSets again and sends one PUT that carries the
 /// `resourceVersion` it read, so the API server refuses it when the Deployment changed in
-/// between. Ends within `timeout`.
+/// between. No update starts at or after `deadline`.
 pub fn write_change(
     target: Target<'_>,
     generation: Option<i64>,
     change: Change<'_>,
-    timeout: Duration,
+    deadline: Instant,
 ) -> Result<(), String> {
+    let time_left = || crate::store::budget(deadline, Instant::now()).map_err(|e| e.to_string());
+    let timeout = time_left()?;
     block_on(timeout, async {
         let client = client(target.context).await?;
         let (found, listed) = read(&client, target).await?;
@@ -73,6 +75,7 @@ pub fn write_change(
             ));
         }
         let updated = changed(found, &listed, change)?;
+        time_left()?;
         Api::<Deployment>::namespaced(client, target.namespace.as_str())
             .replace(target.deployment.as_str(), &PostParams::default(), &updated)
             .await
