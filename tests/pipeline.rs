@@ -43,6 +43,7 @@ impl Case {
         c
     }
     fn run(&self, args: &[&str], input: &str, code: i32) -> Value {
+        let started = std::time::Instant::now();
         let mut child = self
             .cmd()
             .args(args)
@@ -58,7 +59,12 @@ impl Case {
             .write_all(input.as_bytes())
             .unwrap();
         let out = child.wait_with_output().unwrap();
-        assert_eq!(out.status.code(), Some(code), "{out:?}");
+        assert_eq!(
+            out.status.code(),
+            Some(code),
+            "args={args:?} elapsed={:?} {out:?}",
+            started.elapsed()
+        );
         serde_json::from_slice(&out.stdout).unwrap()
     }
 }

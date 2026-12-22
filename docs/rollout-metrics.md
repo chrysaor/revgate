@@ -74,3 +74,21 @@ Following the [Google SRE Workbook](https://sre.google/workbook/alerting-on-slos
 | 0.6% (sustained incident) | 0 | 284 | 716 |
 
 There were 25 false holds and zero observed false promotions in these two sets of 1,000 trials. Correlated bursts, skewed traffic and delayed ingestion can change both rates. Calibrate against local history before selecting thresholds.
+
+### How much does the timing of errors matter?
+
+Run `cargo test --locked --example windows -- --nocapture`. The [burst replay](../examples/windows/tests.rs) enumerates a fixed grid. Its labels express a hypothetical service objective, independent of the evaluator. An isolated spike is tolerated. Two consecutive final windows at or above 0.3% errors are an incident. These are sensitivity cases, not independent production samples. Every trace uses four ten-second windows after ten seconds of warmup and 1,000 requests per revision per window.
+
+- Healthy cases place 4–7 errors in any one window. Four positions, four sizes and nine finalization delays give 144 cases.
+- Incident cases place 3–8 errors in each of the final two windows and none earlier. Six sizes and nine delays give 54 cases.
+- The aggregate comparator checks a single 0.3% limit over all 4,000 candidate requests. Both sustained configurations keep the long limit at 3× the 0.1% budget and require two consecutive breaches. The short limit applies to the last two windows together and to each breach. The comparator is a test baseline, independent of the default CLI.
+
+| Rule | Healthy holds / 144 | Healthy regressions / 144 | Incident passes / 54 | Incident holds / 54 | Incident regressions / 54 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Aggregate | 0 | 0 | 27 | 0 | 27 |
+| Sustained 4× | 36 | 0 | 9 | 18 | 27 |
+| Sustained 3× | 54 | 0 | 0 | 27 | 27 |
+
+The nine incident passes at 4× are one error pattern with nine delays. Three errors in each final window fall below the short threshold and earlier healthy traffic dilutes the long rate. For a service that must stop at this boundary, include the 3× case in calibration. Its extra healthy holds matter. Neither setting guarantees safe promotion outside this grid.
+
+The simulated decision clock advances to finalization at 51–59 seconds from start (median 55 seconds). It is independent of CPU speed. Missing data or arrival at or after the exclusive deadline holds at 60 seconds. Partial results, under-sampling and skew hold at 51 seconds when observed. All six evidence faults blocked all three rules. In a separate volume test, increasing only the first window to 10,000 requests per side changes a late incident from regression to pass for the aggregate comparator and to hold for the 4× rule.
