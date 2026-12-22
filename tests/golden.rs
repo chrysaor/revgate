@@ -9,7 +9,7 @@ mod common;
 
 use std::process::Output;
 
-use common::{FakeImbh, clickhouse_body, run_with_env, with_output};
+use common::{FakeImbh, clickhouse_body, with_output};
 use serde_json::{Value, json};
 
 const BASELINE: &str = "64b8d95f77";
@@ -75,6 +75,15 @@ fn args(routes: &[&str]) -> Vec<String> {
     args
 }
 
+fn run_golden(args: &[String]) -> Output {
+    let Some(binary) = std::env::var_os("REVGATE_GOLDEN_BINARY") else {
+        return common::run_with_env(args, &[]);
+    };
+    common::with_env(std::process::Command::new(binary).args(args), &[])
+        .output()
+        .unwrap()
+}
+
 fn stdout(output: &Output, url: &str) -> String {
     String::from_utf8(output.stdout.clone())
         .unwrap()
@@ -85,8 +94,8 @@ fn imbh(rows: Vec<Value>, routes: &[&str]) -> (Option<i32>, String, String, Stri
     let imbh = FakeImbh::serving(rows);
     let mut args = args(routes);
     args.extend(["--imbh-url".to_owned(), imbh.url.clone()]);
-    let json = run_with_env(&with_output(&args, "json"), &[]);
-    let text = run_with_env(&with_output(&args, "text"), &[]);
+    let json = run_golden(&with_output(&args, "json"));
+    let text = run_golden(&with_output(&args, "text"));
     assert_eq!(json.status.code(), text.status.code());
     (
         json.status.code(),
@@ -111,7 +120,7 @@ fn clickhouse(
     let clickhouse = FakeImbh::start(move |_| (200, body.clone()));
     let mut args = args(routes);
     args.extend(["--store", "clickhouse", "--clickhouse-url", &clickhouse.url].map(String::from));
-    let output = run_with_env(&with_output(&args, "json"), &[]);
+    let output = run_golden(&with_output(&args, "json"));
     let query = &clickhouse.clickhouse_queries()[0];
     (
         output.status.code(),
