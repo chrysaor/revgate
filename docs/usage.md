@@ -336,9 +336,9 @@ The columns are `--max-delta-pp`. A test in `src/verdict.rs` computes the table 
 
 ## Compare in GitHub Actions
 
-The Action at tag `v0.8.0` defaults to the 0.7.0 binary. The Action at `v0.7.0` defaults to 0.6.0. To use 0.8.0, pin a commit that includes the 0.8.0 hashes.
+The Action at tag `v0.9.0` defaults to the 0.8.0 binary. The Action at tag `v0.8.0` defaults to the 0.7.0 binary. The Action at `v0.7.0` defaults to 0.6.0. To use 0.9.0, pin a commit that includes the 0.9.0 hashes.
 
-The current Action installs revgate 0.8.0, checks the SHA-256 of the archive against a hash that the action holds, runs `compare`, and sets the verdict as outputs. Pin it to a commit SHA, which also pins the hashes. The step fails on every status but `pass`, after it sets the outputs, so a later step can read them with `continue-on-error: true`:
+The current Action installs revgate 0.9.0, checks the SHA-256 of the archive against a hash that the action holds, runs `compare`, and sets the verdict as outputs. Pin it to a commit SHA, which also pins the hashes. The step fails on every status but `pass`, after it sets the outputs, so a later step can read them with `continue-on-error: true`:
 
 ```yaml
 - id: revgate
