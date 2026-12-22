@@ -3352,3 +3352,15 @@ fn tagged_percentiles_p95_can_be_selected_alone_in_either_mode() {
     assert_eq!(check["reason"], "within_limit");
     assert!(check["increase_pct"].as_f64().unwrap() < 0.0);
 }
+
+#[test]
+fn mutation_partial_http_cannot_approve_complete_looking_spans() {
+    let mut spans = rows(BASELINE, 100, |_| false);
+    spans.extend(rows(CANDIDATE, 100, |_| false));
+    let data = Value::Array(spans).to_string();
+    let server = FakeImbh::start(move |_| (206, data.clone()));
+    let out = run(&base_args(Some(&server.url)));
+    assert_eq!(out.status.code(), Some(4));
+    assert_eq!(json_stdout(&out)["status"], "query_failed");
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("trace_id"));
+}

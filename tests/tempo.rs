@@ -325,3 +325,28 @@ fn revisions_counts_the_spans_of_each_revision_in_a_tempo_search() {
         ]
     );
 }
+
+#[test]
+fn mutation_partial_tempo_never_approves_enough_spans() {
+    let mut body: Value = serde_json::from_str(&search_body(0, 0)).unwrap();
+    for metrics in [
+        json!({"completedJobs":1,"totalJobs":2}),
+        json!({"completedJobs":2,"totalJobs":1}),
+        json!({"completedJobs":0,"totalJobs":0}),
+        json!({"completedJobs":1}),
+        json!({"totalJobs":1}),
+        json!({"completedJobs":"redaction-sentinel","totalJobs":1}),
+        Value::Null,
+    ] {
+        body["metrics"] = metrics;
+        let out = compare(&tempo(body.to_string()).url, &[]);
+        assert_eq!(out.status.code(), Some(4), "{:?}", body["metrics"]);
+        assert_eq!(report(&out)["status"], "query_failed");
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("redaction-sentinel"));
+    }
+    body.as_object_mut().unwrap().remove("metrics");
+    assert_eq!(
+        compare(&tempo(body.to_string()).url, &[]).status.code(),
+        Some(4)
+    );
+}

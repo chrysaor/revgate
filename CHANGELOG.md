@@ -6,6 +6,8 @@ This file lists the notable changes in each release. The format follows [Keep a 
 
 ### Fixed
 
+- Reject partial trace-store responses, mismatched ClickHouse row counts, reported ClickHouse exceptions and unconfirmed Tempo search results before judging the sample.
+
 - The compare and policy Actions now withhold approval when a zero exit code accompanies a missing, incompatible or incomplete verdict.
 
 ### Changed
