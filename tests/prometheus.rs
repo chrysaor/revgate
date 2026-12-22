@@ -1488,3 +1488,166 @@ fn profiles_restrict_extended_metadata_and_proxy_trust() {
     profile(&s, "victoriametrics", "01", 4);
     assert_eq!(s.request_count(), 1);
 }
+
+#[path = "../examples/collector.rs"]
+#[allow(dead_code)]
+mod collector;
+
+fn export_fixture(source: &str, fast: u64) -> Value {
+    let attr = |key: &str, value: &str| json!({"key":key,"value":{"stringValue":value}});
+    let (name, unit, bound) = match source {
+        "otel" => ("http.server.request.duration", "s", 2),
+        "legacy" => ("http.server.duration", "ms", 2000),
+        _ => ("istio_request_duration_milliseconds", "ms", 2000),
+    };
+    let mut groups = vec![];
+    for (rev, pod, total, k) in [
+        ("blue", "a", 900, 900),
+        ("blue", "b", 100, 100),
+        ("green", "c", 900, 900),
+        ("green", "d", 100, fast),
+    ] {
+        let mut points = vec![];
+        for i in 0..=15 {
+            for code in ["200", "500"] {
+                let n = if code == "200" { total * i / 15 } else { 0 };
+                let mut attrs = vec![
+                    attr("http.request.method", "GET"),
+                    attr("http.route", "/checkout"),
+                    json!({"key":"http.response.status_code","value":{"intValue":code}}),
+                ];
+                if source == "istio" {
+                    attrs.push(attr("reporter", "destination"));
+                }
+                points.push(json!({"attributes":attrs,"startTimeUnixNano":((END-960)*1000000000).to_string(),"timeUnixNano":((END-900+i*60)*1000000000).to_string(),"explicitBounds":[bound],"bucketCounts":[(100+n.min(k)).to_string(),n.saturating_sub(k).to_string()],"count":(100+n).to_string()}));
+            }
+        }
+        groups.push(json!({"resource":{"attributes":[attr("k8s.namespace.name","demo"),attr("k8s.deployment.name","checkout"),attr("revgate.revision",rev),attr("k8s.pod.uid",pod)]},"scopeMetrics":[{"metrics":[{"name":name,"unit":unit,"histogram":{"aggregationTemporality":2,"dataPoints":points}}]}]}));
+    }
+    json!({"plan":{"namespace":"demo","deployment":"checkout","method":"GET","route":"/checkout","baseline":"blue","candidate":"green","baseline_pods":["a","b"],"candidate_pods":["c","d"],"expected":1000,"start":END-900,"end":END,"source":source},"export":{"resourceMetrics":groups}})
+}
+#[test]
+fn collector_preflight_matches_both_aligned_stores() {
+    for source in ["otel", "legacy", "istio"] {
+        for (fast, code) in [(90, 0), (89, 1)] {
+            let data = export_fixture(source, fast);
+            let rows = collector::normalize(&data.to_string()).unwrap();
+            assert_eq!(
+                latency(rows.clone(), "99", &[], code),
+                latency(histogram(fast), "99", &[], code)
+            );
+            parity(
+                rows,
+                &["--deadline-ms", "2000", "--min-within-pct", "99"],
+                code,
+            );
+        }
+    }
+}
+#[test]
+fn collector_rejects_incomplete_mixed_and_ambiguous_exports() {
+    let data = export_fixture("istio", 90);
+    let m = "/export/resourceMetrics/0/scopeMetrics/0/metrics/0";
+    for (field, value) in [
+        ("name", json!("http.client.request.duration")),
+        ("unit", json!("s")),
+        ("histogram/aggregationTemporality", json!(1)),
+        ("histogram/dataPoints/2/startTimeUnixNano", json!("42")),
+        (
+            "histogram/dataPoints/2/attributes/3/value/stringValue",
+            json!("source"),
+        ),
+        ("histogram/dataPoints/2/count", json!("888")),
+        ("histogram/dataPoints/2/timeUnixNano", json!("1")),
+        ("histogram/dataPoints/2/bucketCounts", json!(["1"])),
+        ("histogram/dataPoints/2/explicitBounds", json!([0.001])),
+        ("histogram/dataPoints/2/flags", json!(1)),
+    ] {
+        let mut bad = data.clone();
+        if field.ends_with("flags") {
+            bad.pointer_mut(&format!("{m}/histogram/dataPoints/2"))
+                .unwrap()["flags"] = value;
+        } else {
+            *bad.pointer_mut(&format!("{m}/{field}")).unwrap() = value;
+        }
+        assert!(collector::normalize(&bad.to_string()).is_err(), "{field}");
+    }
+    for path in [
+        "/export/resourceMetrics",
+        "/export/resourceMetrics/0/resource/attributes",
+        "/export/resourceMetrics/0/scopeMetrics/0/metrics/0/histogram/dataPoints",
+    ] {
+        let mut partial = data.clone();
+        partial
+            .pointer_mut(path)
+            .unwrap()
+            .as_array_mut()
+            .unwrap()
+            .pop();
+        assert!(
+            collector::normalize(&partial.to_string()).is_err(),
+            "{path}"
+        );
+    }
+    let mut retry = data.clone();
+    let groups = retry["export"]["resourceMetrics"].as_array_mut().unwrap();
+    groups.push(groups[0].clone());
+    assert_eq!(
+        collector::normalize(&retry.to_string()).unwrap(),
+        collector::normalize(&data.to_string()).unwrap()
+    );
+    retry["export"]["resourceMetrics"][4]["scopeMetrics"][0]["metrics"][0]["histogram"]["dataPoints"]
+        [0]["bucketCounts"] = json!(["99", "1"]);
+    assert!(collector::normalize(&retry.to_string()).is_err());
+}
+
+#[test]
+fn collector_fails_closed_on_unsupported_histograms_and_restarts() {
+    let data = export_fixture("otel", 90);
+    let key = "/export/resourceMetrics/0/scopeMetrics/0/metrics/0";
+    for kind in ["exponentialHistogram", "nativeHistogram"] {
+        let mut bad = data.clone();
+        let metric = bad.pointer_mut(key).unwrap().as_object_mut().unwrap();
+        let h = metric.remove("histogram").unwrap();
+        metric.insert(kind.to_string(), h);
+        assert!(collector::normalize(&bad.to_string()).is_err());
+    }
+    for (k, v) in [
+        ("startTimeUnixNano", json!("123")),
+        ("explicitBounds", json!([2.0001])),
+        ("explicitBounds", json!([2, 2])),
+        ("bucketCounts", json!(["2", "2"])),
+    ] {
+        let mut bad = data.clone();
+        bad.pointer_mut(&format!("{key}/histogram/dataPoints/4"))
+            .unwrap()[k] = v;
+        assert!(collector::normalize(&bad.to_string()).is_err());
+    }
+    let mut reset = data.clone();
+    let point = reset
+        .pointer_mut(&format!("{key}/histogram/dataPoints/6"))
+        .unwrap();
+    point["bucketCounts"] = json!(["1", "0"]);
+    point["count"] = json!("1");
+    assert_eq!(
+        collector::normalize(&reset.to_string()).unwrap_err(),
+        "counter_reset"
+    );
+    let mut missing = data.clone();
+    missing
+        .pointer_mut(&format!("{key}/histogram/dataPoints/2"))
+        .unwrap()
+        .as_object_mut()
+        .unwrap()
+        .remove("count");
+    assert_eq!(
+        collector::normalize(&missing.to_string()).unwrap_err(),
+        "invalid_population"
+    );
+    let mut short = data;
+    short["plan"]["expected"] = json!(1001);
+    assert_eq!(
+        collector::normalize(&short.to_string()).unwrap_err(),
+        "partial_run"
+    );
+}
