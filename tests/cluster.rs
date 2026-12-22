@@ -70,6 +70,7 @@ fn replica_set(
     json!({
         "metadata": {
             "name": format!("checkout-{hash}"),
+            "uid": format!("uid-{hash}"),
             "namespace": "demo",
             "labels": {"app": "checkout", "pod-template-hash": hash},
             "annotations": {"deployment.kubernetes.io/revision": revision},
@@ -1322,10 +1323,143 @@ mod gate {
         let error = found["error"].as_str().unwrap();
         assert_eq!(
             error,
-            "the verdict is pass, but revgate did not resume the rollout: Deployment checkout changed while revgate judged it, from generation 4 to 5"
+            "the verdict is pass, but revgate could not confirm resume for the rollout: Deployment checkout changed while revgate judged it, from generation 4 to 5"
         );
         assert!(stderr(&output).contains(error), "{}", stderr(&output));
         assert!(puts(&api).is_empty());
+    }
+
+    #[test]
+    fn reread_must_identify_the_same_paused_rollout_before_either_write() {
+        for (case, failures) in [
+            ("recreated", 0),
+            ("resumed", 5),
+            ("baseline", 5),
+            ("candidate", 0),
+            ("template", 5),
+            ("version", 0),
+            ("revision", 0),
+            ("missing", 5),
+            ("empty", 0),
+            ("deleting", 0),
+            ("no-generation", 0),
+            ("ambiguous", 5),
+        ] {
+            let (imbh, app) = paired(failures, 22, false, false);
+            let reads = AtomicUsize::new(0);
+            let api = FakeImbh::routing(move |line| {
+                if line.starts_with(DEPLOYMENT_PATH) {
+                    let mut dep = paused_deployment(4);
+                    if reads.fetch_add(1, Ordering::SeqCst) > 0 {
+                        match case {
+                            "recreated" => dep["metadata"]["uid"] = json!("new-uid"),
+                            "resumed" => dep["spec"]["paused"] = json!(false),
+                            "version" => dep["metadata"]["resourceVersion"] = json!(""),
+                            "no-generation" => dep["metadata"]["generation"] = Value::Null,
+                            "deleting" => {
+                                dep["metadata"]["deletionTimestamp"] = json!("2026-01-01T00:00:00Z")
+                            }
+                            _ => {}
+                        }
+                    }
+                    return (200, dep.to_string());
+                }
+                if line.starts_with(REPLICA_SETS_PATH) {
+                    let mut sets = rollout();
+                    if reads.load(Ordering::SeqCst) > 1 {
+                        let items = sets["items"].as_array_mut().unwrap();
+                        match case {
+                            "recreated" => {
+                                for rs in items {
+                                    rs["metadata"]["ownerReferences"][0]["uid"] = json!("new-uid");
+                                }
+                            }
+                            "baseline" => items[1]["metadata"]["uid"] = json!("new-baseline"),
+                            "candidate" => items[0]["metadata"]["uid"] = json!("new-candidate"),
+                            "template" => {
+                                items[1]["spec"]["template"] = template(Some(NEWER), "unjudged")
+                            }
+                            "empty" => items[0]["metadata"]["uid"] = json!(""),
+                            "missing" => items[0]["metadata"]["uid"] = Value::Null,
+                            "revision" => {
+                                items[1]["metadata"]["labels"]["pod-template-hash"] =
+                                    json!("another")
+                            }
+                            "ambiguous" => {
+                                items[2]["metadata"]["annotations"]["deployment.kubernetes.io/revision"] =
+                                    json!("3")
+                            }
+                            _ => {}
+                        }
+                    }
+                    return (200, sets.to_string());
+                }
+                (200, paused_deployment(4).to_string())
+            });
+            let cfg = kubeconfig("gate-recheck", &[("fake", &api.url)], "fake");
+            let output = run(&gate(&imbh, &app, &[]), &cfg, &[]);
+            assert_eq!(output.status.code(), Some(7), "{case} {}", stderr(&output));
+            assert!(puts(&api).is_empty(), "{case}");
+        }
+    }
+
+    #[test]
+    fn unpaused_or_unidentified_deployments_never_receive_probes() {
+        for field in ["paused", "generation", "uid"] {
+            let mut dep = paused_deployment(4);
+            if field == "paused" {
+                dep["spec"][field] = json!(false)
+            } else {
+                dep["metadata"][field] = Value::Null
+            }
+            let api = api(Some(dep), rollout());
+            let cfg = kubeconfig("gate-preflight", &[("fake", &api.url)], "fake");
+            let (imbh, app) = paired(0, 22, false, false);
+            assert_eq!(
+                run(&gate(&imbh, &app, &[]), &cfg, &[]).status.code(),
+                Some(7)
+            );
+            assert_eq!(app.request_count(), 0);
+            assert!(puts(&api).is_empty());
+        }
+    }
+
+    #[test]
+    fn unrelated_replica_sets_and_status_updates_do_not_block_the_current_version() {
+        let reads = AtomicUsize::new(0);
+        let api = FakeImbh::routing(move |line| {
+            if line.starts_with(REPLICA_SETS_PATH) {
+                let mut listed = rollout();
+                listed["items"].as_array_mut().unwrap().push(replica_set(
+                    IDLE,
+                    "3",
+                    1,
+                    Some(1),
+                    "other",
+                ));
+                return (200, listed.to_string());
+            }
+            let mut dep = paused_deployment(4);
+            dep["metadata"]["resourceVersion"] =
+                json!(reads.fetch_add(1, Ordering::SeqCst).to_string());
+            (200, dep.to_string())
+        });
+        let cfg = kubeconfig("gate-current-version", &[("fake", &api.url)], "fake");
+        let (imbh, app) = paired(0, 22, false, false);
+        let output = run(&gate(&imbh, &app, &[]), &cfg, &[]);
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        assert_eq!(puts(&api)[0]["metadata"]["resourceVersion"], "1");
+    }
+
+    #[test]
+    fn a_lost_put_response_never_replays_the_update() {
+        let api = cluster(&[4], (0, "lost"));
+        let cfg = kubeconfig("gate-lost", &[("fake", &api.url)], "fake");
+        let (imbh, app) = paired(0, 22, false, false);
+        let output = run(&gate(&imbh, &app, &[]), &cfg, &[]);
+        assert_eq!(output.status.code(), Some(7));
+        assert_eq!(puts(&api).len(), 1);
+        assert!(stderr(&output).contains("verify the Deployment before retrying"));
     }
 
     #[test]
@@ -1339,7 +1473,7 @@ mod gate {
         assert_eq!(output.status.code(), Some(7), "stderr: {}", stderr(&output));
         let error = report(&output)["error"].as_str().unwrap().to_owned();
         assert!(
-            error.starts_with("the verdict is regression, but revgate did not undo the rollout: cannot update Deployment checkout in namespace demo: the API server answered 409 Conflict"),
+            error.starts_with("the verdict is regression, but revgate could not confirm undo for the rollout: cannot update Deployment checkout in namespace demo: the API server answered 409 Conflict"),
             "{error}"
         );
         assert_eq!(puts(&api).len(), 1);

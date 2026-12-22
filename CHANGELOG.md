@@ -6,6 +6,8 @@ This file lists the notable changes in each release. The format follows [Keep a 
 
 ### Fixed
 
+- Confirm the paused Deployment and both ReplicaSets before updating. Never retry a lost update response automatically.
+
 - Match every gate and rollout Job probe to its trace, revision and HTTP status. Hold both actions when coverage is incomplete. Standalone send and compare can share a new `--probe-file`.
 
 - Withhold late verdicts after response decoding and evaluation. Check the remaining write budget again immediately before updating a Deployment.
