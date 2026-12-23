@@ -474,7 +474,11 @@ impl RevisionTally {
     }
 
     pub fn count(revision: &Revision, spans: &[ServerSpan]) -> Self {
-        let mine = spans.iter().filter(|s| &s.revision == revision);
+        Self::count_refs(revision, spans.iter())
+    }
+
+    fn count_refs<'a>(revision: &Revision, spans: impl Iterator<Item = &'a ServerSpan>) -> Self {
+        let mine = spans.filter(|s| &s.revision == revision);
         let (observed, http_5xx) =
             mine.fold((0, 0), |(n, f), s| (n + 1, f + u64::from(s.is_5xx())));
         Self {
@@ -504,9 +508,12 @@ impl From<Vec<u64>> for Durations {
 impl Durations {
     /// The durations of the spans of `revision` without a 5xx that carry a duration.
     pub fn of(revision: &Revision, spans: &[ServerSpan]) -> Self {
+        Self::of_refs(revision, spans.iter())
+    }
+
+    fn of_refs<'a>(revision: &Revision, spans: impl Iterator<Item = &'a ServerSpan>) -> Self {
         Self::from(
             spans
-                .iter()
                 .filter(|s| &s.revision == revision && !s.is_5xx())
                 .filter_map(|s| s.duration_ns)
                 .collect::<Vec<u64>>(),
@@ -530,16 +537,24 @@ pub struct Observation {
 
 impl Observation {
     pub fn from_spans(baseline: &Revision, candidate: &Revision, spans: &[ServerSpan]) -> Self {
+        Self::from_refs(baseline, candidate, spans.iter())
+    }
+
+    fn from_refs<'a>(
+        baseline: &Revision,
+        candidate: &Revision,
+        spans: impl Iterator<Item = &'a ServerSpan> + Clone,
+    ) -> Self {
         Self {
-            baseline: RevisionTally::count(baseline, spans),
-            candidate: RevisionTally::count(candidate, spans),
+            baseline: RevisionTally::count_refs(baseline, spans.clone()),
+            candidate: RevisionTally::count_refs(candidate, spans.clone()),
             candidate_failures: spans
-                .iter()
+                .clone()
                 .filter(|s| &s.revision == candidate && s.is_5xx())
                 .cloned()
                 .collect(),
-            baseline_durations: Durations::of(baseline, spans),
-            candidate_durations: Durations::of(candidate, spans),
+            baseline_durations: Durations::of_refs(baseline, spans.clone()),
+            candidate_durations: Durations::of_refs(candidate, spans),
         }
     }
 
@@ -571,18 +586,24 @@ impl RouteObservation {
         candidate: &Revision,
         spans: &[RoutedSpan],
     ) -> Vec<Self> {
+        let mut groups: BTreeMap<_, Vec<&ServerSpan>> = routes
+            .as_slice()
+            .iter()
+            .map(|route| (route.as_str(), Vec::new()))
+            .collect();
+        for row in spans {
+            if let Some(group) = groups.get_mut(row.route.as_str()) {
+                group.push(&row.span);
+            }
+        }
         routes
             .as_slice()
             .iter()
             .map(|route| {
-                let mine: Vec<ServerSpan> = spans
-                    .iter()
-                    .filter(|routed| &routed.route == route)
-                    .map(|routed| routed.span.clone())
-                    .collect();
+                let group = groups.remove(route.as_str()).unwrap_or_default();
                 Self {
                     route: route.clone(),
-                    observation: Observation::from_spans(baseline, candidate, &mine),
+                    observation: Observation::from_refs(baseline, candidate, group.iter().copied()),
                 }
             })
             .collect()
@@ -2068,6 +2089,46 @@ mod properties {
         }
 
         #[test]
+        fn route_batches_match_independent_observations(
+            length in 1..=Routes::MAX,
+            same_revision in any::<bool>(),
+            rows in proptest::collection::vec((
+                0..=Routes::MAX,
+                0..3usize,
+                prop_oneof![Just(200u16), Just(499), Just(500), Just(503)],
+                proptest::option::of(0..1000u64),
+                1u128..8,
+            ), 0..100),
+        ) {
+            let names: Vec<Route> = (0..=Routes::MAX)
+                .map(|i| format!("GET /{i}").parse().unwrap()).collect();
+            let routes = Routes::new(names.iter().take(length).rev().cloned().collect()).unwrap();
+            let revisions = ["blue", "green", "other"].map(|r| r.parse::<Revision>().unwrap());
+            let baseline = &revisions[0];
+            let candidate = if same_revision { baseline } else { &revisions[1] };
+            let spans: Vec<_> = rows.into_iter().map(|(route, revision, status, duration_ns, id)| RoutedSpan {
+                route: names[route].clone(),
+                span: ServerSpan {
+                    trace_id: TraceId::from(id),
+                    span_id: format!("{id:016x}").parse().unwrap(),
+                    revision: revisions[revision].clone(),
+                    http_status: HttpStatus::try_from(status).unwrap(),
+                    duration_ns,
+                }
+            }).collect();
+            let actual = RouteObservation::of_routes(&routes, baseline, candidate, &spans);
+            prop_assert_eq!(actual.len(), length);
+            for (result, name) in actual.iter().zip(routes.as_slice()) {
+                let matching: Vec<_> = spans.iter()
+                    .filter(|s| &s.route == name)
+                    .map(|s| s.span.clone())
+                    .collect();
+                prop_assert_eq!(&result.route, name);
+                prop_assert_eq!(&result.observation, &Observation::from_spans(baseline, candidate, &matching));
+            }
+        }
+
+        #[test]
         fn an_observation_counts_the_spans_of_each_revision(
             spans in proptest::collection::vec((0u8..3, 100u16..600, any::<u64>()), 0..60),
             with_durations in any::<bool>(),
@@ -2110,6 +2171,7 @@ mod properties {
                     .collect();
                 want.sort_unstable();
                 prop_assert_eq!(durations.as_slice(), want.as_slice());
+                prop_assert_eq!(&Durations::of(revision, &spans), durations);
             }
             let expected = NonZeroU64::new(expected).unwrap();
             prop_assert_eq!(
