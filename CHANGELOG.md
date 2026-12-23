@@ -4,6 +4,10 @@ This file lists the notable changes in each release. The format follows [Keep a 
 
 ## Unreleased
 
+### Fixed
+
+- Reject overflowing metric totals for either revision in tagged and live comparisons before judging a rollout.
+
 ### Changed
 
 - The post-release GitHub Action defaults to 0.11.0 and retains earlier pins.

@@ -440,6 +440,18 @@ pub fn poll_probes(
     Ok((observations, state == Match::Complete))
 }
 
+fn with_counts(
+    mut observations: Vec<RouteObservation>,
+    counts: &[CountedRequests],
+) -> Result<Vec<RouteObservation>, QueryError> {
+    for route in &mut observations {
+        route
+            .apply_counts(counts)
+            .ok_or_else(|| QueryError::new("metric request count overflow".to_owned()))?;
+    }
+    Ok(observations)
+}
+
 /// Polls as `poll` does, with the request counts of `count` in place of the span counts of
 /// each route. The spans still give the failures and the durations. Polling also waits until
 /// the counts are settled, so that a count that reached `expected` before the metrics of the
@@ -456,10 +468,7 @@ pub fn poll_counted(
         |deadline, attempt| {
             let observations = observe(store, query, deadline)?;
             let counts = count(query, remaining(deadline)?)?;
-            let counted: Vec<RouteObservation> = observations
-                .into_iter()
-                .map(|o| o.counted(&counts))
-                .collect();
+            let counted = with_counts(observations, &counts)?;
             let settled = CountedRequests::all_settled(&counts);
             progress(attempt, &counted, expected, "requests");
             if !settled {
@@ -492,15 +501,13 @@ pub fn poll_live(
         |deadline, attempt| {
             let failed = spans(query, remaining(deadline)?)?;
             let counts = count(query, remaining(deadline)?)?;
-            let counted: Vec<RouteObservation> = RouteObservation::of_routes(
+            let observations = RouteObservation::of_routes(
                 &query.routes,
                 &query.baseline,
                 &query.candidate,
                 &failed,
-            )
-            .into_iter()
-            .map(|o| o.counted(&counts))
-            .collect();
+            );
+            let counted = with_counts(observations, &counts)?;
             let settled = CountedRequests::all_settled(&counts);
             progress(attempt, &counted, expected, "requests");
             if !settled {
