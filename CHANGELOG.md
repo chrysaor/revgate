@@ -4,6 +4,10 @@ This file lists the notable changes in each release. The format follows [Keep a 
 
 ## Unreleased
 
+## 0.11.2 - 2026-12-23
+
+Update the [rollout scripts](examples/rollout) and rebuild the judge image from this tag to pick up the safety checks. Upgrading only the CLI leaves copied scripts unchanged.
+
 ### Added
 
 - Enable fixed-look confidence checks in rollout Jobs with `STRICT=true` or the Argo template argument `strict`.
