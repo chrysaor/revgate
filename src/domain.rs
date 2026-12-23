@@ -607,41 +607,46 @@ impl CountedRequests {
         counts.iter().all(|count| count.settled)
     }
 
-    fn tally(revision: &Revision, route: &Route, counts: &[Self]) -> RevisionTally {
-        let mine = counts
+    fn tally(revision: &Revision, route: &Route, counts: &[Self]) -> Option<(u64, u64)> {
+        let mut observed = 0_u64;
+        let mut failures = 0_u64;
+        for count in counts
             .iter()
-            .filter(|c| &c.route == route && &c.revision == revision);
-        let (observed, http_5xx) = mine.fold((0, 0), |(n, f), c| {
-            (
-                n + c.requests,
-                f + if c.http_status.is_5xx() {
-                    c.requests
-                } else {
-                    0
-                },
-            )
-        });
-        RevisionTally {
-            revision: revision.clone(),
-            observed,
-            http_5xx,
+            .filter(|c| &c.route == route && &c.revision == revision)
+        {
+            observed = observed.checked_add(count.requests)?;
+            if count.http_status.is_5xx() {
+                failures = failures.checked_add(count.requests)?;
+            }
         }
+        Some((observed, failures))
     }
 }
 
 impl RouteObservation {
-    /// The observation with the request counts of both revisions taken from `counts` in
-    /// place of the span counts. The failures and the durations stay those of the spans.
-    pub fn counted(self, counts: &[CountedRequests]) -> Self {
-        let Self { route, observation } = self;
-        Self {
-            observation: Observation {
-                baseline: CountedRequests::tally(&observation.baseline.revision, &route, counts),
-                candidate: CountedRequests::tally(&observation.candidate.revision, &route, counts),
-                ..observation
-            },
-            route,
+    /// Replaces span counts with request counts, retaining span evidence and durations.
+    /// An unrepresentable total leaves both sides below every positive sample floor.
+    pub fn counted(mut self, counts: &[CountedRequests]) -> Self {
+        if self.apply_counts(counts).is_none() {
+            for side in [
+                &mut self.observation.baseline,
+                &mut self.observation.candidate,
+            ] {
+                side.observed = 0;
+                side.http_5xx = 0;
+            }
         }
+        self
+    }
+
+    pub(crate) fn apply_counts(&mut self, counts: &[CountedRequests]) -> Option<()> {
+        let baseline = &mut self.observation.baseline;
+        let candidate = &mut self.observation.candidate;
+        let base = CountedRequests::tally(&baseline.revision, &self.route, counts)?;
+        let cand = CountedRequests::tally(&candidate.revision, &self.route, counts)?;
+        (baseline.observed, baseline.http_5xx) = base;
+        (candidate.observed, candidate.http_5xx) = cand;
+        Some(())
     }
 }
 
@@ -1265,6 +1270,43 @@ mod tests {
                 ("GET /c", 0, 0, 0, 0)
             ]
         );
+    }
+
+    #[test]
+    fn an_overflow_holds_only_the_affected_route_and_never_uses_span_counts() {
+        let base = "base".parse::<Revision>().unwrap();
+        let cand = "cand".parse::<Revision>().unwrap();
+        let row = |name: &str, revision: &Revision, requests| CountedRequests {
+            route: name.parse().unwrap(),
+            revision: revision.clone(),
+            http_status: HttpStatus::try_from(503).unwrap(),
+            requests,
+            settled: true,
+        };
+        let counts = [
+            row("GET /a", &base, 1),
+            row("GET /a", &cand, u64::MAX),
+            row("GET /a", &cand, 1),
+            row("GET /b", &base, u64::MAX),
+            row("GET /b", &cand, u64::MAX),
+        ];
+        let routes = routes(&["GET /a", "GET /b"]).unwrap();
+        let mut observed = RouteObservation::of_routes(&routes, &base, &cand, &[]);
+        let valid = observed.pop().unwrap().counted(&counts).observation;
+        assert_eq!(valid.baseline.observed, u64::MAX);
+        assert_eq!(valid.candidate.http_5xx, u64::MAX);
+        let mut invalid = observed.pop().unwrap();
+        for side in [
+            &mut invalid.observation.baseline,
+            &mut invalid.observation.candidate,
+        ] {
+            side.observed = 10;
+            side.http_5xx = 1;
+        }
+        let held = invalid.counted(&counts).observation;
+        for side in [held.baseline, held.candidate] {
+            assert_eq!((side.observed, side.http_5xx), (0, 0));
+        }
     }
 
     #[test]

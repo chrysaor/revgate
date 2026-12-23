@@ -2631,6 +2631,27 @@ mod metrics {
     }
 
     #[test]
+    fn overflowing_metrics_are_query_failures_on_either_revision() {
+        for side in [BASELINE, CANDIDATE] {
+            let imbh = store(vec![
+                vec![],
+                vec![
+                    count(side, 500.0, json!(u64::MAX.to_string()), 1),
+                    count(side, 503.0, json!(1), 1),
+                    count(BASELINE, 200.0, json!(100), 1),
+                    count(CANDIDATE, 200.0, json!(100), 1),
+                ],
+            ]);
+            let output = run(&metrics_args(&imbh.url));
+            assert_eq!(output.status.code(), Some(4), "{}", stderr(&output));
+            let report = json_stdout(&output);
+            assert_eq!(report["status"], "query_failed");
+            assert!(report["error"].as_str().unwrap().contains("overflow"));
+            assert_eq!(imbh.request_count(), 2);
+        }
+    }
+
+    #[test]
     fn a_count_that_cannot_be_parsed_is_query_failed() {
         let imbh = store(vec![
             sampled_spans(),
@@ -2892,6 +2913,28 @@ mod live {
                     assert_eq!(report["routes"][1]["status"], "pass");
                     assert!(report["routes"][1].get("metrics_settled").is_none());
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn live_metrics_accept_the_maximum_and_reject_one_more_success() {
+        for (last, code) in [("1", 0), ("2", 4)] {
+            let imbh = store(vec![
+                vec![],
+                vec![
+                    count(BASELINE, 200.0, "1000", 1),
+                    count(CANDIDATE, 200.0, &(u64::MAX - 1).to_string(), 1),
+                    count(CANDIDATE, 201.0, last, 1),
+                ],
+            ]);
+            let output = run(&live_args(&imbh.url));
+            assert_eq!(output.status.code(), Some(code), "{}", stderr(&output));
+            let report = json_stdout(&output);
+            if code == 0 {
+                assert_eq!(report["candidate"]["observed"], u64::MAX);
+            } else {
+                assert_eq!(report["status"], "query_failed");
             }
         }
     }
