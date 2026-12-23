@@ -409,11 +409,11 @@ def default_version():
 
 class Install(unittest.TestCase):
     def test_default_supports_policy_flags_and_keeps_older_pins(self):
-        self.assertGreaterEqual(tuple(map(int, default_version().split("."))), (0, 11, 1))
+        self.assertGreaterEqual(tuple(map(int, default_version().split("."))), (0, 11, 2))
         with open(INSTALL, encoding="utf-8") as installer:
             pins = installer.read()
         for target in TARGETS.values():
-            for version in ("0.6.0", "0.7.0", "0.8.0", "0.9.0", "0.11.0", "0.11.1"):
+            for version in ("0.6.0", "0.7.0", "0.8.0", "0.9.0", "0.11.0", "0.11.1", "0.11.2"):
                 prefix = re.escape(f'"{version} {target}") pinned=')
                 self.assertEqual(len(re.findall(prefix + r"[0-9a-f]{64} ;;", pins)), 1)
 

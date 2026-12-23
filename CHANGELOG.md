@@ -4,6 +4,10 @@ This file lists the notable changes in each release. The format follows [Keep a 
 
 ## Unreleased
 
+### Changed
+
+- The post-release GitHub Action defaults to 0.11.2 and retains earlier pins.
+
 ## 0.11.2 - 2026-12-23
 
 Update the [rollout scripts](examples/rollout) and rebuild the judge image from this tag to pick up the safety checks. Upgrading only the CLI leaves copied scripts unchanged.

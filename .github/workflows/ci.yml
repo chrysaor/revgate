@@ -273,7 +273,7 @@ jobs:
           expect "pass report" "$(jq -r .status "$PASS_REPORT")" pass
           expect "routes report" "$(jq -r '[.routes[].status] | join(",")' "$ROUTES_REPORT")" "regression,inconclusive"
           expect "hostile report" "$(jq -r '.error | contains("HOSTILE")' "$HOSTILE_REPORT")" true
-          expect "pass binary" "$("$PASS_BINARY" --version)" "revgate 0.11.1"
+          expect "pass binary" "$("$PASS_BINARY" --version)" "revgate 0.11.2"
           exit "$failed"
       - if: ${{ always() }}
         run: scripts/verify-kind cleanup
