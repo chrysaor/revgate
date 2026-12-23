@@ -19,6 +19,7 @@ and changes nothing in the cluster. It needs jq and revgate on PATH.
   RUN_ID         run ID of the test requests (default: <deployment>-<UTC time>)
   REQUESTS       how many test requests to send (default: 500)
   EXPECTED_PER_REVISION  minimum replies and matching spans on each side (default: 100)
+  STRICT          require fixed-look confidence support (true or false, default: false)
   MAX_DELTA_PP   largest allowed increase of the 5xx rate, in percentage points (default: 5)
   TIMEOUT        time limit of each revgate command (default: 2m)
   REPORT_DIR     directory for the reports of revgate (default: revgate-<run ID>)
@@ -46,6 +47,11 @@ if ! positive_count "$requests" || ! positive_count "$expected" || [ "$requests"
     echo "judge: REQUESTS and EXPECTED_PER_REVISION must be positive integers up to 100000, with at least twice the floor requested" >&2
     exit 2
 fi
+strict="${STRICT-false}"
+case "$strict" in
+true|false) ;;
+*) echo "judge: STRICT must be true or false" >&2; exit 2 ;;
+esac
 if [ "${1:-}" = --check-config ]; then exit 0; fi
 
 namespace="${NAMESPACE:-}"
@@ -123,8 +129,13 @@ fi
 
 say "comparing $baseline and $candidate with at least $expected spans each"
 remaining=3
+set --
+if [ "$strict" = true ]; then
+    remaining=0
+    set -- --strict
+fi
 while :; do
-	revgate compare --probe-file "$report_dir/replies.json" --namespace "$namespace" --deployment "$deployment" --route "$route" --run-id "$run_id" \
+	revgate compare "$@" --probe-file "$report_dir/replies.json" --namespace "$namespace" --deployment "$deployment" --route "$route" --run-id "$run_id" \
 		--baseline "$baseline" --candidate "$candidate" --expected-per-revision "$expected" \
 		--max-delta-pp "$max_delta_pp" --timeout "$timeout" --output json \
 		>"$report_dir/compare.json" && compare_status=0 || compare_status=$?
@@ -147,14 +158,19 @@ done
 if [ "$compare_status" -eq 0 ] || [ "$compare_status" -eq 1 ]; then
     verdict=pass
     if [ "$compare_status" -eq 1 ]; then verdict=regression; fi
-    if ! jq -e --argjson floor "$expected" --arg verdict "$verdict" --arg baseline "$baseline" --arg candidate "$candidate" \
+    if ! jq -es --arg strict "$strict" --arg margin "$max_delta_pp" --argjson floor "$expected" --arg verdict "$verdict" --arg baseline "$baseline" --arg candidate "$candidate" \
     --arg base "$baseline_answered" --arg cand "$candidate_answered" '
+    length == 1 and (.[0] |
     .schema_version == 1 and .expected_per_revision == $floor and
+    (.policy.probes_complete != false) and
+    ($strict == "false" or
+      (.max_delta_pp == ($margin | tonumber) and
+       .policy.confidence.reason == (if $verdict == "pass" then "supported" else "observed_breach" end))) and
     .status == $verdict and .baseline.revision == $baseline and .candidate.revision == $candidate and
-    .baseline.observed == ($base | tonumber) and .candidate.observed == ($cand | tonumber)
+    .baseline.observed == ($base | tonumber) and .candidate.observed == ($cand | tonumber))
 ' "$report_dir/compare.json" >/dev/null; then
 	mv "$report_dir/compare.json" "$report_dir/unverified.json"
-	say "no verdict: collected spans do not match replies per revision, see $report_dir/unverified.json"
+	say "no verdict: unverified verdict or probe coverage, see $report_dir/unverified.json"
 	exit 3
     fi
 fi
@@ -170,7 +186,7 @@ case "$compare_status" in
 	exit 1
 	;;
 3)
-	say "no verdict: inconclusive, a revision reported fewer than $expected spans before the timeout"
+	say "no verdict: inconclusive, check sample coverage and confidence in the report"
 	exit 3
 	;;
 4)

@@ -18,6 +18,7 @@ and revgate on PATH.
   RUN_ID         run ID of the test requests (default: <deployment>-<UTC time>)
   REQUESTS       how many test requests to send (default: 500)
   EXPECTED_PER_REVISION  minimum replies and matching spans on each side (default: 100)
+  STRICT          require fixed-look confidence support (true or false, default: false)
   MAX_DELTA_PP   largest allowed increase of the 5xx rate, in percentage points (default: 5)
   TIMEOUT        time limit of each revgate command (default: 2m)
   REPORT_DIR     directory for the reports of revgate (default: revgate-<run ID>)

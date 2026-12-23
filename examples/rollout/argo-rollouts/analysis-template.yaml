@@ -15,6 +15,8 @@ spec:
       value: "500"
     - name: expected-per-revision
       value: "100"
+    - name: strict
+      value: "false"
     - name: max-delta-pp
       value: "5"
   metrics:
@@ -51,6 +53,8 @@ spec:
                         value: "{{args.requests}}"
                       - name: EXPECTED_PER_REVISION
                         value: "{{args.expected-per-revision}}"
+                      - name: STRICT
+                        value: "{{args.strict}}"
                       - name: MAX_DELTA_PP
                         value: "{{args.max-delta-pp}}"
                       - name: REPORT_DIR
