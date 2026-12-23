@@ -46,7 +46,7 @@ inputs:
   version:
     description: The revgate release to install. A version that this action does not pin needs the sha256 input.
     required: false
-    default: "0.11.1"
+    default: "0.11.2"
   sha256:
     description: SHA-256 of the release archive for the runner, for a version that this action does not pin.
     required: false
