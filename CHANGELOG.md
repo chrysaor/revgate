@@ -4,6 +4,10 @@ This file lists the notable changes in each release. The format follows [Keep a 
 
 ## Unreleased
 
+### Changed
+
+- The post-release GitHub Action defaults to 0.11.1 and retains earlier pins.
+
 ## 0.11.1 - 2026-12-23
 
 ### Fixed

@@ -53,6 +53,9 @@ case "$version $target" in
 "0.5.0 x86_64-unknown-linux-gnu") pinned=3bf92d256f4149172139275bef92127c79dc434ce1680f8008a5b692b94fb478 ;;
 "0.5.0 aarch64-unknown-linux-gnu") pinned=ca27a460c110027207f241c552874022434818e32215bc5dd9507c56cf44e838 ;;
 "0.5.0 aarch64-apple-darwin") pinned=f8d3e703cfc215e0197da2ba839f8e12410cd826283df67df29fc960d671b684 ;;
+"0.11.1 aarch64-apple-darwin") pinned=0ca03237db682cd11e65ac8034032e28c65959003c1200afccd86d1ad11d72f5 ;;
+"0.11.1 aarch64-unknown-linux-gnu") pinned=a1ee45b6a838abd410621095542e432c3178049dba4b0282f0e33b0a5666cb44 ;;
+"0.11.1 x86_64-unknown-linux-gnu") pinned=06b62b20710dfd1ed4832c3ef5a01648226f219bde30be228253d197957fdfb6 ;;
 "0.11.0 aarch64-apple-darwin") pinned=07542af391be3ab5af2ccf923f81234d1753257a8eb8c3c9a277ea19575d9cd2 ;;
 "0.11.0 aarch64-unknown-linux-gnu") pinned=ef77b06481980a074da40440da79423dc9a52071d6c23381293788c758aef29c ;;
 "0.11.0 x86_64-unknown-linux-gnu") pinned=b7a0358df81f48f5d2ae2c7d64b17f74c46fe1965e116e19799e98957fa76d08 ;;
