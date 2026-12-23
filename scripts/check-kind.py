@@ -28,6 +28,11 @@ fi
 """)
             stub.chmod(0o755)
             for b, c, seen_b, seen_c, result, expected in [
+                (199, 1, 199, 1, 0, 3),
+                (1, 199, 1, 199, 0, 3),
+                (101, 99, 101, 99, 1, 3),
+                (99, 101, 99, 101, 0, 3),
+                (100, 100, 100, 100, 0, 0),
                 (90, 110, 90, 90, 0, 3),
                 (90, 110, 90, 90, 1, 3),
                 (110, 90, 90, 90, 0, 3),
@@ -36,10 +41,11 @@ fi
                 (90, 110, 90, 110, 0, 0),
                 (90, 110, 90, 110, 1, 1),
             ]:
+                floor = 80 if min(b, c) in (90, 109) else 100
                 replies = {"status": "ok", "run_id": "test", "answered": 200, "truncated": False,
                            "revisions": [{"revision": "blue", "answered": b},
                                          {"revision": "green", "answered": c}]}
-                observed = {"status": "pass" if result == 0 else "regression",
+                observed = {"schema_version": 1, "expected_per_revision": floor, "status": "pass" if result == 0 else "regression",
                             "baseline": {"revision": "blue", "observed": seen_b},
                             "candidate": {"revision": "green", "observed": seen_c}}
                 first = ""
@@ -52,7 +58,7 @@ fi
                     ["examples/rollout/judge.sh"],
                     env=dict(os.environ, PATH=work + os.pathsep + os.environ["PATH"],
                              NAMESPACE="demo", DEPLOYMENT="app", APP_URL="http://127.0.0.1",
-                             ROUTE="GET /", BASELINE="blue", CANDIDATE="green", REQUESTS="200",
+                             ROUTE="GET /", BASELINE="blue", CANDIDATE="green", REQUESTS="200", EXPECTED_PER_REVISION=str(floor),
                              RUN_ID="test", REPORT_DIR=work, REPLIES=json.dumps(replies),
                              OBSERVED=json.dumps(observed), RESULT=str(result), FIRST=first),
                     capture_output=True, text=True, timeout=15,
@@ -61,6 +67,15 @@ fi
                 self.assertEqual((Path(work) / "calls").read_text().splitlines(), ["send", "send"])
                 if expected == 3:
                     self.assertNotIn('"pass"', run.stdout)
+
+    def test_invalid_budgets_stop_before_probes_or_deployment_changes(self):
+        for count, floor in [("199", "100"), ("200", "0"), ("200", "-1"), ("200", "01"),
+                             ("100001", "100"), ("200", "1e2"), ("200", "")]:
+            env = dict(os.environ, REQUESTS=count, EXPECTED_PER_REVISION=floor)
+            run = subprocess.run(["examples/rollout/judge.sh", "--check-config"],
+                                 env=env, capture_output=True, timeout=3)
+            self.assertEqual(run.returncode, 2)
+            self.assertIn(b"EXPECTED_PER_REVISION", run.stderr)
 
     def plan(self, command):
         with tempfile.TemporaryDirectory() as work:

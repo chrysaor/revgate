@@ -12,7 +12,9 @@ spec:
     - name: baseline
     - name: candidate
     - name: requests
-      value: "200"
+      value: "500"
+    - name: expected-per-revision
+      value: "100"
     - name: max-delta-pp
       value: "5"
   metrics:
@@ -47,6 +49,8 @@ spec:
                         value: "{{args.candidate}}"
                       - name: REQUESTS
                         value: "{{args.requests}}"
+                      - name: EXPECTED_PER_REVISION
+                        value: "{{args.expected-per-revision}}"
                       - name: MAX_DELTA_PP
                         value: "{{args.max-delta-pp}}"
                       - name: REPORT_DIR
