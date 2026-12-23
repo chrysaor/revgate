@@ -2,7 +2,7 @@
 
 [Tracking issue](https://github.com/chrysaor/revgate/issues/136) · [Command contracts](usage.md) · [Schemas](../schema) · [Test layers](testing.md)
 
-## v0.11.0 compatibility
+## v0.11.x compatibility
 
 Keep the default v0.6 and v0.7 compare paths and their field meanings. The release number is independent of the schema versions below. A stable public Rust API and a v1 deprecation window remain open decisions. Pin crate consumers to an exact version. [Security fixes](../SECURITY.md#supported-versions) go to the latest release.
 
@@ -15,7 +15,7 @@ Document planned removals in the changelog. Upgrade readers before producers, re
 | JSON | Select the explicit schema for compare, doctor, revisions, send or trace v1. Validate field types and recognized statuses. Reject missing required fields and unknown versions. |
 | Policy v1 | Opt-in. Retain the resolved policy fingerprint, route overrides and required/advisory roles. Validation alone cannot pass a rollout. |
 | Pipeline v2 | Pin the independent plan, source inventory, closed window and response/completion records. A v2 snapshot starts with its window, profile, route, revision and ns unit. Preserve the original header and events. Recapture after incompatible changes. Capture success is a receipt. |
-| Action | Pin a reviewed commit and its version/checksum pair. Treat action execution, compare exit code and status separately. Verify the downloaded executable. The v0.11.0 tag selects 0.9.0. Use the post-release Action commit for 0.11.0. The v0.9.0 tag selects 0.8.0. [The guarded Action](https://github.com/chrysaor/revgate/commit/9ffc275db38e702033750018c13e5fab25849412) selects 0.9.0 and checks success reports. |
+| Action | Pin a reviewed commit and its version/checksum pair. Treat action execution, compare exit code and status separately. Verify the downloaded executable. The v0.11.1 tag selects 0.11.0. Pin the post-release Action commit for 0.11.1 to reject overflowing metric totals. The v0.11.0 tag selects 0.9.0. The v0.9.0 tag selects 0.8.0. [The guarded Action](https://github.com/chrysaor/revgate/commit/9ffc275db38e702033750018c13e5fab25849412) selects 0.9.0 and checks success reports. |
 | MCP | Use initialized 2025-11-25 sessions or the stateless 2026-07-28 metadata protocol. Negotiate again on restart. Discover tools and their schemas. Reject errors and unsupported revisions. |
 
 ## Evidence and permissions
@@ -53,3 +53,5 @@ The [replay check](../scripts/check-compat.py) enforces generous shared-runner c
 Historical v0.8.0 has checksums and no attached SBOM. The registry archive SHA-256 is `dcb906b39f5d94072ffe58f5af6814369683c061eeea8eb3d9cd0e6a9bf1d616`. Its VCS commit `c49b74d` and squash tag commit `5b2afd0` share tree `21028861bb75675fe916216c70f32ff7e33d135c`. This historical comparison does not satisfy the new exact-commit requirement. [The v0.9.0 release](https://github.com/chrysaor/revgate/actions/runs/50977284373) passed archive provenance and SPDX verification for all three targets. The downloaded registry crate matched the index checksum and tag commit `658551ca5e63f050e53e6d658cb8cad5dbf09300`.
 
 [The v0.11.0 release](https://github.com/chrysaor/revgate/actions/runs/51148684994) verified the archives and SPDX attestations for all three targets. The registry package matched tag commit `c2f4a6ad0246ddf7cc4ebb5bd1f725d5023d4d56` and index SHA-256 `cd75f4f4d873b9ace34a7eaff4c94070f68b29aef82040a83ff1cf15eca90b39`.
+
+[The v0.11.1 release](https://github.com/chrysaor/revgate/actions/runs/51244729360) verified all three archives and SPDX attestations. The registry package matched tag commit `f5f4304a4a3797adbe6fa33020b5b898bfbc3c01` and index SHA-256 `1960ff0b9fa83508385cf19dce295a36e132ff6357b734a08a9c5b563acae0c0`.
