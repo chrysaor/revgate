@@ -58,7 +58,7 @@ fi
                     ["examples/rollout/judge.sh"],
                     env=dict(os.environ, PATH=work + os.pathsep + os.environ["PATH"],
                              NAMESPACE="demo", DEPLOYMENT="app", APP_URL="http://127.0.0.1",
-                             ROUTE="GET /", BASELINE="blue", CANDIDATE="green", REQUESTS="200", EXPECTED_PER_REVISION=str(floor),
+                             ROUTE="GET /", BASELINE="blue", CANDIDATE="green", REQUESTS="200", EXPECTED_PER_REVISION=str(floor), STRICT="false",
                              RUN_ID="test", REPORT_DIR=work, REPLIES=json.dumps(replies),
                              OBSERVED=json.dumps(observed), RESULT=str(result), FIRST=first),
                     capture_output=True, text=True, timeout=15,
@@ -67,6 +67,48 @@ fi
                 self.assertEqual((Path(work) / "calls").read_text().splitlines(), ["send", "send"])
                 if expected == 3:
                     self.assertNotIn('"pass"', run.stdout)
+
+    def test_strict_requires_a_single_matching_confidence_result(self):
+        with tempfile.TemporaryDirectory() as work:
+            stub = Path(work) / "revgate"
+            stub.write_text("""#!/bin/sh
+if [ "$1" = send ]; then
+    echo "$REPLIES"
+else
+    echo "$*" >> "$REPORT_DIR/looks"
+    echo "$OBSERVED"
+    exit "$RESULT"
+fi
+""")
+            stub.chmod(0o755)
+            replies = dict(status="ok", run_id="test", answered=200, truncated=False,
+                           revisions=[dict(revision=r, answered=100) for r in ("blue", "green")])
+            for reason, code, seen, want in [
+                ("supported", 0, 100, 0), ("observed_breach", 1, 100, 1),
+                ("unresolved", 3, 100, 3), ("unresolved", 0, 100, 3),
+                ("supported", 1, 100, 3), (None, 0, 100, 3), ("supported", 0, 99, 3),
+            ]:
+                looks = Path(work) / "looks"
+                looks.unlink(missing_ok=True)
+                report = dict(schema_version=1, expected_per_revision=100, max_delta_pp=5,
+                              status={0:"pass", 1:"regression", 3:"inconclusive"}[code],
+                              baseline=dict(revision="blue", observed=100),
+                              candidate=dict(revision="green", observed=seen))
+                if reason:
+                    report["policy"] = dict(confidence=dict(reason=reason))
+                env = dict(os.environ, PATH=work + os.pathsep + os.environ["PATH"],
+                           NAMESPACE="demo", DEPLOYMENT="app", APP_URL="http://127.0.0.1",
+                           ROUTE="GET /", BASELINE="blue", CANDIDATE="green", REQUESTS="200",
+                           RUN_ID="test", REPORT_DIR=work, REPLIES=json.dumps(replies),
+                           STRICT="true", OBSERVED=json.dumps(report), RESULT=str(code))
+                run = subprocess.run(["examples/rollout/judge.sh"], env=env, capture_output=True, timeout=10)
+                self.assertEqual(run.returncode, want, run.stderr)
+                calls = looks.read_text().splitlines()
+                self.assertEqual(len(calls), 1)
+                self.assertIn("--strict", calls[0].split())
+            invalid = subprocess.run(["examples/rollout/judge.sh", "--check-config"],
+                                     env=dict(os.environ, STRICT="yes"), capture_output=True)
+            self.assertEqual(invalid.returncode, 2)
 
     def test_invalid_budgets_stop_before_probes_or_deployment_changes(self):
         for count, floor in [("199", "100"), ("200", "0"), ("200", "-1"), ("200", "01"),

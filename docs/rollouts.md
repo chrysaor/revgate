@@ -18,8 +18,13 @@
 3. Send probes through the Service until both revisions have answered one.
 4. Send the test requests with a run ID that no other run uses.
 5. Give `send` and `compare` the same fresh `--probe-file` path in a private directory. The Job uses `replies.json`. Each reply needs a unique trace ID propagated to one selected SERVER span with the same revision and HTTP status. Missing spans keep polling even after both floors are reached. Mismatched, extra or missing evidence holds both actions. Use a new report directory for each run. Set `EXPECTED_PER_REVISION` before sending traffic. The same floor applies to replies and matched spans on each side.
-6. Before accepting a pass, require that both revisions account for every reply and each observed count equals its own reply count. For a provisional pass with missing spans, the script reads the same run up to three more times, one second apart, with the configured timeout per command. It sends no additional requests. A remaining mismatch holds the rollout and the script saves an unverified comparison as `unverified.json`.
+6. Before accepting a pass, require that both revisions account for every reply and each observed count equals its own reply count. With strict mode disabled, for a provisional pass with missing spans, the script reads the same run up to three more times, one second apart, with the configured timeout per command. It sends no additional requests. A remaining mismatch holds the rollout and the script saves an unverified comparison as `unverified.json`.
 7. Act on the result: resume on a pass, undo on a regression, and continue on nothing else.
+
+For unattended promotion set `STRICT=true` (AnalysisTemplate argument `strict: "true"`). It defaults to false for compatibility. Fix the request budget, minimum counts and margin before sending. The CLI polls for complete evidence, then judges one fixed sample. The Job requires `supported` to pass and `observed_breach` for regression. An unresolved bound holds even with no errors. Never rerun the test until it passes.
+
+The one-sided 95% bound assumes independent requests. At zero errors, 100 requests per side cannot support a 5 percentage point margin. With balanced traffic, allow at least 1,200 per side for that example and extra traffic for an uneven split. Correlated failures need separate investigation. The kind fixture uses a 20 point margin only to exercise both branches with a small sample. A Deployment stays paused on exit 3. The Argo Job provider treats any nonzero exit as failure, so inspect the report before attributing an abort to regression.
+
 
 ## A Deployment
 

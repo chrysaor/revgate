@@ -454,14 +454,14 @@ example_journey() {
 	mkdir -p "$dir"
 	kind export kubeconfig --name "$name" --kubeconfig "$kubeconfig" 2>/dev/null
 	before="$(current_revision)"
-	printf "REVGATE_IMBH_URL=%s NAMESPACE=demo DEPLOYMENT=checkout ROUTE='GET /checkout' APP_URL='%s' RUN_ID='%s' REPORT_DIR='%s' examples/rollout/deployment.sh" \
+	printf "STRICT=true MAX_DELTA_PP=20 REVGATE_IMBH_URL=%s NAMESPACE=demo DEPLOYMENT=checkout ROUTE='GET /checkout' APP_URL='%s' RUN_ID='%s' REPORT_DIR='%s' examples/rollout/deployment.sh" \
 		"$store_url" "$app_url/checkout?i=5" "$id-$suffix" "$dir/reports" >"$dir/command.txt"
 	for arg in "$@"; do
 		printf " '%s'" "$arg" >>"$dir/command.txt"
 	done
 	echo >>"$dir/command.txt"
 	started="$(date +%s)"
-	PATH="$PWD/target/debug:$PATH" KUBECONFIG="$kubeconfig" REVGATE_IMBH_URL="$store_url" NAMESPACE=demo \
+	PATH="$PWD/target/debug:$PATH" KUBECONFIG="$kubeconfig" STRICT=true MAX_DELTA_PP=20 REVGATE_IMBH_URL="$store_url" NAMESPACE=demo \
 		DEPLOYMENT=checkout ROUTE='GET /checkout' APP_URL="$app_url/checkout?i=5" RUN_ID="$id-$suffix" \
 		REPORT_DIR="$dir/reports" examples/rollout/deployment.sh "$@" \
 		>"$dir/stdout.txt" 2>"$dir/stderr.txt" && example_status=0 || example_status=$?
@@ -503,6 +503,8 @@ else:
     baseline_side, candidate_side = compare.get("baseline", {}), compare.get("candidate", {})
     candidate = candidate_side.get("revision")
     expect(baseline_side.get("revision") == before, f"the baseline is the revision that served before the change, {before}: {baseline_side}")
+    confidence = compare.get("policy", {}).get("confidence", {})
+    expect(confidence.get("reason") == ("supported" if want_status == "pass" else "observed_breach"), "strict confidence agrees with the verdict")
     expect(compare.get("expected_per_revision") == 100, "floor fixed before sending")
     expect(baseline_side.get("observed", 0) >= 100 and candidate_side.get("observed", 0) >= 100,
            f"both revisions served spans of the run: {baseline_side.get('observed')} and {candidate_side.get('observed')}")

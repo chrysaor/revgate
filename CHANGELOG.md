@@ -4,6 +4,10 @@ This file lists the notable changes in each release. The format follows [Keep a 
 
 ## Unreleased
 
+### Added
+
+- Enable fixed-look confidence checks in rollout Jobs with `STRICT=true` or the Argo template argument `strict`.
+
 ### Fixed
 
 - Require a fixed per-revision floor in the rollout examples. The new defaults request 500 probes and require 100 replies and matching spans per revision.
