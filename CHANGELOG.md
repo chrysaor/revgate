@@ -4,11 +4,15 @@ This file lists the notable changes in each release. The format follows [Keep a 
 
 ## Unreleased
 
+## 0.11.1 - 2026-12-23
+
 ### Fixed
 
-- Reject overflowing metric totals for either revision in tagged and live comparisons before judging a rollout.
+- Reject overflowing metric totals for either revision in tagged and live comparisons before judging a rollout. An invalid total now returns `query_failed` (exit 4) instead of wrapping to a possible pass in optimized builds.
 
 ### Changed
+
+- Group borrowed spans by route to avoid scanning the full input for every route. Preserve route order, latency samples and failure evidence.
 
 - The post-release GitHub Action defaults to 0.11.0 and retains earlier pins.
 
