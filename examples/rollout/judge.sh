@@ -17,7 +17,8 @@ and changes nothing in the cluster. It needs jq and revgate on PATH.
   BASELINE       pod-template-hash of the baseline revision (required)
   CANDIDATE      pod-template-hash of the candidate revision (required)
   RUN_ID         run ID of the test requests (default: <deployment>-<UTC time>)
-  REQUESTS       how many test requests to send (default: 200)
+  REQUESTS       how many test requests to send (default: 500)
+  EXPECTED_PER_REVISION  minimum replies and matching spans on each side (default: 100)
   MAX_DELTA_PP   largest allowed increase of the 5xx rate, in percentage points (default: 5)
   TIMEOUT        time limit of each revgate command (default: 2m)
   REPORT_DIR     directory for the reports of revgate (default: revgate-<run ID>)
@@ -33,6 +34,20 @@ EOF
 	exit 2
 }
 
+requests="${REQUESTS-500}"
+expected="${EXPECTED_PER_REVISION-100}"
+positive_count() {
+    case "$1" in
+    ''|0*|*[!0-9]*) return 1 ;;
+    esac
+    [ "${#1}" -le 6 ] && [ "$1" -le 100000 ]
+}
+if ! positive_count "$requests" || ! positive_count "$expected" || [ "$requests" -lt "$((2 * expected))" ]; then
+    echo "judge: REQUESTS and EXPECTED_PER_REVISION must be positive integers up to 100000, with at least twice the floor requested" >&2
+    exit 2
+fi
+if [ "${1:-}" = --check-config ]; then exit 0; fi
+
 namespace="${NAMESPACE:-}"
 deployment="${DEPLOYMENT:-}"
 route="${ROUTE:-}"
@@ -44,7 +59,6 @@ if [ -z "$namespace" ] || [ -z "$deployment" ] || [ -z "$route" ] || [ -z "$app_
 	usage
 fi
 run_id="${RUN_ID:-$deployment-$(date -u +%Y%m%dT%H%M%SZ)}"
-requests="${REQUESTS:-200}"
 max_delta_pp="${MAX_DELTA_PP:-5}"
 timeout="${TIMEOUT:-2m}"
 report_dir="${REPORT_DIR:-revgate-$run_id}"
@@ -101,13 +115,10 @@ if [ "$baseline" = "$candidate" ] || ! jq -e --arg run "$run_id" --arg count "$r
 	say "no verdict: the two revisions do not account for every requested reply"
 	exit 3
 fi
-expected="$baseline_answered"
-if [ "$candidate_answered" -lt "$expected" ]; then
-	expected="$candidate_answered"
-fi
-if [ "$expected" -eq 0 ]; then
-	say "no verdict: a revision answered none of the requests, baseline $baseline_answered and candidate $candidate_answered"
-	exit 3
+say "required per revision $expected, baseline answered $baseline_answered, candidate answered $candidate_answered"
+if [ "$baseline_answered" -lt "$expected" ] || [ "$candidate_answered" -lt "$expected" ]; then
+    say "no verdict: insufficient replies for the configured floor"
+    exit 3
 fi
 
 say "comparing $baseline and $candidate with at least $expected spans each"
@@ -136,8 +147,9 @@ done
 if [ "$compare_status" -eq 0 ] || [ "$compare_status" -eq 1 ]; then
     verdict=pass
     if [ "$compare_status" -eq 1 ]; then verdict=regression; fi
-    if ! jq -e --arg verdict "$verdict" --arg baseline "$baseline" --arg candidate "$candidate" \
+    if ! jq -e --argjson floor "$expected" --arg verdict "$verdict" --arg baseline "$baseline" --arg candidate "$candidate" \
     --arg base "$baseline_answered" --arg cand "$candidate_answered" '
+    .schema_version == 1 and .expected_per_revision == $floor and
     .status == $verdict and .baseline.revision == $baseline and .candidate.revision == $candidate and
     .baseline.observed == ($base | tonumber) and .candidate.observed == ($cand | tonumber)
 ' "$report_dir/compare.json" >/dev/null; then

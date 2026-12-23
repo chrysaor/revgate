@@ -16,7 +16,8 @@ and revgate on PATH.
   ROUTE          SERVER span name to compare, such as 'GET /checkout' (required)
   APP_URL        URL of the Service that both revisions serve, for revgate send (required)
   RUN_ID         run ID of the test requests (default: <deployment>-<UTC time>)
-  REQUESTS       how many test requests to send (default: 200)
+  REQUESTS       how many test requests to send (default: 500)
+  EXPECTED_PER_REVISION  minimum replies and matching spans on each side (default: 100)
   MAX_DELTA_PP   largest allowed increase of the 5xx rate, in percentage points (default: 5)
   TIMEOUT        time limit of each revgate command (default: 2m)
   REPORT_DIR     directory for the reports of revgate (default: revgate-<run ID>)
@@ -46,6 +47,7 @@ REPORT_DIR="${REPORT_DIR:-revgate-$RUN_ID}"
 export RUN_ID REPORT_DIR
 report_dir="$REPORT_DIR"
 judge="$(dirname -- "$0")/judge.sh"
+"$judge" --check-config
 hold_seconds=3600
 wait_seconds=300
 

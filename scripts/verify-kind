@@ -491,7 +491,7 @@ want_exit, want_status, want_serving, want_paused = {
 }[want]
 expect(code == want_exit, f"the example exits {want_exit} when the rollout is {want}: {code}")
 sent = load("reports/send.json")
-expect(sent.get("status") == "ok" and sent.get("answered") == 200, f"send answered all 200 requests: {sent.get('status')}, {sent.get('answered')}")
+expect(sent.get("status") == "ok" and sent.get("answered") == 500, f"send answered all 500 requests: {sent.get('status')}, {sent.get('answered')}")
 compare = load("reports/compare.json")
 expect(compare.get("status") == want_status, f"compare reports {want_status}: {compare.get('status')}")
 deployment = load("deployment-after.json")
@@ -503,7 +503,8 @@ else:
     baseline_side, candidate_side = compare.get("baseline", {}), compare.get("candidate", {})
     candidate = candidate_side.get("revision")
     expect(baseline_side.get("revision") == before, f"the baseline is the revision that served before the change, {before}: {baseline_side}")
-    expect(baseline_side.get("observed", 0) >= 1 and candidate_side.get("observed", 0) >= 1,
+    expect(compare.get("expected_per_revision") == 100, "floor fixed before sending")
+    expect(baseline_side.get("observed", 0) >= 100 and candidate_side.get("observed", 0) >= 100,
            f"both revisions served spans of the run: {baseline_side.get('observed')} and {candidate_side.get('observed')}")
     expect(baseline_side.get("http_5xx") == 0, f"the baseline failed no request: {baseline_side.get('http_5xx')}")
     want_5xx = candidate_side.get("observed") if want_status == "regression" else 0

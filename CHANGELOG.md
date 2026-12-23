@@ -4,6 +4,10 @@ This file lists the notable changes in each release. The format follows [Keep a 
 
 ## Unreleased
 
+### Fixed
+
+- Require a fixed per-revision floor in the rollout examples. The new defaults request 500 probes and require 100 replies and matching spans per revision.
+
 ### Changed
 
 - The post-release GitHub Action defaults to 0.11.1 and retains earlier pins.
